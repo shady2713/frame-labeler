@@ -356,6 +356,14 @@ class BatchDispatcher:
             state = self.get_health_state(lease.endpoint_id)
             state.in_flight_attempts.discard(lease.attempt_id)
 
+    def _clear_half_open_if_matching(self, lease: BatchLease) -> None:
+        if not lease.is_half_open_probe:
+            return
+        with self._lock:
+            state = self.get_health_state(lease.endpoint_id)
+            if state.health_epoch == lease.health_epoch:
+                state.half_open_in_flight = False
+
     def release_lease_tracking(self, lease: BatchLease) -> None:
         """Idempotently clear in-flight tracking (e.g. if an attempt coroutine was cancelled)."""
         with self._lock:
@@ -484,6 +492,7 @@ class BatchDispatcher:
 
                     recompute_frame_aggregates(conn, lease.frame_id, lease.target_ids)
             except _StaleLeaseRollback:
+                self._clear_half_open_if_matching(lease)
                 return False
         finally:
             self._finish_in_flight(lease)
@@ -624,6 +633,7 @@ class BatchDispatcher:
                         new_status = "FAILED"
                         applied = True
             except _StaleLeaseRollback:
+                self._clear_half_open_if_matching(lease)
                 return LeaseCommitResult(applied=False)
         finally:
             self._finish_in_flight(lease)
@@ -633,15 +643,17 @@ class BatchDispatcher:
 
         triggered_cooldown = False
         reclaimed_others = 0
-        if record_endpoint_failure:
+        if record_endpoint_failure or lease.is_half_open_probe:
             with self._lock:
                 state = self.get_health_state(lease.endpoint_id)
-                state.failed_count += 1
                 if state.health_epoch == lease.health_epoch:
-                    state.consecutive_failures += 1
+                    if record_endpoint_failure:
+                        state.failed_count += 1
+                        state.consecutive_failures += 1
                     state.last_error = f"{error_code}: {error_message}"
                     if lease.is_half_open_probe or (
-                        state.consecutive_failures >= self.consecutive_failure_threshold
+                        record_endpoint_failure
+                        and state.consecutive_failures >= self.consecutive_failure_threshold
                     ):
                         cd = (
                             self.default_cooldown_sec
@@ -724,41 +736,32 @@ class BatchDispatcher:
 
                     if updated != 1:
                         raise _StaleLeaseRollback()
-
-                    reclaimed_others = conn.execute(
-                        """
-                        UPDATE frame_batches
-                        SET status = 'PENDING',
-                            lease_version = lease_version + 1,
-                            attempt_id = NULL,
-                            endpoint_id = NULL,
-                            leased_at = NULL,
-                            reclaim_count = reclaim_count + 1,
-                            updated_at = ?
-                        WHERE task_id = ?
-                          AND endpoint_id = ?
-                          AND status = 'RUNNING'
-                          AND is_active = 1
-                        """,
-                        (now, lease.task_id, lease.endpoint_id),
-                    ).rowcount
             except _StaleLeaseRollback:
+                self._clear_half_open_if_matching(lease)
                 return LeaseCommitResult(applied=False)
         finally:
             self._finish_in_flight(lease)
 
         triggered_cooldown = False
+        reclaimed_others = 0
         with self._lock:
             state = self.get_health_state(lease.endpoint_id)
-            state.failed_count += 1
             if state.health_epoch == lease.health_epoch:
                 cd = self.default_cooldown_sec if cooldown_sec is None else float(cooldown_sec)
+                state.failed_count += 1
                 state.consecutive_failures += 1
                 state.cooldown_until = self._monotonic() + cd
                 state.half_open_in_flight = False
                 state.last_error = f"{error_code}: {error_message}"
                 state.owned_views.clear()
                 triggered_cooldown = True
+
+        if triggered_cooldown:
+            reclaimed_others = self.reclaim_endpoint_batches(
+                lease.task_id,
+                lease.endpoint_id,
+                enter_cooldown=False,
+            )
 
         return LeaseCommitResult(
             applied=True,

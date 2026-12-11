@@ -335,9 +335,21 @@ async def probe_video(
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except asyncio.TimeoutError as exc:
-            proc.kill()
-            await proc.communicate()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
             raise VideoProbeError(f"ffprobe 超时（>{timeout_sec}s）") from exc
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+            raise
         return proc.returncode or 0, stdout, stderr
 
     if semaphore is not None:

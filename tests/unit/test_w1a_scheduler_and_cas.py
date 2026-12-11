@@ -6,7 +6,9 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import httpx
 import pytest
+from PIL import Image
 
 from frame_labeler.config import Config, utc_now
 from frame_labeler.db.connection import Database
@@ -17,6 +19,7 @@ from frame_labeler.db.repositories import (
     recompute_frame_aggregates,
 )
 from frame_labeler.inference.guardrails import EvaluatedDetection, ViewJudgment
+from frame_labeler.inference.openai_client import OpenAIVisionClient
 from frame_labeler.scheduler.batching import (
     EndpointConfigError,
     build_batch_plan,
@@ -25,6 +28,7 @@ from frame_labeler.scheduler.batching import (
     validate_task_endpoints,
 )
 from frame_labeler.scheduler.dispatcher import BatchDispatcher
+from frame_labeler.scheduler.engine import TaskEngine
 from frame_labeler.scheduler.state_machine import TaskConflictError, TaskStateMachine
 
 
@@ -716,5 +720,250 @@ def test_c03_pause_reclaim_does_not_increment_retry_count(tmp_path: Path) -> Non
                 (lease.batch_id,),
             ).fetchone()
             assert tuple(row) == ("PENDING", 2, None, None, None, 1, 0)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_c05_all_endpoints_unavailable_pause_and_manual_resume(tmp_path: Path) -> None:
+    config = Config(data_dir=tmp_path)
+    config.prepare_directories()
+    db = Database(config.database_path)
+    try:
+        migrate(db)
+        task_id, _, snapshot = _seed_running_task_with_frame_and_batches(
+            db, endpoint_ids=("ep_a", "ep_b")
+        )
+        # Put task in PAUSED initially so engine.resume_task starts the runner cleanly,
+        # and create the physical frame JPEG on disk so inference runs directly.
+        with db.write_tx() as conn:
+            conn.execute("UPDATE tasks SET status = 'PAUSED' WHERE task_id = ?", (task_id,))
+        frame_dir = config.frames_dir / task_id
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (800, 600), "gray").save(frame_dir / "abcdef12_1_t1000.jpg")
+
+        endpoints_broken = True
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if endpoints_broken:
+                raise httpx.ConnectError("node down", request=request)
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "[]"}}]},
+            )
+
+        client = OpenAIVisionClient(transport=httpx.MockTransport(handler))
+        dispatcher = BatchDispatcher(db, default_cooldown_sec=120.0)
+        engine = TaskEngine(config, db, openai_client=client, dispatcher=dispatcher)
+        try:
+            # First run: both ep_a and ep_b fail -> task MUST pause with ALL_ENDPOINTS_UNAVAILABLE.
+            await engine.resume_task(task_id)
+            await engine.wait_until_idle(timeout=10.0)
+
+            with db.read_snapshot() as conn:
+                row = conn.execute(
+                    "SELECT status, pause_reason, run_epoch FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                assert row["status"] == "PAUSED"
+                assert row["pause_reason"] == "ALL_ENDPOINTS_UNAVAILABLE"
+                paused_run_epoch = int(row["run_epoch"])
+                # Reclaims from endpoint disconnect must NOT increment retry_count.
+                retry_cnt = conn.execute(
+                    "SELECT SUM(retry_count) FROM frame_batches WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()[0]
+                assert retry_cnt == 0
+
+            assert dispatcher.is_endpoint_in_cooldown("ep_a")
+            assert dispatcher.is_endpoint_in_cooldown("ep_b")
+            ep_a_epoch_before = dispatcher.get_health_state("ep_a").health_epoch
+            ep_b_epoch_before = dispatcher.get_health_state("ep_b").health_epoch
+
+            # Operator fixes endpoints and clicks resume -> clears cooldowns, advances health_epoch
+            # and run_epoch, and completes the task!
+            endpoints_broken = False
+            resumed = await engine.resume_task(task_id)
+            assert int(resumed["run_epoch"]) == paused_run_epoch + 1
+            assert not dispatcher.is_endpoint_in_cooldown("ep_a")
+            assert not dispatcher.is_endpoint_in_cooldown("ep_b")
+            assert dispatcher.get_health_state("ep_a").health_epoch == ep_a_epoch_before + 1
+            assert dispatcher.get_health_state("ep_b").health_epoch == ep_b_epoch_before + 1
+
+            await engine.wait_until_idle(timeout=10.0)
+            with db.read_snapshot() as conn:
+                final_status = conn.execute(
+                    "SELECT status FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()["status"]
+                assert final_status == "COMPLETED"
+        finally:
+            await engine.shutdown()
+            await client.aclose()
+    finally:
+        db.close()
+
+
+def test_half_open_probe_non_endpoint_failure_stale_rollback_and_recovery(tmp_path: Path) -> None:
+    db = Database(tmp_path / "db.sqlite")
+    try:
+        migrate(db)
+        task_id, _, snapshot = _seed_running_task_with_frame_and_batches(
+            db, tile_mode="GRID_2X2", endpoint_ids=("ep_a",)
+        )
+        clock = [100.0]
+        dispatcher = BatchDispatcher(db, default_cooldown_sec=30.0, monotonic_fn=lambda: clock[0])
+        ep_a = snapshot["endpoints"][0]
+
+        # Enter cooldown at t=100 -> cooldown_until=130.
+        lease0 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert lease0 is not None
+        dispatcher.handle_endpoint_fault(
+            lease0, error_code="CONNECTION_ERROR", error_message="down"
+        )
+        assert dispatcher.is_endpoint_in_cooldown("ep_a")
+
+        # Advance past cooldown -> admit exactly 1 half-open probe, block concurrent 2nd acquire.
+        clock[0] = 135.0
+        probe1 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert probe1 is not None and probe1.is_half_open_probe is True
+        assert (
+            dispatcher.acquire_lease(
+                task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+            )
+            is None
+        )
+
+        # Case A: Half-open probe fails with record_endpoint_failure=False (e.g. PARSE_ERROR).
+        # MUST re-enter cooldown and clear half_open_in_flight (never wedge forever!).
+        res1 = dispatcher.commit_failure_or_retry(
+            probe1,
+            error_code="PARSE_ERROR",
+            error_message="bad json",
+            max_retries=2,
+            record_endpoint_failure=False,
+        )
+        assert res1.applied is True
+        assert res1.triggered_cooldown is True
+        assert dispatcher.is_endpoint_in_cooldown("ep_a")
+        assert dispatcher.get_health_state("ep_a").half_open_in_flight is False
+
+        # Case B: Cooldown expires again -> half-open probe suffers stale rollback (applied=False).
+        # MUST clear half_open_in_flight so the endpoint is NOT wedged!
+        clock[0] = 170.0
+        probe2 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert probe2 is not None and probe2.is_half_open_probe is True
+        # Reclaim in DB externally so probe2 becomes stale.
+        dispatcher.reclaim_endpoint_batches(task_id, "ep_a", enter_cooldown=False)
+        stale_fail = dispatcher.commit_failure_or_retry(
+            probe2,
+            error_code="PARSE_ERROR",
+            error_message="late",
+            max_retries=2,
+            record_endpoint_failure=False,
+        )
+        assert stale_fail.applied is False
+        assert dispatcher.get_health_state("ep_a").half_open_in_flight is False
+
+        # Endpoint can immediately acquire another probe and recover full concurrency on success!
+        probe3 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert probe3 is not None and probe3.is_half_open_probe is True
+        assert (
+            dispatcher.commit_success(
+                probe3,
+                actual_model="demo-vl",
+                actual_parser_profile="json_bbox",
+                latency_ms=10,
+                prompt_tokens=10,
+                completion_tokens=2,
+                raw_response_excerpt="[]",
+                detections=[],
+                judgments=[
+                    ViewJudgment("t1", "NEGATIVE", None),
+                    ViewJudgment("t2", "NEGATIVE", None),
+                ],
+            )
+            is True
+        )
+        assert not dispatcher.is_endpoint_in_cooldown("ep_a")
+        assert dispatcher.get_health_state("ep_a").half_open_in_flight is False
+
+        # Full concurrency restored: can acquire 2 concurrent leases now.
+        l1 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        l2 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert l1 is not None and l2 is not None
+        assert not l1.is_half_open_probe and not l2.is_half_open_probe
+    finally:
+        db.close()
+
+
+def test_stale_health_epoch_does_not_reclaim_new_epoch_batches_or_bump_failed_count(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "db.sqlite")
+    try:
+        migrate(db)
+        task_id, _, snapshot = _seed_running_task_with_frame_and_batches(
+            db, tile_mode="GRID_2X2", endpoint_ids=("ep_a",)
+        )
+        dispatcher = BatchDispatcher(db, default_cooldown_sec=60.0)
+        ep_a = snapshot["endpoints"][0]
+
+        lease_old_1 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        lease_old_2 = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert lease_old_1 is not None and lease_old_2 is not None
+        assert lease_old_1.health_epoch == 1
+
+        # Advance ep_a to health_epoch=2 and acquire a new batch under epoch 2.
+        dispatcher.reset_endpoint_health(["ep_a"])
+        lease_new = dispatcher.acquire_lease(
+            task_id=task_id, expected_run_epoch=1, endpoint_snapshot=ep_a
+        )
+        assert lease_new is not None and lease_new.health_epoch == 2
+
+        # Old epoch=1 lease hits endpoint fault -> only lease_old_1 is returned to PENDING;
+        # lease_new (epoch=2) stays RUNNING, failed_count stays 0, and ep_a is NOT cooled down!
+        res = dispatcher.handle_endpoint_fault(
+            lease_old_1, error_code="CONNECTION_ERROR", error_message="stale epoch fault"
+        )
+        assert res.applied is True
+        assert res.triggered_cooldown is False
+        assert res.reclaimed_other_count == 0
+        assert not dispatcher.is_endpoint_in_cooldown("ep_a")
+        assert dispatcher.get_health_state("ep_a").failed_count == 0
+
+        # Old epoch=1 lease hits commit_failure_or_retry -> failed_count STILL stays 0!
+        res2 = dispatcher.commit_failure_or_retry(
+            lease_old_2,
+            error_code="HTTP_5XX",
+            error_message="stale epoch 500",
+            max_retries=2,
+            record_endpoint_failure=True,
+        )
+        assert res2.applied is True
+        assert res2.triggered_cooldown is False
+        assert dispatcher.get_health_state("ep_a").failed_count == 0
+
+        with db.read_snapshot() as conn:
+            new_row = conn.execute(
+                "SELECT status, attempt_id FROM frame_batches WHERE batch_id = ?",
+                (lease_new.batch_id,),
+            ).fetchone()
+            assert tuple(new_row) == ("RUNNING", lease_new.attempt_id)
     finally:
         db.close()

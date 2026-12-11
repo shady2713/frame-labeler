@@ -274,7 +274,11 @@ def evaluate_detection_batch(
 
     judgments: list[ViewJudgment] = []
     for target_id in ordered_target_ids:
-        target_dets = [det for det in evaluated if det.target_id == target_id]
+        target_dets = [
+            det
+            for det in evaluated
+            if det.filtered_reason != "UNKNOWN_TARGET" and det.target_id == target_id
+        ]
         has_valid = any(det.filtered_reason is None for det in target_dets)
         filtered_reasons = sorted(
             {det.filtered_reason for det in target_dets if det.filtered_reason is not None}

@@ -269,3 +269,49 @@ def test_c09_classification_missing_target_raises_parse_error() -> None:
         parser.parse('{"A": 1, "B": false}', ["A", "B"])
     parsed = parser.parse('{"A": true, "B": false}', ["A", "B"])
     assert parsed.classifications == {"A": True, "B": False}
+
+
+def test_unknown_target_matching_real_target_id_does_not_collide() -> None:
+    parser = get_parser("json_bbox")
+    tile = build_tile_regions(1000, 1000, "FULL")[0]
+    batch_targets = [{"target_id": "t1", "name": "挖掘机"}]
+
+    # Case 1: Model outputs the raw target_id "t1" instead of name "挖掘机" -> UNKNOWN_TARGET
+    # (NOT FILTERED_ONLY:UNKNOWN_TARGET).
+    raw_only_id = parser.parse('[{"target": "t1", "bbox": [100, 100, 300, 300]}]', ["挖掘机"])
+    dets1, judgments1 = evaluate_detection_batch(
+        raw_only_id.detections,
+        batch_targets=batch_targets,
+        tile=tile,
+        sent_size=(1000, 1000),
+        frame_size=(1000, 1000),
+        config=GuardrailConfig(),
+    )
+    assert len(dets1) == 1 and dets1[0].filtered_reason == "UNKNOWN_TARGET"
+    assert judgments1[0].target_id == "t1"
+    assert judgments1[0].status == "UNJUDGED"
+    assert judgments1[0].reason == "UNKNOWN_TARGET"
+
+    # Case 2: Model outputs valid "挖掘机" AND hallucinated "t1" -> t1 must be POSITIVE with
+    # reason=None (NOT HAS_FILTERED_EXTRA).
+    raw_both = parser.parse(
+        json.dumps(
+            [
+                {"target": "挖掘机", "bbox": [100, 100, 300, 300]},
+                {"target": "t1", "bbox": [400, 400, 600, 600]},
+            ],
+            ensure_ascii=False,
+        ),
+        ["挖掘机"],
+    )
+    _, judgments2 = evaluate_detection_batch(
+        raw_both.detections,
+        batch_targets=batch_targets,
+        tile=tile,
+        sent_size=(1000, 1000),
+        frame_size=(1000, 1000),
+        config=GuardrailConfig(),
+    )
+    assert judgments2[0].target_id == "t1"
+    assert judgments2[0].status == "POSITIVE"
+    assert judgments2[0].reason is None

@@ -13,7 +13,9 @@ from pathlib import Path
 from PIL import Image
 
 DEFAULT_EXTRACT_TIMEOUT_SEC = 30.0
-_SHOWINFO_PTS_PATTERN = re.compile(r"\bpts_time:\s*([+-]?\d+(?:\.\d+)?)")
+_SHOWINFO_PTS_PATTERN = re.compile(
+    r"\bpts_time:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s|$)"
+)
 
 
 class FrameExtractionError(RuntimeError):
@@ -127,10 +129,23 @@ async def extract_frame_to_tmp(
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except asyncio.TimeoutError as exc:
-            proc.kill()
-            await proc.communicate()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
             tmp_jpg_path.unlink(missing_ok=True)
             raise FrameExtractionError(f"单帧抽帧超时（>{timeout_sec}s）") from exc
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+            tmp_jpg_path.unlink(missing_ok=True)
+            raise
         return proc.returncode or 0, stderr
 
     try:

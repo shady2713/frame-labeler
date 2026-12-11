@@ -392,7 +392,14 @@ class TaskEngine:
                     video_aborted = True
                     break
 
-                pre_stat = take_stat_snapshot(real_video_path)
+                try:
+                    pre_stat = take_stat_snapshot(real_video_path)
+                except OSError as exc:
+                    self._mark_video_status(
+                        video_id, "SOURCE_CHANGED", f"抽帧前读取源视频状态失败: {exc}"
+                    )
+                    video_aborted = True
+                    break
                 tmp_jpg = self.config.tmp_dir / f"{task_id}_{frame_id}_{uuid.uuid4().hex[:8]}.jpg"
 
                 try:

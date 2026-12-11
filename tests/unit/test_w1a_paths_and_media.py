@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import stat
 import subprocess
@@ -13,6 +15,9 @@ from PIL import Image
 from frame_labeler.config import Config
 from frame_labeler.db.connection import Database
 from frame_labeler.db.migrations import migrate
+from frame_labeler.db.repositories import set_setting
+from frame_labeler.media import extractor as extractor_module
+from frame_labeler.media import video_probe as probe_module
 from frame_labeler.media.extractor import (
     build_frame_filename,
     compute_sample_timestamps_ms,
@@ -27,6 +32,7 @@ from frame_labeler.media.video_probe import (
     probe_video,
     verify_source_unchanged,
 )
+from frame_labeler.scheduler import engine as engine_module
 from frame_labeler.scheduler.engine import TaskEngine
 from frame_labeler.security.paths import (
     PathAccessDenied,
@@ -150,13 +156,18 @@ def test_m5_03_uniform_timestamp_formula_and_unknown_pts_never_forged() -> None:
     # Short video (< interval) -> count=1, midpoint at duration / 2.
     assert compute_sample_timestamps_ms(1200, 5.0) == [600]
 
-    # Valid showinfo PTS subtracts stream_start_ms.
+    # Valid showinfo PTS subtracts stream_start_ms, including scientific notation from %.6g.
     stderr_ok = "[Parsed_showinfo_0 @ 0x1] n:0 pts:135000 pts_time:15.500 fmt:yuv420p"
     assert parse_showinfo_pts_ms(stderr_ok, stream_start_ms=11400) == 4100
+    stderr_sci_small = "[Parsed_showinfo_0 @ 0x1] n:0 pts:1 pts_time:1.11111e-05 duration:1"
+    assert parse_showinfo_pts_ms(stderr_sci_small, stream_start_ms=0) == 0
+    stderr_sci_large = "[Parsed_showinfo_0 @ 0x1] n:0 pts:1 pts_time:1.25e+01"
+    assert parse_showinfo_pts_ms(stderr_sci_large, stream_start_ms=500) == 12000
 
-    # Missing or NOPTS showinfo returns None (never forged to target_t_ms).
+    # Missing, NOPTS, or malformed showinfo returns None (never forged to target_t_ms).
     nopts_line = "[Parsed_showinfo_0 @ 0x1] n:0 pts:NOPTS pts_time:NOPTS"
     assert parse_showinfo_pts_ms(nopts_line, 0) is None
+    assert parse_showinfo_pts_ms("[Parsed_showinfo_0 @ 0x1] pts_time:12abc ", 0) is None
     assert parse_showinfo_pts_ms("ffmpeg finished without showinfo", 0) is None
 
 
@@ -321,5 +332,145 @@ def test_m5_03_reserve_frame_reuses_frame_id_on_retry(tmp_path: Path) -> None:
         assert fid2 == fid1
         assert fname2 == fname1
         assert st2 == "EXTRACT_FAILED"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_m5_03_cancellation_kills_ffmpeg_and_ffprobe_subprocesses_and_cleans_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class FakeProc:
+        def __init__(self, label: str, tmp_file: Path | None = None) -> None:
+            self.label = label
+            self.tmp_file = tmp_file
+            self.returncode: int | None = None
+            self.started = asyncio.Event()
+            self.killed = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            if self.killed:
+                events.append(f"{self.label}:reaped")
+                return b"", b""
+            if self.tmp_file is not None:
+                self.tmp_file.write_bytes(b"partial-tmp")
+            self.started.set()
+            await asyncio.sleep(60)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+            events.append(f"{self.label}:killed")
+
+    tmp_jpg = tmp_path / "tmp" / "cancel.jpg"
+    extract_proc = FakeProc("ffmpeg", tmp_jpg)
+
+    async def fake_exec_ffmpeg(*_args, **_kwargs):
+        return extract_proc
+
+    monkeypatch.setattr(extractor_module.asyncio, "create_subprocess_exec", fake_exec_ffmpeg)
+    task = asyncio.create_task(
+        extract_frame_to_tmp(
+            video_path=tmp_path / "v.mp4",
+            stream_index=0,
+            target_t_ms=1000,
+            stream_start_ms=0,
+            tmp_jpg_path=tmp_jpg,
+        )
+    )
+    await extract_proc.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert extract_proc.killed is True
+    assert not tmp_jpg.exists()
+    assert "ffmpeg:killed" in events and "ffmpeg:reaped" in events
+
+    probe_proc = FakeProc("ffprobe")
+
+    async def fake_exec_ffprobe(*_args, **_kwargs):
+        return probe_proc
+
+    monkeypatch.setattr(probe_module.asyncio, "create_subprocess_exec", fake_exec_ffprobe)
+    ptask = asyncio.create_task(probe_video(tmp_path / "v.mp4"))
+    await probe_proc.started.wait()
+    ptask.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ptask
+    assert probe_proc.killed is True
+    assert "ffprobe:killed" in events and "ffprobe:reaped" in events
+
+
+@pytest.mark.asyncio
+async def test_m5_02_pre_stat_oserror_marks_video_source_changed_without_failing_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video_root = tmp_path / "videos"
+    video_root.mkdir()
+    v1 = _generate_synthetic_mp4(video_root / "v1.mp4", duration=2.0, size="160x120")
+    v2 = _generate_synthetic_mp4(video_root / "v2.mp4", duration=2.0, size="192x120")
+
+    config = Config(data_dir=tmp_path / "data")
+    config.prepare_directories()
+    db = Database(config.database_path)
+    try:
+        migrate(db)
+        with db.write_tx() as conn:
+            set_setting(conn, "allowed_video_roots", [str(video_root)])
+            snapshot = {
+                "schema_version": 2,
+                "plan_version": 1,
+                "mode": "DETECTION",
+                "frame_interval_sec": 2.0,
+                "tile_mode": "FULL",
+                "tile_overlap": 0.15,
+                "batch_size": 8,
+                "endpoints": [],
+                "targets": [],
+                "batch_plan": [],
+            }
+            conn.execute(
+                """
+                INSERT INTO tasks (task_id, name, status, run_epoch, snapshot_json,
+                                   endpoint_ids_json, created_at, updated_at)
+                VALUES ('t_stat', 'stat race', 'PREPROCESSING', 1, ?, '[]',
+                        '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')
+                """,
+                (json.dumps(snapshot),),
+            )
+            conn.executemany(
+                """
+                INSERT INTO videos (video_id, task_id, sort_order, source_path, status,
+                                    created_at, updated_at)
+                VALUES (?, 't_stat', ?, ?, 'PENDING',
+                        '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z')
+                """,
+                [("v1", 0, str(v1)), ("v2", 1, str(v2))],
+            )
+
+        real_take_stat = engine_module.take_stat_snapshot
+
+        def flaky_take_stat(path: Path):
+            if path.name == "v1.mp4":
+                raise FileNotFoundError("vanished between verify and stat")
+            return real_take_stat(path)
+
+        monkeypatch.setattr(engine_module, "take_stat_snapshot", flaky_take_stat)
+        engine = TaskEngine(config, db)
+        try:
+            still_running = await engine._run_preprocessing("t_stat", 1, snapshot)
+            assert still_running is True
+            with db.read_snapshot() as conn:
+                statuses = dict(
+                    conn.execute(
+                        "SELECT video_id, status FROM videos WHERE task_id = 't_stat'"
+                    ).fetchall()
+                )
+                assert statuses == {"v1": "SOURCE_CHANGED", "v2": "DONE"}
+        finally:
+            await engine.shutdown()
     finally:
         db.close()
