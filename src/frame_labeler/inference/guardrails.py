@@ -8,9 +8,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from frame_labeler.inference.parsers.base import RawDetection
-
-GRID_COUNTS: dict[str, int] = {"FULL": 1, "GRID_2X2": 2, "GRID_3X3": 3}
-TILE_EDGE_TOLERANCE_PX = 2.0
+from frame_labeler.media.tiling import (
+    GRID_COUNTS as GRID_COUNTS,
+)
+from frame_labeler.media.tiling import (
+    TILE_EDGE_TOLERANCE_PX,
+    TileSpec,
+    build_tiles,
+    map_box_local_clip_then_offset,
+)
 
 
 @dataclass(frozen=True)
@@ -61,39 +67,17 @@ def build_tile_regions(
     tile_overlap: float = 0.15,
 ) -> list[TileRegion]:
     """Compute deterministic FULL / GRID_2X2 / GRID_3X3 tile regions in landed JPEG coordinates."""
-    if frame_width <= 0 or frame_height <= 0:
-        raise ValueError("frame dimensions must be positive")
-    if tile_mode not in GRID_COUNTS:
-        raise ValueError(f"Unsupported tile_mode: {tile_mode}")
-    if not (0.0 <= tile_overlap <= 0.4):
-        raise ValueError("tile_overlap must be within [0.0, 0.4]")
-
-    cols = GRID_COUNTS[tile_mode]
-    if cols == 1:
-        return [TileRegion(0, 0, 0, frame_width, frame_height, False)]
-
-    denom = cols - (cols - 1) * tile_overlap
-    tile_w = min(frame_width, math.ceil(frame_width / denom))
-    tile_h = min(frame_height, math.ceil(frame_height / denom))
-    stride_x = (frame_width - tile_w) / (cols - 1)
-    stride_y = (frame_height - tile_h) / (cols - 1)
-
-    regions: list[TileRegion] = []
-    for row in range(cols):
-        top = min(frame_height - tile_h, max(0, round(row * stride_y)))
-        for col in range(cols):
-            left = min(frame_width - tile_w, max(0, round(col * stride_x)))
-            regions.append(
-                TileRegion(
-                    tile_index=row * cols + col,
-                    left=left,
-                    top=top,
-                    width=tile_w,
-                    height=tile_h,
-                    is_grid=True,
-                )
-            )
-    return regions
+    return [
+        TileRegion(
+            tile_index=spec.tile_index,
+            left=spec.x0,
+            top=spec.y0,
+            width=spec.width,
+            height=spec.height,
+            is_grid=spec.is_grid,
+        )
+        for spec in build_tiles(frame_width, frame_height, tile_mode, tile_overlap)
+    ]
 
 
 def _at_least(value: float, threshold: float) -> bool:
@@ -103,7 +87,7 @@ def _at_least(value: float, threshold: float) -> bool:
 def map_and_clip_box(
     raw_bbox: tuple[object, object, object, object],
     *,
-    tile: TileRegion,
+    tile: TileRegion | TileSpec,
     sent_size: tuple[int, int],
     frame_size: tuple[int, int],
     coord_space: str = "normalized",
@@ -113,56 +97,24 @@ def map_and_clip_box(
     Returns ((local_x1, local_y1, local_x2, local_y2), (x, y, w, h)) in landed JPEG pixels,
     or None if coordinates are invalid, non-finite, severely out-of-range, or degenerate.
     """
-    if len(raw_bbox) != 4:
-        return None
-
-    sent_w, sent_h = (1000.0, 1000.0) if coord_space == "normalized" else (
-        float(sent_size[0]),
-        float(sent_size[1]),
+    mapped = map_box_local_clip_then_offset(
+        raw_bbox,
+        tile=tile,
+        sent_size=sent_size,
+        frame_size=frame_size,
+        coord_space=coord_space,
+        edge_tolerance_px=TILE_EDGE_TOLERANCE_PX,
     )
-    if sent_w <= 0 or sent_h <= 0:
+    if mapped is None:
         return None
-
-    axis_extents = (sent_w, sent_h, sent_w, sent_h)
-    tile_extents = (float(tile.width), float(tile.height), float(tile.width), float(tile.height))
-
-    local_coords: list[float] = []
-    for value, axis_extent, tile_extent in zip(raw_bbox, axis_extents, tile_extents):
-        if type(value) not in (int, float):
-            return None
-        num = float(value)
-        if not math.isfinite(num):
-            return None
-        # Reject severe overflow beyond 5% tolerance ([-50, 1050] in normalized space).
-        if not (-0.05 * axis_extent <= num <= 1.05 * axis_extent):
-            return None
-        clipped_sent = min(max(num, 0.0), axis_extent)
-        local_val = clipped_sent * tile_extent / axis_extent
-        local_coords.append(min(max(local_val, 0.0), tile_extent))
-
-    lx1, ly1, lx2, ly2 = local_coords
-    if lx2 <= lx1 or ly2 <= ly1:
-        return None
-
-    frame_w, frame_h = float(frame_size[0]), float(frame_size[1])
-    gx1 = min(max(lx1 + tile.left, 0.0), frame_w)
-    gy1 = min(max(ly1 + tile.top, 0.0), frame_h)
-    gx2 = min(max(lx2 + tile.left, 0.0), frame_w)
-    gy2 = min(max(ly2 + tile.top, 0.0), frame_h)
-
-    bw = gx2 - gx1
-    bh = gy2 - gy1
-    if bw <= 0.0 or bh <= 0.0:
-        return None
-
-    return (lx1, ly1, lx2, ly2), (gx1, gy1, bw, bh)
+    return mapped.local_xyxy, mapped.global_xywh
 
 
 def evaluate_detection(
     raw: RawDetection,
     *,
     name_to_target_id: Mapping[str, str],
-    tile: TileRegion,
+    tile: TileRegion | TileSpec,
     sent_size: tuple[int, int],
     frame_size: tuple[int, int],
     config: GuardrailConfig,
@@ -181,12 +133,13 @@ def evaluate_detection(
             filtered_reason="UNKNOWN_TARGET",
         )
 
-    mapped = map_and_clip_box(
+    mapped = map_box_local_clip_then_offset(
         raw.bbox,
         tile=tile,
         sent_size=sent_size,
         frame_size=frame_size,
         coord_space=config.coord_space,
+        edge_tolerance_px=TILE_EDGE_TOLERANCE_PX,
     )
     if mapped is None:
         return EvaluatedDetection(
@@ -200,18 +153,15 @@ def evaluate_detection(
             filtered_reason="INVALID_COORDS",
         )
 
-    (lx1, ly1, lx2, ly2), (gx, gy, bw, bh) = mapped
+    gx, gy, bw, bh = mapped.global_xywh
     frame_w, frame_h = frame_size
-    touches_edge = tile.is_grid and (
-        (tile.left > 0 and lx1 <= TILE_EDGE_TOLERANCE_PX)
-        or (tile.top > 0 and ly1 <= TILE_EDGE_TOLERANCE_PX)
-        or (tile.left + tile.width < frame_w and tile.width - lx2 <= TILE_EDGE_TOLERANCE_PX)
-        or (tile.top + tile.height < frame_h and tile.height - ly2 <= TILE_EDGE_TOLERANCE_PX)
-    )
+    touches_edge = mapped.touches_tile_edge
 
     filtered_reason: str | None = None
-    if _at_least(bw, frame_w * config.max_box_coverage) and _at_least(
-        bh, frame_h * config.max_box_coverage
+    if (
+        config.max_box_coverage > 0
+        and _at_least(bw, frame_w * config.max_box_coverage)
+        and _at_least(bh, frame_h * config.max_box_coverage)
     ):
         filtered_reason = "FULL_IMAGE_BOX"
     elif (
@@ -221,7 +171,9 @@ def evaluate_detection(
         and _at_least(bh, tile.height * config.full_tile_coverage)
     ):
         filtered_reason = "FULL_TILE_BOX"
-    elif not _at_least(bw, config.min_box_px) or not _at_least(bh, config.min_box_px):
+    elif config.min_box_px > 0 and (
+        not _at_least(bw, config.min_box_px) or not _at_least(bh, config.min_box_px)
+    ):
         filtered_reason = "TOO_SMALL"
 
     return EvaluatedDetection(
@@ -240,7 +192,7 @@ def evaluate_detection_batch(
     raw_detections: Sequence[RawDetection],
     *,
     batch_targets: Sequence[Mapping[str, Any]],
-    tile: TileRegion,
+    tile: TileRegion | TileSpec,
     sent_size: tuple[int, int],
     frame_size: tuple[int, int],
     config: GuardrailConfig,
