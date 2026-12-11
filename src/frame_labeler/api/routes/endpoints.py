@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from frame_labeler.api.routes.system import is_disk_full, mark_enospc
 from frame_labeler.config import utc_now
 from frame_labeler.security.secrets import (
     SecretBindingError,
@@ -402,6 +403,41 @@ def create_endpoint(payload: EndpointCreateRequest, request: Request) -> dict[st
     return _serialize_endpoint(created_row, secret_store)
 
 
+def _compensate_deleted_secret(
+    db: Any,
+    secret_store: SecretStore,
+    *,
+    endpoint_id: str,
+    old_url: str,
+    old_ver: int,
+    saved_old_key: str,
+) -> bool:
+    """Restore saved_old_key ONLY when DB is confirmed unchanged at (old_url, old_ver).
+
+    Returns True when the credential remains cleared and recovery failed; returns False when
+    the old credential was restored cleanly or DB already advanced past (old_url, old_ver).
+    """
+    try:
+        with db.read_snapshot() as check_conn:
+            current_row = _fetch_endpoint_row(check_conn, endpoint_id)
+    except sqlite3.Error:
+        return True
+
+    if current_row is None:
+        return False
+
+    current_url = _canonical_stored_url(str(current_row["base_url"]))
+    current_ver = int(current_row["config_version"])
+    if current_url != old_url or current_ver != old_ver:
+        return False
+
+    try:
+        secret_store.set_api_key(endpoint_id, saved_old_key, old_url, old_ver)
+    except Exception:
+        return True
+    return False
+
+
 @router.put("/endpoints/{endpoint_id}")
 def update_endpoint(
     endpoint_id: str,
@@ -480,9 +516,67 @@ def update_endpoint(
                 if dup is not None:
                     raise HTTPException(status_code=409, detail=f"模型节点名称已存在: {new_name}")
 
+        old_name = str(existing["name"])
         old_url = _canonical_stored_url(str(existing["base_url"]))
+        old_model = str(existing["model"])
+        old_mode = str(existing["mode"])
+        old_parser = str(existing["parser_profile"])
+        old_conc = int(existing["max_concurrency"])
+        old_timeout = int(existing["timeout_sec"])
+        old_edge = int(existing["max_image_edge"])
+        old_enabled = bool(existing["enabled"])
         old_ver = int(existing["config_version"])
+
         url_changed = new_url != old_url
+        semantic_changed = (
+            url_changed
+            or new_model != old_model
+            or new_mode != old_mode
+            or new_parser != old_parser
+            or new_conc != old_conc
+            or new_timeout != old_timeout
+            or new_edge != old_edge
+            or payload.api_key is not None
+            or payload.clear_api_key
+        )
+        metadata_changed = (new_name != old_name) or (new_enabled != old_enabled)
+
+        if not semantic_changed and not metadata_changed:
+            return _serialize_endpoint(existing, secret_store)
+
+        if not semantic_changed:
+            now = utc_now()
+            try:
+                with db.write_tx() as conn:
+                    updated_count = conn.execute(
+                        """
+                        UPDATE endpoints
+                        SET name = ?,
+                            enabled = ?,
+                            updated_at = ?
+                        WHERE endpoint_id = ? AND config_version = ?
+                        """,
+                        (
+                            new_name,
+                            1 if new_enabled else 0,
+                            now,
+                            endpoint_id,
+                            old_ver,
+                        ),
+                    ).rowcount
+                    if updated_count != 1:
+                        raise HTTPException(
+                            status_code=409, detail="模型节点已被并发更新，请刷新后重试"
+                        )
+                    updated_row = _fetch_endpoint_row(conn, endpoint_id)
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(
+                    status_code=409, detail=f"模型节点名称已存在: {new_name}"
+                ) from exc
+
+            assert updated_row is not None
+            return _serialize_endpoint(updated_row, secret_store)
+
         had_key = secret_store.has_api_key(endpoint_id)
 
         # Pre-validate preserved secret binding BEFORE mutating DB config_version so a
@@ -493,10 +587,18 @@ def update_endpoint(
             except SecretBindingError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+        saved_old_key: str | None = None
+        if (url_changed or payload.clear_api_key) and had_key:
+            try:
+                saved_old_key = secret_store.get_bound_api_key(endpoint_id, old_url, old_ver)
+            except SecretBindingError:
+                saved_old_key = None
+
         # Step 1: If base_url changed or clear_api_key is requested, delete old secret + fsync FIRST
         # so any crash before or after DB commit can NEVER send the old key to the new base_url.
+        deleted_old_secret = False
         if url_changed or payload.clear_api_key:
-            secret_store.delete_api_key(endpoint_id)
+            deleted_old_secret = secret_store.delete_api_key(endpoint_id)
 
         # Step 2: Atomically update endpoints table and increment config_version inside write_tx().
         now = utc_now()
@@ -538,10 +640,48 @@ def update_endpoint(
                         status_code=409, detail="模型节点已被并发更新，请刷新后重试"
                     )
                 updated_row = _fetch_endpoint_row(conn, endpoint_id)
-        except sqlite3.IntegrityError as exc:
-            raise HTTPException(
-                status_code=409, detail=f"模型节点名称已存在: {new_name}"
-            ) from exc
+        except (sqlite3.Error, HTTPException) as exc:
+            restore_failed = False
+            if deleted_old_secret and saved_old_key is not None:
+                restore_failed = _compensate_deleted_secret(
+                    db,
+                    secret_store,
+                    endpoint_id=endpoint_id,
+                    old_url=old_url,
+                    old_ver=old_ver,
+                    saved_old_key=saved_old_key,
+                )
+            if isinstance(exc, sqlite3.IntegrityError):
+                detail = f"模型节点名称已存在: {new_name}"
+                if restore_failed:
+                    detail = f"{detail}；原凭据已清除且恢复失败，请重新配置 API Key"
+                raise HTTPException(status_code=409, detail=detail) from exc
+            if isinstance(exc, HTTPException):
+                if restore_failed and isinstance(exc.detail, str):
+                    raise HTTPException(
+                        status_code=exc.status_code,
+                        detail=f"{exc.detail}；原凭据已清除且恢复失败，请重新配置 API Key",
+                        headers=exc.headers,
+                    ) from exc
+                raise
+            if is_disk_full(exc):
+                if restore_failed:
+                    mark_enospc(request.app.state, request.app.state.config.data_dir)
+                    return JSONResponse(
+                        {
+                            "error_code": "ENOSPC",
+                            "message": "磁盘已满；原凭据已清除且恢复失败，请重新配置 API Key",
+                            "detail": None,
+                        },
+                        status_code=507,
+                    )
+                raise
+            if restore_failed:
+                raise HTTPException(
+                    status_code=500,
+                    detail="更新模型节点失败；原凭据已清除且恢复失败，请重新配置 API Key",
+                ) from exc
+            raise
 
         assert updated_row is not None
         new_ver = int(updated_row["config_version"])

@@ -305,6 +305,28 @@ class SettingsUpdateRequest(BaseModel):
         return self
 
 
+def _derive_blank_filter_preset(cfg: dict[str, Any]) -> str:
+    for preset_name, thresholds in BLANK_FILTER_PRESETS.items():
+        if all(
+            key in cfg
+            and isinstance(cfg[key], (int, float))
+            and not isinstance(cfg[key], bool)
+            and math.isclose(float(cfg[key]), float(expected), rel_tol=0.0, abs_tol=1e-9)
+            for key, expected in thresholds.items()
+        ):
+            return preset_name
+    return "custom"
+
+
+def _derive_dedup_preset(cfg: dict[str, Any]) -> str:
+    raw_hamming = cfg.get("max_hamming")
+    if isinstance(raw_hamming, int) and not isinstance(raw_hamming, bool):
+        for preset_name, expected in DEDUP_PRESETS.items():
+            if raw_hamming == expected:
+                return preset_name
+    return "custom"
+
+
 def _load_all_settings(conn: Any) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key in SETTING_KEYS:
@@ -316,6 +338,10 @@ def _load_all_settings(conn: Any) -> dict[str, Any]:
             result[key] = stored
         else:
             result[key] = default_val
+    if isinstance(result.get("blank_filter"), dict):
+        result["blank_filter"]["preset"] = _derive_blank_filter_preset(result["blank_filter"])
+    if isinstance(result.get("dedup"), dict):
+        result["dedup"]["preset"] = _derive_dedup_preset(result["dedup"])
     return result
 
 
@@ -349,30 +375,31 @@ def update_settings(payload: SettingsUpdateRequest, request: Request) -> Any:
                 patch_data = payload.blank_filter.model_dump(exclude_unset=True)
                 preset_name = patch_data.get("preset")
                 preset_defaults: dict[str, Any] = {}
-                if (
-                    preset_name in BLANK_FILTER_PRESETS
-                    and not (patch_data.keys() & BLANK_FILTER_THRESHOLD_KEYS)
-                ):
+                if preset_name in BLANK_FILTER_PRESETS:
                     preset_defaults = dict(BLANK_FILTER_PRESETS[preset_name])
                 merged = {
                     **current["blank_filter"],
                     **preset_defaults,
                     **patch_data,
                 }
-                updates["blank_filter"] = BlankFilterConfig.model_validate(merged).model_dump()
+                validated_bf = BlankFilterConfig.model_validate(merged).model_dump()
+                validated_bf["preset"] = _derive_blank_filter_preset(validated_bf)
+                updates["blank_filter"] = validated_bf
 
             if "dedup" in fields_set and payload.dedup is not None:
                 patch_data = payload.dedup.model_dump(exclude_unset=True)
                 preset_name = patch_data.get("preset")
                 preset_defaults = {}
-                if preset_name in DEDUP_PRESETS and "max_hamming" not in patch_data:
+                if preset_name in DEDUP_PRESETS:
                     preset_defaults = {"max_hamming": DEDUP_PRESETS[preset_name]}
                 merged = {
                     **current["dedup"],
                     **preset_defaults,
                     **patch_data,
                 }
-                updates["dedup"] = DedupConfig.model_validate(merged).model_dump()
+                validated_dedup = DedupConfig.model_validate(merged).model_dump()
+                validated_dedup["preset"] = _derive_dedup_preset(validated_dedup)
+                updates["dedup"] = validated_dedup
 
             if "inference_defaults" in fields_set and payload.inference_defaults is not None:
                 merged = {
@@ -412,10 +439,10 @@ def _is_within_any_root(real_candidate: str, roots: Sequence[str]) -> bool:
     return False
 
 
-def _count_directory_contents(
+def _collect_directory_contents(
     real_dir: Path, roots: Sequence[str]
-) -> tuple[int, int, int]:
-    """Return (direct_subdir_count, direct_video_count, recursive_video_count) safely."""
+) -> tuple[int, int, set[str]]:
+    """Return (direct_subdir_count, direct_video_count, unique_canonical_video_paths) safely."""
     direct_subdirs = 0
     direct_videos = 0
     seen_files: set[str] = set()
@@ -456,6 +483,14 @@ def _count_directory_contents(
                 seen_files.add(candidate_real)
 
     _walk(real_dir, is_top=True)
+    return direct_subdirs, direct_videos, seen_files
+
+
+def _count_directory_contents(
+    real_dir: Path, roots: Sequence[str]
+) -> tuple[int, int, int]:
+    """Return (direct_subdir_count, direct_video_count, recursive_video_count) safely."""
+    direct_subdirs, direct_videos, seen_files = _collect_directory_contents(real_dir, roots)
     return direct_subdirs, direct_videos, len(seen_files)
 
 
@@ -475,18 +510,19 @@ def browse_filesystem(
 
     if path is None:
         root_items: list[dict[str, Any]] = []
-        total_recursive = 0
+        unique_videos: set[str] = set()
         for root in roots:
             root_path = Path(root)
             exists = root_path.exists()
             is_dir = root_path.is_dir()
             if is_dir:
-                subdir_count, video_count, recursive_count = _count_directory_contents(
+                subdir_count, video_count, root_videos = _collect_directory_contents(
                     root_path, roots
                 )
+                recursive_count = len(root_videos)
+                unique_videos.update(root_videos)
             else:
                 subdir_count, video_count, recursive_count = 0, 0, 0
-            total_recursive += recursive_count
             root_items.append(
                 {
                     "name": root_path.name or root,
@@ -507,7 +543,7 @@ def browse_filesystem(
             "videos": [],
             "subdir_count": sum(1 for item in root_items if item["is_dir"]),
             "video_count": 0,
-            "recursive_video_count": total_recursive,
+            "recursive_video_count": len(unique_videos),
         }
 
     if not path or "\0" in path:

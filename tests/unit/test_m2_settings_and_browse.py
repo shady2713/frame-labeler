@@ -65,10 +65,11 @@ def test_m2_05_settings_defaults_persistence_and_disk_threshold(tmp_path: Path) 
         assert updated["min_free_disk_gb"] == 25.5
         assert updated["default_frame_interval_sec"] == 5.0
         assert updated["blank_filter"]["enabled"] is False
-        assert updated["blank_filter"]["preset"] == "strict"
+        assert updated["blank_filter"]["preset"] == "custom"
         assert updated["blank_filter"]["black_mean_max"] == 20.0
-        assert updated["blank_filter"]["white_mean_min"] == 245.0
+        assert updated["blank_filter"]["white_mean_min"] == 238.0
         assert updated["dedup"]["scope"] == "GLOBAL"
+        assert updated["dedup"]["preset"] == "custom"
         assert updated["dedup"]["max_hamming"] == 8
         assert updated["inference_defaults"]["batch_size"] == 12
         assert updated["inference_defaults"]["tile_mode"] == "GRID_2X2"

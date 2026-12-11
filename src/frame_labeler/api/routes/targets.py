@@ -46,8 +46,18 @@ _HEADER_ALIASES: dict[str, str] = {
     "描述": "description",
     "外观描述": "description",
     "archived": "archived",
+    "is_archived": "archived",
     "归档": "archived",
+    "是否归档": "archived",
 }
+
+_ARCHIVED_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "y", "是", "已归档"})
+_ARCHIVED_FALSE_VALUES: frozenset[str] = frozenset(
+    {"", "0", "false", "no", "n", "否", "正常", "active"}
+)
+_FATAL_HEADER_ERROR_REASONS: frozenset[str] = frozenset(
+    {"UNKNOWN_HEADER_COLUMN", "DUPLICATE_HEADER_COLUMN", "MISSING_NAME_COLUMN"}
+)
 
 
 def _has_forbidden_single_line_chars(value: str) -> bool:
@@ -146,6 +156,19 @@ class _ParsedImportRow:
     name: str
     group_name: str
     description: str
+    archived: bool = False
+    has_group_name: bool = True
+    has_description: bool = True
+    has_archived: bool = False
+
+
+@dataclass(frozen=True)
+class _HeaderInspection:
+    status: str  # "valid" | "error" | "none"
+    mapping: dict[str, int] | None = None
+    error_reason: str | None = None
+    error_message: str | None = None
+    columns: tuple[str, ...] = ()
 
 
 def _new_target_id() -> str:
@@ -236,27 +259,71 @@ def _decode_utf8_bytes(raw_bytes: bytes) -> str:
     return text
 
 
-def _detect_csv_header(cells: list[str]) -> dict[str, int] | None:
+def _inspect_header_row(cells: list[str]) -> _HeaderInspection:
     if not cells:
-        return None
-    normalized = [cell.strip().lstrip("\ufeff").lower() for cell in cells]
-    while normalized and normalized[-1] == "":
-        normalized.pop()
-    if not normalized:
-        return None
+        return _HeaderInspection(status="none")
+    raw_cells = [cell.strip().lstrip("\ufeff") for cell in cells]
+    while raw_cells and raw_cells[-1] == "":
+        raw_cells.pop()
+    if not raw_cells:
+        return _HeaderInspection(status="none")
+
+    if len(raw_cells) == 1:
+        canonical = _HEADER_ALIASES.get(raw_cells[0].lower())
+        if canonical == "name":
+            return _HeaderInspection(status="valid", mapping={"name": 0})
+        return _HeaderInspection(status="none")
 
     mapping: dict[str, int] = {}
-    for index, token in enumerate(normalized):
+    unknown_cols: list[str] = []
+    duplicate_cols: list[str] = []
+    for index, raw_cell in enumerate(raw_cells):
+        token = raw_cell.lower()
         canonical = _HEADER_ALIASES.get(token)
         if canonical is None:
-            return None
+            unknown_cols.append(raw_cell or "(空列名)")
+            continue
         if canonical in mapping:
-            return None
+            duplicate_cols.append(raw_cell)
+            continue
         mapping[canonical] = index
 
-    if "name" not in mapping:
-        return None
-    return mapping
+    has_name = "name" in mapping
+    recognized_total = len(mapping) + len(duplicate_cols)
+    if has_name and not unknown_cols and not duplicate_cols:
+        return _HeaderInspection(status="valid", mapping=mapping)
+
+    looks_like_header = has_name or len(mapping) >= 2 or (
+        recognized_total >= 2 and bool(duplicate_cols)
+    )
+    if not looks_like_header:
+        return _HeaderInspection(status="none")
+
+    if duplicate_cols:
+        return _HeaderInspection(
+            status="error",
+            error_reason="DUPLICATE_HEADER_COLUMN",
+            error_message=f"表头包含重复列: {', '.join(duplicate_cols)}",
+            columns=tuple(duplicate_cols),
+        )
+    if unknown_cols:
+        return _HeaderInspection(
+            status="error",
+            error_reason="UNKNOWN_HEADER_COLUMN",
+            error_message=f"表头包含未识别的扩展列: {', '.join(unknown_cols)}",
+            columns=tuple(unknown_cols),
+        )
+    return _HeaderInspection(
+        status="error",
+        error_reason="MISSING_NAME_COLUMN",
+        error_message="表头缺少必需的目标名称列 (name)",
+        columns=(),
+    )
+
+
+def _detect_csv_header(cells: list[str]) -> dict[str, int] | None:
+    inspection = _inspect_header_row(cells)
+    return inspection.mapping if inspection.status == "valid" else None
 
 
 def _detect_auto_format(text: str) -> str:
@@ -270,7 +337,7 @@ def _detect_auto_format(text: str) -> str:
             first_cells = next(csv.reader([first_line]), [])
         except csv.Error:
             first_cells = []
-        if _detect_csv_header(first_cells) is not None:
+        if _inspect_header_row(first_cells).status != "none":
             return "csv"
 
     in_quotes = False
@@ -333,6 +400,11 @@ def _validate_parsed_fields(
     raw_group: str | None,
     raw_desc: str | None,
     raw_line: str,
+    *,
+    raw_archived: str | None = None,
+    has_group_name: bool = True,
+    has_description: bool = True,
+    has_archived: bool = False,
 ) -> tuple[_ParsedImportRow | None, dict[str, Any] | None]:
     if _has_forbidden_single_line_chars(raw_name):
         return None, {"row": row_num, "raw": raw_line, "reason": "INVALID_NAME_CHARACTERS"}
@@ -358,11 +430,38 @@ def _validate_parsed_fields(
     if len(description) > MAX_DESCRIPTION_LENGTH:
         return None, {"row": row_num, "raw": raw_line, "reason": "DESCRIPTION_TOO_LONG"}
 
+    archived = False
+    if has_archived:
+        archived_raw = raw_archived if raw_archived is not None else ""
+        if _has_forbidden_single_line_chars(archived_raw):
+            return None, {
+                "row": row_num,
+                "raw": raw_line,
+                "reason": "INVALID_ARCHIVED",
+                "message": "归档状态值包含非法字符",
+            }
+        archived_token = archived_raw.strip().lower()
+        if archived_token in _ARCHIVED_TRUE_VALUES:
+            archived = True
+        elif archived_token in _ARCHIVED_FALSE_VALUES:
+            archived = False
+        else:
+            return None, {
+                "row": row_num,
+                "raw": raw_line,
+                "reason": "INVALID_ARCHIVED",
+                "message": f"无法识别的归档状态值: {archived_raw.strip()}",
+            }
+
     return _ParsedImportRow(
         row=row_num,
         name=name,
         group_name=group_name,
         description=description,
+        archived=archived,
+        has_group_name=has_group_name,
+        has_description=has_description,
+        has_archived=has_archived,
     ), None
 
 
@@ -381,42 +480,65 @@ def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
             if not any(cell.strip() for cell in cells):
                 continue
 
+            raw_repr = ",".join(cells)
             if not saw_first_non_empty:
                 saw_first_non_empty = True
-                detected = _detect_csv_header(cells)
-                if detected is not None:
-                    header_map = detected
+                header_info = _inspect_header_row(cells)
+                if header_info.status == "valid":
+                    header_map = header_info.mapping
                     continue
+                if header_info.status == "error":
+                    return [], [
+                        {
+                            "row": row_num,
+                            "raw": raw_repr,
+                            "reason": header_info.error_reason,
+                            "message": header_info.error_message,
+                            "columns": list(header_info.columns),
+                        }
+                    ]
 
-            raw_repr = ",".join(cells)
             if header_map is not None:
                 name_idx = header_map["name"]
                 group_idx = header_map.get("group_name")
                 desc_idx = header_map.get("description")
+                archived_idx = header_map.get("archived")
+                has_group = group_idx is not None and group_idx < len(cells)
+                has_desc = desc_idx is not None and desc_idx < len(cells)
+                has_archived = archived_idx is not None and archived_idx < len(cells)
                 raw_name = cells[name_idx] if name_idx < len(cells) else ""
-                raw_group = (
-                    cells[group_idx]
-                    if group_idx is not None and group_idx < len(cells)
-                    else ""
-                )
-                raw_desc = (
-                    cells[desc_idx]
-                    if desc_idx is not None and desc_idx < len(cells)
-                    else ""
+                raw_group = cells[group_idx] if has_group and group_idx is not None else None
+                raw_desc = cells[desc_idx] if has_desc and desc_idx is not None else None
+                raw_archived = (
+                    cells[archived_idx] if has_archived and archived_idx is not None else None
                 )
             else:
                 trimmed_cells = list(cells)
                 while len(trimmed_cells) > 3 and not trimmed_cells[-1].strip():
                     trimmed_cells.pop()
+                has_group = len(trimmed_cells) >= 2
+                has_desc = len(trimmed_cells) >= 3
+                has_archived = False
                 raw_name = trimmed_cells[0] if len(trimmed_cells) >= 1 else ""
-                raw_group = trimmed_cells[1] if len(trimmed_cells) >= 2 else ""
+                raw_group = trimmed_cells[1] if has_group else None
                 raw_desc = (
                     ",".join(trimmed_cells[2:])
                     if len(trimmed_cells) > 3
-                    else (trimmed_cells[2] if len(trimmed_cells) == 3 else "")
+                    else (trimmed_cells[2] if len(trimmed_cells) == 3 else None)
                 )
+                raw_archived = None
 
-            item, err = _validate_parsed_fields(row_num, raw_name, raw_group, raw_desc, raw_repr)
+            item, err = _validate_parsed_fields(
+                row_num,
+                raw_name,
+                raw_group,
+                raw_desc,
+                raw_repr,
+                raw_archived=raw_archived,
+                has_group_name=has_group,
+                has_description=has_desc,
+                has_archived=has_archived,
+            )
             if err is not None:
                 errors.append(err)
             elif item is not None:
@@ -457,40 +579,63 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
         if not saw_first_data:
             saw_first_data = True
             if len(parts) >= 2:
-                detected = _detect_csv_header(parts)
-                if detected is not None:
-                    header_map = detected
+                header_info = _inspect_header_row(parts)
+                if header_info.status == "valid":
+                    header_map = header_info.mapping
                     continue
+                if header_info.status == "error":
+                    return [], [
+                        {
+                            "row": row_num,
+                            "raw": raw_line,
+                            "reason": header_info.error_reason,
+                            "message": header_info.error_message,
+                            "columns": list(header_info.columns),
+                        }
+                    ]
 
         if header_map is not None:
             name_idx = header_map["name"]
             group_idx = header_map.get("group_name")
             desc_idx = header_map.get("description")
+            archived_idx = header_map.get("archived")
+            has_group = group_idx is not None and group_idx < len(parts)
+            has_desc = desc_idx is not None and desc_idx < len(parts)
+            has_archived = archived_idx is not None and archived_idx < len(parts)
             raw_name = parts[name_idx] if name_idx < len(parts) else ""
-            raw_group = (
-                parts[group_idx]
-                if group_idx is not None and group_idx < len(parts)
-                else ""
-            )
-            raw_desc = (
-                parts[desc_idx]
-                if desc_idx is not None and desc_idx < len(parts)
-                else ""
+            raw_group = parts[group_idx] if has_group and group_idx is not None else None
+            raw_desc = parts[desc_idx] if has_desc and desc_idx is not None else None
+            raw_archived = (
+                parts[archived_idx] if has_archived and archived_idx is not None else None
             )
         else:
             trimmed_parts = list(parts)
             while len(trimmed_parts) > 3 and not trimmed_parts[-1].strip():
                 trimmed_parts.pop()
+            has_group = len(trimmed_parts) >= 2
+            has_desc = len(trimmed_parts) >= 3
+            has_archived = False
             raw_name = trimmed_parts[0] if len(trimmed_parts) >= 1 else ""
-            raw_group = trimmed_parts[1] if len(trimmed_parts) >= 2 else ""
+            raw_group = trimmed_parts[1] if has_group else None
             overflow_sep = "\t" if is_tsv else ","
             raw_desc = (
                 overflow_sep.join(trimmed_parts[2:])
                 if len(trimmed_parts) > 3
-                else (trimmed_parts[2] if len(trimmed_parts) == 3 else "")
+                else (trimmed_parts[2] if len(trimmed_parts) == 3 else None)
             )
+            raw_archived = None
 
-        item, err = _validate_parsed_fields(row_num, raw_name, raw_group, raw_desc, raw_line)
+        item, err = _validate_parsed_fields(
+            row_num,
+            raw_name,
+            raw_group,
+            raw_desc,
+            raw_line,
+            raw_archived=raw_archived,
+            has_group_name=has_group,
+            has_description=has_desc,
+            has_archived=has_archived,
+        )
         if err is not None:
             errors.append(err)
         elif item is not None:
@@ -517,9 +662,15 @@ def _plan_import_operations(
     parsed_rows: list[_ParsedImportRow],
     existing_by_name: dict[str, dict[str, Any]],
     conflict_strategy: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     to_add: list[dict[str, Any]] = []
     to_update: list[dict[str, Any]] = []
+    unchanged: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
     seen_in_file: dict[str, str | None] = {}
 
@@ -540,15 +691,43 @@ def _plan_import_operations(
             existing_id = str(existing["target_id"])
             seen_in_file[item.name] = existing_id
             if conflict_strategy == "update":
-                to_update.append(
-                    {
-                        "row": item.row,
-                        "target_id": existing_id,
-                        "name": item.name,
-                        "group_name": item.group_name,
-                        "description": item.description,
-                    }
-                )
+                existing_group = str(existing["group_name"])
+                existing_desc = str(existing["description"])
+                existing_archived = bool(existing["archived"])
+                eff_group = item.group_name if item.has_group_name else existing_group
+                eff_desc = item.description if item.has_description else existing_desc
+                eff_archived = item.archived if item.has_archived else existing_archived
+                changed_fields: list[str] = []
+                if eff_group != existing_group:
+                    changed_fields.append("group_name")
+                if eff_desc != existing_desc:
+                    changed_fields.append("description")
+                if eff_archived != existing_archived:
+                    changed_fields.append("archived")
+                if not changed_fields:
+                    unchanged.append(
+                        {
+                            "row": item.row,
+                            "target_id": existing_id,
+                            "name": item.name,
+                            "group_name": eff_group,
+                            "description": eff_desc,
+                            "archived": eff_archived,
+                            "reason": "NO_CHANGES",
+                        }
+                    )
+                else:
+                    to_update.append(
+                        {
+                            "row": item.row,
+                            "target_id": existing_id,
+                            "name": item.name,
+                            "group_name": eff_group,
+                            "description": eff_desc,
+                            "archived": eff_archived,
+                            "changed_fields": changed_fields,
+                        }
+                    )
             else:
                 conflicts.append(
                     {
@@ -567,10 +746,11 @@ def _plan_import_operations(
                 "name": item.name,
                 "group_name": item.group_name,
                 "description": item.description,
+                "archived": item.archived,
             }
         )
 
-    return to_add, to_update, conflicts
+    return to_add, to_update, unchanged, conflicts
 
 
 def _load_existing_targets_map(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
@@ -801,12 +981,34 @@ async def import_targets(
 
     detected_format, parsed_rows, errors = _parse_import_payload(raw_text or "", resolved_format)
     total_rows = len(parsed_rows) + len(errors)
+    has_fatal_header_error = any(
+        err.get("reason") in _FATAL_HEADER_ERROR_REASONS for err in errors
+    )
+
+    if has_fatal_header_error:
+        return {
+            "dry_run": is_dry_run,
+            "committed": False,
+            "format": detected_format,
+            "conflict_strategy": strategy,
+            "total_rows": total_rows,
+            "added_count": 0,
+            "updated_count": 0,
+            "unchanged_count": 0,
+            "conflict_count": 0,
+            "error_count": len(errors),
+            "added": [],
+            "updated": [],
+            "unchanged": [],
+            "conflicts": [],
+            "errors": errors,
+        }
 
     db = request.app.state.database
     if is_dry_run:
         with db.read_snapshot() as conn:
             existing_map = _load_existing_targets_map(conn)
-        to_add, to_update, conflicts = _plan_import_operations(
+        to_add, to_update, unchanged, conflicts = _plan_import_operations(
             parsed_rows, existing_map, strategy
         )
         return {
@@ -817,17 +1019,19 @@ async def import_targets(
             "total_rows": total_rows,
             "added_count": len(to_add),
             "updated_count": len(to_update),
+            "unchanged_count": len(unchanged),
             "conflict_count": len(conflicts),
             "error_count": len(errors),
             "added": to_add,
             "updated": to_update,
+            "unchanged": unchanged,
             "conflicts": conflicts,
             "errors": errors,
         }
 
     with db.write_tx() as conn:
         existing_map = _load_existing_targets_map(conn)
-        to_add, to_update, conflicts = _plan_import_operations(
+        to_add, to_update, unchanged, conflicts = _plan_import_operations(
             parsed_rows, existing_map, strategy
         )
 
@@ -840,10 +1044,12 @@ async def import_targets(
                 "total_rows": total_rows,
                 "added_count": 0,
                 "updated_count": 0,
+                "unchanged_count": 0,
                 "conflict_count": len(conflicts),
                 "error_count": len(errors),
                 "added": [],
                 "updated": [],
+                "unchanged": [],
                 "conflicts": conflicts,
                 "errors": errors,
             }
@@ -851,18 +1057,20 @@ async def import_targets(
         now = utc_now()
         used_ids = {str(item["target_id"]) for item in existing_map.values()}
         added_report: list[dict[str, Any]] = []
-        insert_params: list[tuple[str, str, str, str, str, str]] = []
+        insert_params: list[tuple[str, str, str, str, int, str, str]] = []
         for entry in to_add:
             target_id = _new_target_id()
             while target_id in used_ids:
                 target_id = _new_target_id()
             used_ids.add(target_id)
+            archived_flag = bool(entry.get("archived", False))
             insert_params.append(
                 (
                     target_id,
                     entry["name"],
                     entry["group_name"],
                     entry["description"],
+                    1 if archived_flag else 0,
                     now,
                     now,
                 )
@@ -874,6 +1082,7 @@ async def import_targets(
                     "name": entry["name"],
                     "group_name": entry["group_name"],
                     "description": entry["description"],
+                    "archived": archived_flag,
                 }
             )
 
@@ -883,20 +1092,26 @@ async def import_targets(
                 INSERT INTO targets (
                     target_id, name, group_name, description, archived, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 insert_params,
             )
 
-        update_params: list[tuple[str, str, str, str]] = [
-            (entry["group_name"], entry["description"], now, entry["target_id"])
+        update_params: list[tuple[str, str, int, str, str]] = [
+            (
+                entry["group_name"],
+                entry["description"],
+                1 if bool(entry.get("archived", False)) else 0,
+                now,
+                entry["target_id"],
+            )
             for entry in to_update
         ]
         if update_params:
             conn.executemany(
                 """
                 UPDATE targets
-                SET group_name = ?, description = ?, updated_at = ?
+                SET group_name = ?, description = ?, archived = ?, updated_at = ?
                 WHERE target_id = ?
                 """,
                 update_params,
@@ -910,10 +1125,12 @@ async def import_targets(
         "total_rows": total_rows,
         "added_count": len(added_report),
         "updated_count": len(to_update),
+        "unchanged_count": len(unchanged),
         "conflict_count": len(conflicts),
         "error_count": len(errors),
         "added": added_report,
         "updated": to_update,
+        "unchanged": unchanged,
         "conflicts": conflicts,
         "errors": errors,
     }

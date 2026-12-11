@@ -10,7 +10,7 @@ from typing import Any
 
 import uvicorn
 
-from frame_labeler.api.app import create_app
+from frame_labeler.api.app import DataDirLock, DataDirLockError, create_app
 from frame_labeler.config import Config
 
 LOG_MAX_BYTES = 10 * 1024 * 1024
@@ -109,35 +109,47 @@ def configure_server_logging(
 
 def main() -> int:
     config = Config.from_env()
-
-    def request_shutdown() -> None:
-        server.should_exit = True
-
-    app = create_app(config, request_shutdown=request_shutdown)
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host=config.host,
-            port=config.port,
-            workers=1,
-            lifespan="on",
-            proxy_headers=False,
-            timeout_graceful_shutdown=10,
-        )
-    )
-    _, cleanup_logging = configure_server_logging(config)
     try:
-        if config.host == "::":
-            # Keep the launcher IPv4 loopback probe reachable for the IPv6 wildcard.
-            with socket.create_server(
-                ("::", config.port), family=socket.AF_INET6, dualstack_ipv6=True
-            ) as listener:
-                server.run(sockets=[listener])
-        else:
-            server.run()
+        data_dir_lock = DataDirLock.acquire(config.data_dir)
+    except DataDirLockError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        def request_shutdown() -> None:
+            server.should_exit = True
+
+        app = create_app(
+            config,
+            request_shutdown=request_shutdown,
+            data_dir_lock=data_dir_lock,
+        )
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host=config.host,
+                port=config.port,
+                workers=1,
+                lifespan="on",
+                proxy_headers=False,
+                timeout_graceful_shutdown=10,
+            )
+        )
+        _, cleanup_logging = configure_server_logging(config)
+        try:
+            if config.host == "::":
+                # Keep the launcher IPv4 loopback probe reachable for the IPv6 wildcard.
+                with socket.create_server(
+                    ("::", config.port), family=socket.AF_INET6, dualstack_ipv6=True
+                ) as listener:
+                    server.run(sockets=[listener])
+            else:
+                server.run()
+        finally:
+            cleanup_logging()
+        return 0 if server.started else 1
     finally:
-        cleanup_logging()
-    return 0 if server.started else 1
+        data_dir_lock.release()
 
 
 if __name__ == "__main__":
