@@ -146,14 +146,22 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
 
     const labelY = y > fontSize * 1.4 ? y - fontSize * 0.35 : Math.min(height - 4, y + fontSize * 1.1);
     const textBgHeight = fontSize * 1.25;
-    const textBgWidth = Math.max(fontSize * 3, labelText.length * fontSize * 0.62);
+    let estUnits = 0;
+    for (const ch of labelText) {
+      estUnits += ch.codePointAt(0) > 0x2e7f ? 1.05 : 0.62;
+    }
+    const textBgWidth = Math.min(
+      width,
+      Math.max(fontSize * 3, estUnits * fontSize + fontSize * 0.5)
+    );
+    const bgX = Math.max(0, Math.min(x, width - textBgWidth));
     const bgY = labelY - fontSize * 0.95;
 
     group.appendChild(
       createSvgElement("rect", {
-        x,
+        x: bgX,
         y: Math.max(0, bgY),
-        width: Math.min(width - x, textBgWidth),
+        width: textBgWidth,
         height: textBgHeight,
         fill: color,
         "fill-opacity": "0.86",
@@ -161,7 +169,7 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
     );
 
     const label = createSvgElement("text", {
-      x: x + fontSize * 0.25,
+      x: bgX + fontSize * 0.25,
       y: Math.max(fontSize * 0.95, labelY),
       fill: "#ffffff",
       "font-size": fontSize,

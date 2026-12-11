@@ -113,15 +113,20 @@ export function mount(container, ctx = {}) {
 
   let previewPage = 1;
   const previewPageSize = 50;
+  let requestedPreviewPage = 1;
   let previewTotal = 0;
   let previewTotalPages = 0;
 
   let closeSse = null;
   let fallbackPollTimer = null;
+  let pollGen = 0;
+  let pollInFlight = false;
   let appendDrawerOpen = false;
   let appendDrawerTaskId = null;
+  let appendDrawerSeq = 0;
   let appendCandidates = [];
   const appendSelectedIds = new Set();
+  const busyActionTaskIds = new Set();
 
   const customTabs = new Map();
 
@@ -444,6 +449,8 @@ export function mount(container, ctx = {}) {
   }
 
   function stopFallbackPolling() {
+    pollGen += 1;
+    pollInFlight = false;
     if (fallbackPollTimer !== null) {
       window.clearInterval(fallbackPollTimer);
       fallbackPollTimer = null;
@@ -463,20 +470,55 @@ export function mount(container, ctx = {}) {
       return;
     }
     const seq = monitorSeq;
+    const gen = ++pollGen;
+    pollInFlight = false;
     setStreamState("轮询回退中", "warn");
     fallbackPollTimer = window.setInterval(async () => {
-      if (destroyed || streamPaused || selectedTaskId !== taskId || seq !== monitorSeq) {
+      if (
+        destroyed ||
+        streamPaused ||
+        selectedTaskId !== taskId ||
+        seq !== monitorSeq ||
+        gen !== pollGen
+      ) {
         stopFallbackPolling();
         return;
       }
+      if (pollInFlight) {
+        return;
+      }
+      pollInFlight = true;
       try {
         const payload = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/monitor`);
-        if (!destroyed && !streamPaused && selectedTaskId === taskId && seq === monitorSeq) {
+        if (
+          !destroyed &&
+          !streamPaused &&
+          selectedTaskId === taskId &&
+          seq === monitorSeq &&
+          gen === pollGen
+        ) {
+          setStreamState("轮询回退中", "warn");
           applyMonitorPayload(payload);
         }
-      } catch {
-        if (!destroyed && !streamPaused && selectedTaskId === taskId && seq === monitorSeq) {
-          setStreamState("连接中断", "danger");
+      } catch (err) {
+        if (
+          !destroyed &&
+          !streamPaused &&
+          selectedTaskId === taskId &&
+          seq === monitorSeq &&
+          gen === pollGen
+        ) {
+          if (err && err.status === 404) {
+            stopStream();
+            showToast("当前任务已被删除", "warning");
+            loadTasks();
+          } else {
+            setStreamState("连接中断", "danger");
+          }
+        }
+      } finally {
+        if (gen === pollGen) {
+          pollInFlight = false;
         }
       }
     }, 2500);
@@ -713,11 +755,13 @@ export function mount(container, ctx = {}) {
 
     if (!monitor) {
       steadyHint.textContent = "";
+      appendDrawerSeq += 1;
       appendDrawer.hidden = true;
       appendDrawerOpen = false;
       appendDrawerTaskId = null;
     } else if (isActive) {
       steadyHint.textContent = "任务运行中，需先暂停后才可执行重试、按节点重跑或追加目标。";
+      appendDrawerSeq += 1;
       appendDrawer.hidden = true;
       appendDrawerOpen = false;
       appendDrawerTaskId = null;
@@ -725,6 +769,10 @@ export function mount(container, ctx = {}) {
       steadyHint.textContent = "当前处于停稳态，可执行幂等追加目标与定向重跑。";
     } else {
       steadyHint.textContent = `当前状态 ${status} 不支持停稳态变更。`;
+      appendDrawerSeq += 1;
+      appendDrawer.hidden = true;
+      appendDrawerOpen = false;
+      appendDrawerTaskId = null;
     }
   }
 
@@ -893,7 +941,7 @@ export function mount(container, ctx = {}) {
     if (activeTab === "preview" && syncKey !== lastFrameSyncKey) {
       lastFrameSyncKey = syncKey;
       if (!skipPreviewSync) {
-        loadTaskFrames(monitor.task_id, previewPage);
+        loadTaskFrames(monitor.task_id, requestedPreviewPage);
       }
     }
   }
@@ -1009,7 +1057,9 @@ export function mount(container, ctx = {}) {
     const seq = ++framesSeq;
     if (!taskId) {
       detailSeq += 1;
+      selectedFrameId = null;
       previewPage = 1;
+      requestedPreviewPage = 1;
       previewTotal = 0;
       previewTotalPages = 0;
       frameListEl.replaceChildren();
@@ -1019,6 +1069,7 @@ export function mount(container, ctx = {}) {
       return;
     }
     const targetPage = Math.max(1, Number(requestedPage) || 1);
+    requestedPreviewPage = targetPage;
     try {
       const params = new URLSearchParams({
         page: String(targetPage),
@@ -1058,6 +1109,8 @@ export function mount(container, ctx = {}) {
       updatePreviewPager();
 
       if (!frames.length) {
+        detailSeq += 1;
+        selectedFrameId = null;
         const li = document.createElement("li");
         li.className = "muted-note";
         li.textContent = "该任务暂无保留帧。";
@@ -1131,6 +1184,7 @@ export function mount(container, ctx = {}) {
       return;
     }
 
+    let submittingAppend = false;
     const listBox = document.createElement("div");
     listBox.className = "fl-group-members";
     listBox.style.maxHeight = "12rem";
@@ -1148,7 +1202,7 @@ export function mount(container, ctx = {}) {
         } else {
           appendSelectedIds.delete(target.target_id);
         }
-        submitAppendBtn.disabled = appendSelectedIds.size === 0;
+        submitAppendBtn.disabled = submittingAppend || appendSelectedIds.size === 0;
       });
       const txt = document.createElement("span");
       txt.textContent = `${target.name}（${target.group_name || "默认分组"}）`;
@@ -1167,9 +1221,10 @@ export function mount(container, ctx = {}) {
     submitAppendBtn.disabled = appendSelectedIds.size === 0;
     submitAppendBtn.addEventListener("click", async () => {
       const taskId = drawerTaskId;
-      if (!taskId || selectedTaskId !== taskId || !appendSelectedIds.size) {
+      if (submittingAppend || !taskId || selectedTaskId !== taskId || !appendSelectedIds.size) {
         return;
       }
+      submittingAppend = true;
       submitAppendBtn.disabled = true;
       try {
         const res = await apiFetch(
@@ -1187,15 +1242,17 @@ export function mount(container, ctx = {}) {
           `已追加 ${res.added_targets} 个目标，新增 ${res.added_batches} 个待执行批次`,
           "success"
         );
+        appendDrawerSeq += 1;
         appendDrawerOpen = false;
         appendDrawerTaskId = null;
         appendSelectedIds.clear();
         renderAppendDrawer();
         await selectAndMonitorTask(taskId);
       } catch (err) {
+        submittingAppend = false;
         if (!destroyed && selectedTaskId === taskId) {
           showToast(err.message || "追加目标失败", "error");
-          submitAppendBtn.disabled = false;
+          submitAppendBtn.disabled = appendSelectedIds.size === 0;
         }
       }
     });
@@ -1204,16 +1261,22 @@ export function mount(container, ctx = {}) {
   }
 
   async function openAppendTargetsDrawer() {
-    if (!selectedTaskId) {
+    if (!selectedTaskId || !QUIESCENT_STATUSES.has(currentMonitor?.status)) {
       return;
     }
     const taskId = selectedTaskId;
+    const seq = ++appendDrawerSeq;
     try {
       const [taskDetail, targetsResp] = await Promise.all([
         apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`),
         apiFetch("/api/targets?include_archived=false"),
       ]);
-      if (destroyed || selectedTaskId !== taskId) {
+      if (
+        destroyed ||
+        seq !== appendDrawerSeq ||
+        selectedTaskId !== taskId ||
+        !QUIESCENT_STATUSES.has(currentMonitor?.status)
+      ) {
         return;
       }
       const existingIds = new Set(
@@ -1226,17 +1289,18 @@ export function mount(container, ctx = {}) {
       appendDrawerOpen = true;
       renderAppendDrawer();
     } catch (error) {
-      if (!destroyed && selectedTaskId === taskId) {
+      if (!destroyed && seq === appendDrawerSeq && selectedTaskId === taskId) {
         showToast(error.message || "加载可追加目标失败", "error");
       }
     }
   }
 
   async function runTaskAction(action, body = null) {
-    if (!selectedTaskId) {
+    if (!selectedTaskId || busyActionTaskIds.has(selectedTaskId)) {
       return;
     }
     const taskId = selectedTaskId;
+    busyActionTaskIds.add(taskId);
     try {
       const opts = { method: "POST" };
       if (body !== null) {
@@ -1262,18 +1326,24 @@ export function mount(container, ctx = {}) {
       if (!destroyed && selectedTaskId === taskId) {
         showToast(error.message || "任务操作失败", "error");
       }
+    } finally {
+      busyActionTaskIds.delete(taskId);
     }
   }
 
   async function selectAndMonitorTask(taskId) {
     const seq = ++monitorSeq;
+    const normalizedTaskId = taskId || null;
+    const isTaskSwitch = normalizedTaskId !== selectedTaskId;
     framesSeq += 1;
     detailSeq += 1;
+    appendDrawerSeq += 1;
     stopStream();
 
-    selectedTaskId = taskId || null;
+    selectedTaskId = normalizedTaskId;
     selectedFrameId = null;
     previewPage = 1;
+    requestedPreviewPage = 1;
     previewTotal = 0;
     previewTotalPages = 0;
     lastFrameSyncKey = "";
@@ -1282,7 +1352,7 @@ export function mount(container, ctx = {}) {
     renderAppendDrawer();
     updatePreviewPager();
 
-    if (!selectedTaskId) {
+    if (isTaskSwitch || !selectedTaskId) {
       currentMonitor = null;
       renderBanners(null);
       updateControlsState(null);
@@ -1290,13 +1360,16 @@ export function mount(container, ctx = {}) {
       renderFrameDetail(null);
       frameListEl.replaceChildren();
       frameCountEl.textContent = "0 / 0 帧";
-      customTabs.get(activeTab)?.onActivate?.(null, null);
-      return;
+      if (!selectedTaskId) {
+        customTabs.get(activeTab)?.onActivate?.(null, null);
+        return;
+      }
+      customTabs.get(activeTab)?.onActivate?.(selectedTaskId, null);
     }
 
     try {
       const monitor = await apiFetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/monitor`);
-      if (destroyed || seq !== monitorSeq || selectedTaskId !== taskId) {
+      if (destroyed || seq !== monitorSeq || selectedTaskId !== normalizedTaskId) {
         return;
       }
       applyMonitorPayload(monitor, { skipPreviewSync: activeTab === "preview" });
@@ -1305,7 +1378,7 @@ export function mount(container, ctx = {}) {
       } else {
         customTabs.get(activeTab)?.onActivate?.(selectedTaskId, currentMonitor);
       }
-      if (destroyed || seq !== monitorSeq || selectedTaskId !== taskId) {
+      if (destroyed || seq !== monitorSeq || selectedTaskId !== normalizedTaskId) {
         return;
       }
       connectStream(selectedTaskId);
@@ -1393,7 +1466,7 @@ export function mount(container, ctx = {}) {
       "确认取消",
       { danger: true }
     );
-    if (ok && selectedTaskId === taskId) {
+    if (!destroyed && ok && selectedTaskId === taskId) {
       await runTaskAction("cancel");
     }
   });
@@ -1409,12 +1482,13 @@ export function mount(container, ctx = {}) {
       `确定将节点 ${eid} 在当前任务下产出的活跃批次标为作废并重新排队？受影响帧的跨块 NMS 将在同事务中立即重算。`,
       "确认重跑"
     );
-    if (ok && selectedTaskId === taskId) {
+    if (!destroyed && ok && selectedTaskId === taskId) {
       await runTaskAction("rerun-endpoint", { endpoint_id: eid });
     }
   });
   appendToggleBtn.addEventListener("click", () => {
     if (appendDrawerOpen) {
+      appendDrawerSeq += 1;
       appendDrawerOpen = false;
       appendDrawerTaskId = null;
       renderAppendDrawer();

@@ -100,6 +100,13 @@ class BlankFilterConfig(BaseModel):
     white_std_max: float = Field(default=12.0, ge=0.0, le=255.0)
     version: str = Field(default="blank-v1", min_length=1, max_length=64)
 
+    @field_validator("version", mode="before")
+    @classmethod
+    def _check_version(cls, v: Any) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("version 不能为空字符串")
+        return v.strip()
+
     @field_validator("enabled", mode="before")
     @classmethod
     def _check_enabled(cls, v: Any) -> bool:
@@ -140,6 +147,15 @@ class BlankFilterPatch(BaseModel):
     white_std_max: float | None = Field(default=None, ge=0.0, le=255.0)
     version: str | None = Field(default=None, min_length=1, max_length=64)
 
+    @field_validator("version", mode="before")
+    @classmethod
+    def _check_version(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("version 不能为空字符串")
+        return v.strip()
+
     @field_validator("enabled", mode="before")
     @classmethod
     def _check_enabled(cls, v: Any) -> bool | None:
@@ -176,6 +192,13 @@ class DedupConfig(BaseModel):
     max_hamming: int = Field(default=6, ge=0, le=64)
     version: str = Field(default="dhash64-v1", min_length=1, max_length=64)
 
+    @field_validator("version", mode="before")
+    @classmethod
+    def _check_version(cls, v: Any) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("version 不能为空字符串")
+        return v.strip()
+
     @field_validator("enabled", mode="before")
     @classmethod
     def _check_enabled(cls, v: Any) -> bool:
@@ -195,6 +218,15 @@ class DedupPatch(BaseModel):
     preset: PresetName | None = None
     max_hamming: int | None = Field(default=None, ge=0, le=64)
     version: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _check_version(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("version 不能为空字符串")
+        return v.strip()
 
     @field_validator("enabled", mode="before")
     @classmethod

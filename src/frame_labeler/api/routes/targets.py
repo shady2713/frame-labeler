@@ -61,7 +61,21 @@ _FATAL_HEADER_ERROR_REASONS: frozenset[str] = frozenset(
 
 
 def _has_forbidden_single_line_chars(value: str) -> bool:
-    return any(ch in value for ch in ("\x00", "\r", "\n"))
+    for ch in value:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or code == 0x7F
+            or (0x80 <= code <= 0x9F and code != 0x85)
+            or code in (0xFFFE, 0xFFFF)
+        ):
+            return True
+    return False
+
+
+def _split_lines_lf(text: str) -> list[str]:
+    """Split text strictly on CR/LF breaks so Unicode U+2028/U+2029/U+0085 never split rows."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 def _normalize_name(value: str) -> str:
@@ -293,8 +307,12 @@ def _inspect_header_row(cells: list[str]) -> _HeaderInspection:
     if has_name and not unknown_cols and not duplicate_cols:
         return _HeaderInspection(status="valid", mapping=mapping)
 
-    looks_like_header = has_name or len(mapping) >= 2 or (
-        recognized_total >= 2 and bool(duplicate_cols)
+    first_is_known_alias = raw_cells[0].lower() in _HEADER_ALIASES
+    looks_like_header = (
+        has_name
+        or len(mapping) >= 2
+        or (recognized_total >= 2 and bool(duplicate_cols))
+        or (first_is_known_alias and bool(unknown_cols))
     )
     if not looks_like_header:
         return _HeaderInspection(status="none")
@@ -327,7 +345,7 @@ def _detect_csv_header(cells: list[str]) -> dict[str, int] | None:
 
 
 def _detect_auto_format(text: str) -> str:
-    lines = [line for line in text.splitlines() if line.strip()]
+    lines = [line for line in _split_lines_lf(text) if line.strip()]
     if not lines:
         return "csv"
 
@@ -345,7 +363,7 @@ def _detect_auto_format(text: str) -> str:
     has_unquoted_tab = False
     has_unquoted_comma = False
 
-    for line in text.splitlines():
+    for line in _split_lines_lf(text):
         if not in_quotes:
             stripped = line.lstrip()
             if not stripped:
@@ -473,6 +491,7 @@ def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
     parsed_rows: list[_ParsedImportRow] = []
     errors: list[dict[str, Any]] = []
     header_map: dict[str, int] | None = None
+    header_col_count = 0
     saw_first_non_empty = False
 
     try:
@@ -486,6 +505,7 @@ def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
                 header_info = _inspect_header_row(cells)
                 if header_info.status == "valid":
                     header_map = header_info.mapping
+                    header_col_count = (max(header_map.values()) + 1) if header_map else 0
                     continue
                 if header_info.status == "error":
                     return [], [
@@ -499,6 +519,19 @@ def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
                     ]
 
             if header_map is not None:
+                if any(cell.strip() for cell in cells[header_col_count:]):
+                    errors.append(
+                        {
+                            "row": row_num,
+                            "raw": raw_repr,
+                            "reason": "EXTRA_COLUMNS",
+                            "message": (
+                                f"第 {row_num} 行存在超出表头列数"
+                                f"（{header_col_count} 列）的未映射数据"
+                            ),
+                        }
+                    )
+                    continue
                 name_idx = header_map["name"]
                 group_idx = header_map.get("group_name")
                 desc_idx = header_map.get("description")
@@ -556,14 +589,16 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
     parsed_rows: list[_ParsedImportRow] = []
     errors: list[dict[str, Any]] = []
     header_map: dict[str, int] | None = None
+    header_col_count = 0
+    header_is_tsv = False
     saw_first_data = False
 
-    for row_num, raw_line in enumerate(text.splitlines(), start=1):
+    for row_num, raw_line in enumerate(_split_lines_lf(text), start=1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
 
-        is_tsv = "\t" in raw_line
+        is_tsv = header_is_tsv or ("\t" in raw_line)
         if is_tsv:
             parts = raw_line.split("\t")
         elif "," in raw_line:
@@ -578,23 +613,37 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
 
         if not saw_first_data:
             saw_first_data = True
-            if len(parts) >= 2:
-                header_info = _inspect_header_row(parts)
-                if header_info.status == "valid":
-                    header_map = header_info.mapping
-                    continue
-                if header_info.status == "error":
-                    return [], [
-                        {
-                            "row": row_num,
-                            "raw": raw_line,
-                            "reason": header_info.error_reason,
-                            "message": header_info.error_message,
-                            "columns": list(header_info.columns),
-                        }
-                    ]
+            header_info = _inspect_header_row(parts)
+            if header_info.status == "valid":
+                header_map = header_info.mapping
+                header_col_count = (max(header_map.values()) + 1) if header_map else 0
+                header_is_tsv = "\t" in raw_line
+                continue
+            if header_info.status == "error":
+                return [], [
+                    {
+                        "row": row_num,
+                        "raw": raw_line,
+                        "reason": header_info.error_reason,
+                        "message": header_info.error_message,
+                        "columns": list(header_info.columns),
+                    }
+                ]
 
         if header_map is not None:
+            if any(part.strip() for part in parts[header_col_count:]):
+                errors.append(
+                    {
+                        "row": row_num,
+                        "raw": raw_line,
+                        "reason": "EXTRA_COLUMNS",
+                        "message": (
+                            f"第 {row_num} 行存在超出表头列数"
+                            f"（{header_col_count} 列）的未映射数据"
+                        ),
+                    }
+                )
+                continue
             name_idx = header_map["name"]
             group_idx = header_map.get("group_name")
             desc_idx = header_map.get("description")
@@ -921,7 +970,7 @@ async def import_targets(
         if isinstance(upload, UploadFile):
             filename = upload.filename
             try:
-                raw_bytes = await upload.read()
+                raw_bytes = await upload.read(MAX_IMPORT_BYTES + 1)
             finally:
                 await upload.close()
             raw_text = _decode_utf8_bytes(raw_bytes)
@@ -930,7 +979,7 @@ async def import_targets(
             if isinstance(content_val, UploadFile):
                 filename = content_val.filename
                 try:
-                    raw_bytes = await content_val.read()
+                    raw_bytes = await content_val.read(MAX_IMPORT_BYTES + 1)
                 finally:
                     await content_val.close()
                 raw_text = _decode_utf8_bytes(raw_bytes)

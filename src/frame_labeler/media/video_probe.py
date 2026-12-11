@@ -250,38 +250,72 @@ def compute_sample_sha256(path: Path) -> str:
 
 
 def compute_full_sha256(path: Path) -> str:
-    """Stream-hash the entire file in 1 MiB chunks without modifying it."""
+    """Stream-hash the entire regular file in 1 MiB chunks without following symlinks."""
+    try:
+        pre_stat = _lstat_regular_snapshot(path)
+    except OSError as exc:
+        if _is_identity_change_oserror(exc):
+            raise VideoProbeError("视频文件不可用或为符号链接") from exc
+        raise
+    if pre_stat is None:
+        raise VideoProbeError("源视频不是常规文件或为符号链接")
+
     hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            hasher.update(chunk)
+    try:
+        with _open_regular_nofollow(path) as handle:
+            st_open = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st_open.st_mode):
+                raise VideoProbeError("源视频不是常规文件或为符号链接")
+            while True:
+                chunk = handle.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError as exc:
+        if _is_identity_change_oserror(exc):
+            raise VideoProbeError("视频文件在校验期间发生变化或为符号链接") from exc
+        raise
     return hasher.hexdigest()
 
 
 def compute_file_fingerprint(path: Path) -> FileFingerprint:
     """Read-only fingerprint combining stat metadata, full SHA-256, and sample SHA-256."""
-    hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        st_before = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-        while True:
-            chunk = handle.read(HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            hasher.update(chunk)
-        sample_digest = _sample_sha256_from_handle(handle, st_before.file_size_bytes)
-        st_after = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-        if st_before != st_after:
-            raise VideoProbeError("视频文件在校验期间发生变化")
     try:
-        path_stat = take_stat_snapshot(path)
+        lstat_before = _lstat_regular_snapshot(path)
+    except OSError as exc:
+        if _is_identity_change_oserror(exc):
+            raise VideoProbeError("视频文件不可用或为符号链接") from exc
+        raise
+    if lstat_before is None:
+        raise VideoProbeError("源视频不是常规文件或为符号链接")
+
+    hasher = hashlib.sha256()
+    try:
+        with _open_regular_nofollow(path) as handle:
+            fstat_before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fstat_before.st_mode):
+                raise VideoProbeError("源视频不是常规文件或为符号链接")
+            st_before = _snapshot_from_stat_result(fstat_before)
+            while True:
+                chunk = handle.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            sample_digest = _sample_sha256_from_handle(handle, st_before.file_size_bytes)
+            st_after = _snapshot_from_stat_result(os.fstat(handle.fileno()))
+            if st_before != st_after:
+                raise VideoProbeError("视频文件在校验期间发生变化")
+    except OSError as exc:
+        if _is_identity_change_oserror(exc):
+            raise VideoProbeError("视频文件在校验期间发生变化或为符号链接") from exc
+        raise
+    try:
+        path_stat = _lstat_regular_snapshot(path)
     except OSError as exc:
         if _is_identity_change_oserror(exc):
             raise VideoProbeError("视频文件在校验期间发生变化") from exc
         raise
-    if path_stat != st_before:
+    if path_stat is None or path_stat != st_before:
         raise VideoProbeError("视频文件在校验期间被替换")
 
     return FileFingerprint(
@@ -651,11 +685,14 @@ async def probe_video(
         "ffprobe",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-print_format",
         "json",
         "-show_format",
         "-show_streams",
-        str(path),
+        "-i",
+        f"file:{os.fspath(path)}",
     ]
 
     async def _execute() -> tuple[int, bytes, bytes]:

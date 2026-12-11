@@ -749,61 +749,25 @@ export function mount(container, ctx = {}) {
     );
   }
 
-  function renderSessionFrames() {
-    thumbStrip.replaceChildren();
-    rawPreviewHost.replaceChildren();
+  let renderedThumbSessionId = null;
+  let destroyed = false;
+  let metadataSeq = 0;
 
-    if (!state.session) {
-      sessionMetaLine.textContent =
-        "尚未上传测试素材。支持单张图片（自动 EXIF 方向烘焙，<= 30 MB）或短视频（<= 500 MB）。";
-      thumbStrip.hidden = true;
-      updateControlsState();
+  function bestEffortDeleteSession(sid) {
+    if (!sid) {
       return;
     }
+    apiFetch(`/api/playground/sessions/${encodeURIComponent(sid)}`, {
+      method: "DELETE",
+    }).catch(() => {});
+  }
 
-    const frames = state.session.frames || [];
+  function renderRawPreviewOnly() {
+    rawPreviewHost.replaceChildren();
+    if (!state.session) {
+      return;
+    }
     const activeFrame = getSelectedSessionFrame();
-    if (activeFrame) {
-      state.selectedFrameName = activeFrame.file_name;
-    }
-
-    sessionMetaLine.textContent =
-      `会话 ${state.session.session_id} · ${state.session.media_type} · ${state.session.original_filename} · ` +
-      `${frames.length} 帧 · 占用 ${formatBytes(state.session.size_bytes)}`;
-
-    if (frames.length > 1) {
-      thumbStrip.hidden = false;
-      for (const frame of frames) {
-        const isCurrent = frame.file_name === state.selectedFrameName;
-        const img = el("img", {
-          className: "pg-thumb-img",
-          src: frame.image_url,
-          alt: frame.file_name,
-          loading: "lazy",
-        });
-        const label =
-          frame.target_t_ms !== null && frame.target_t_ms !== undefined
-            ? `#${frame.frame_index + 1} · ${(frame.target_t_ms / 1000).toFixed(1)}s`
-            : `#${frame.frame_index + 1} · ${frame.file_name}`;
-        const btn = el("button", { type: "button", className: "pg-thumb-btn" }, [
-          img,
-          el("span", { className: "pg-thumb-label", textContent: label }),
-        ]);
-        if (isCurrent) {
-          btn.setAttribute("aria-current", "true");
-        }
-        btn.addEventListener("click", () => {
-          state.selectedFrameName = frame.file_name;
-          renderSessionFrames();
-          renderResults();
-        });
-        thumbStrip.appendChild(btn);
-      }
-    } else {
-      thumbStrip.hidden = true;
-    }
-
-    // Show upright uploaded frame preview before the first run completes.
     if (!state.lastRun && activeFrame) {
       const caption = el("p", {
         className: "muted-note",
@@ -827,6 +791,83 @@ export function mount(container, ctx = {}) {
       rawPreviewHost.appendChild(caption);
       rawPreviewHost.appendChild(stageWrap);
     }
+  }
+
+  function syncThumbSelectionInPlace() {
+    for (const btn of thumbStrip.querySelectorAll(".pg-thumb-btn")) {
+      if (btn.dataset.frameName === state.selectedFrameName) {
+        btn.setAttribute("aria-current", "true");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    }
+  }
+
+  function renderSessionFrames() {
+    if (!state.session) {
+      renderedThumbSessionId = null;
+      thumbStrip.replaceChildren();
+      rawPreviewHost.replaceChildren();
+      sessionMetaLine.textContent =
+        "尚未上传测试素材。支持单张图片（自动 EXIF 方向烘焙，<= 30 MB）或短视频（<= 500 MB）。";
+      thumbStrip.hidden = true;
+      updateControlsState();
+      return;
+    }
+
+    const frames = state.session.frames || [];
+    const activeFrame = getSelectedSessionFrame();
+    if (activeFrame) {
+      state.selectedFrameName = activeFrame.file_name;
+    }
+
+    sessionMetaLine.textContent =
+      `会话 ${state.session.session_id} · ${state.session.media_type} · ${state.session.original_filename} · ` +
+      `${frames.length} 帧 · 占用 ${formatBytes(state.session.size_bytes)}`;
+
+    if (renderedThumbSessionId !== state.session.session_id) {
+      renderedThumbSessionId = state.session.session_id;
+      thumbStrip.replaceChildren();
+      if (frames.length > 1) {
+        thumbStrip.hidden = false;
+        for (const frame of frames) {
+          const img = el("img", {
+            className: "pg-thumb-img",
+            src: frame.image_url,
+            alt: frame.file_name,
+            loading: "lazy",
+          });
+          const label =
+            frame.target_t_ms !== null && frame.target_t_ms !== undefined
+              ? `#${frame.frame_index + 1} · ${(frame.target_t_ms / 1000).toFixed(1)}s`
+              : `#${frame.frame_index + 1} · ${frame.file_name}`;
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              className: "pg-thumb-btn",
+              dataset: { frameName: frame.file_name },
+            },
+            [img, el("span", { className: "pg-thumb-label", textContent: label })]
+          );
+          btn.addEventListener("click", () => {
+            if (state.selectedFrameName === frame.file_name) {
+              return;
+            }
+            state.selectedFrameName = frame.file_name;
+            syncThumbSelectionInPlace();
+            renderRawPreviewOnly();
+            renderResults();
+          });
+          thumbStrip.appendChild(btn);
+        }
+      } else {
+        thumbStrip.hidden = true;
+      }
+    }
+
+    syncThumbSelectionInPlace();
+    renderRawPreviewOnly();
     updateControlsState();
   }
 
@@ -935,10 +976,18 @@ export function mount(container, ctx = {}) {
     for (const epResult of run.results) {
       const card = el("article", { className: "pg-result-card" });
 
+      const frameResult =
+        (epResult.frames || []).find((f) => f.file_name === activeFrameName) ??
+        (epResult.frames || [])[0] ??
+        null;
+
+      const cardOk = frameResult ? Boolean(frameResult.ok) : Boolean(epResult.ok);
+      const cardErrCode = frameResult ? frameResult.error_code : epResult.error_code;
+
       const badge = el("span", {
         className: "pg-status-badge",
-        dataset: { ok: String(Boolean(epResult.ok)) },
-        textContent: epResult.ok ? "成功" : epResult.error_code || "失败",
+        dataset: { ok: String(cardOk) },
+        textContent: cardOk ? "成功" : cardErrCode || "失败",
       });
       card.appendChild(
         el("div", { className: "pg-result-header" }, [
@@ -953,11 +1002,6 @@ export function mount(container, ctx = {}) {
         ])
       );
 
-      const frameResult =
-        (epResult.frames || []).find((f) => f.file_name === activeFrameName) ??
-        (epResult.frames || [])[0] ??
-        null;
-
       const latencyMs = frameResult ? frameResult.latency_ms : epResult.latency_ms;
       const pTokens = frameResult ? frameResult.prompt_tokens : epResult.prompt_tokens;
       const cTokens = frameResult ? frameResult.completion_tokens : epResult.completion_tokens;
@@ -971,7 +1015,7 @@ export function mount(container, ctx = {}) {
         ])
       );
 
-      const errMsg = frameResult?.error_message || epResult.error_message;
+      const errMsg = frameResult ? frameResult.error_message : epResult.error_message;
       if (errMsg) {
         card.appendChild(el("p", { className: "notice", textContent: errMsg }));
       }
@@ -1027,18 +1071,32 @@ export function mount(container, ctx = {}) {
   }
 
   async function loadMetadata() {
+    const seq = ++metadataSeq;
     const [epRes, tgtRes] = await Promise.allSettled([
       apiFetch("/api/endpoints"),
       apiFetch("/api/targets"),
     ]);
+    if (destroyed || seq !== metadataSeq) {
+      return;
+    }
+    const failures = [];
     if (epRes.status === "fulfilled") {
       state.endpoints = extractItems(epRes.value);
+    } else {
+      failures.push(epRes.reason?.message || "加载模型节点失败");
     }
     if (tgtRes.status === "fulfilled") {
       state.targets = extractItems(tgtRes.value);
+    } else {
+      failures.push(tgtRes.reason?.message || "加载目标对象库失败");
     }
     renderEndpoints();
     renderTargetPicker();
+    if (failures.length) {
+      const msg = failures.join("；");
+      setError(msg);
+      showToast(msg, "error");
+    }
   }
 
   async function handleUpload() {
@@ -1050,30 +1108,63 @@ export function mount(container, ctx = {}) {
       setError("请先选择要上传的图片或短视频文件。");
       return;
     }
+    const isVideoUpload = /\.(mp4|mov|mkv|avi|webm|m4v)$/i.test(String(file.name || ""));
+    const form = new FormData();
+    form.append("file", file);
+    if (isVideoUpload) {
+      const rawInterval = String(intervalInput.value ?? "").trim();
+      const parsedInterval = Number(rawInterval);
+      if (!rawInterval || !Number.isFinite(parsedInterval) || parsedInterval < 0.5 || parsedInterval > 3600) {
+        setError("视频抽帧间隔必须在 0.5–3600 秒之间。");
+        return;
+      }
+      const rawMaxFrames = String(maxFramesInput.value ?? "").trim();
+      const parsedMaxFrames = Number(rawMaxFrames);
+      if (
+        !rawMaxFrames ||
+        !Number.isInteger(parsedMaxFrames) ||
+        parsedMaxFrames < 1 ||
+        parsedMaxFrames > 30
+      ) {
+        setError("最大帧数必须是 1–30 之间的整数。");
+        return;
+      }
+      form.append("interval_sec", String(parsedInterval));
+      form.append("max_frames", String(parsedMaxFrames));
+    }
+
+    const previousSid = state.session?.session_id ?? null;
     setError("");
     setInfo("");
     state.uploading = true;
     updateControlsState();
     try {
-      const form = new FormData();
-      form.append("file", file);
-      form.append("interval_sec", String(intervalInput.value || "2.0"));
-      form.append("max_frames", String(maxFramesInput.value || "8"));
       const uploaded = await apiFetch("/api/playground/upload", {
         method: "POST",
         body: form,
       });
+      if (destroyed) {
+        bestEffortDeleteSession(uploaded?.session_id);
+        return;
+      }
       state.session = uploaded;
       state.selectedFrameName = uploaded.frames?.[0]?.file_name ?? null;
       state.lastRun = null;
+      if (previousSid && previousSid !== uploaded.session_id) {
+        bestEffortDeleteSession(previousSid);
+      }
       setInfo(`素材已上传并完成预处理：共 ${uploaded.frame_count} 帧。`);
       renderSessionFrames();
       renderResults();
     } catch (error) {
-      setError(error.message || "素材上传失败");
+      if (!destroyed) {
+        setError(error.message || "素材上传失败");
+      }
     } finally {
       state.uploading = false;
-      updateControlsState();
+      if (!destroyed) {
+        updateControlsState();
+      }
     }
   }
 
@@ -1101,10 +1192,16 @@ export function mount(container, ctx = {}) {
       await apiFetch(`/api/playground/sessions/${encodeURIComponent(sid)}`, {
         method: "DELETE",
       });
+      if (destroyed) {
+        return;
+      }
       if (state.session?.session_id === sid) {
         clearLocalSessionState(`会话 ${sid} 已清理。`, "info");
       }
     } catch (error) {
+      if (destroyed) {
+        return;
+      }
       if (error && error.status === 404) {
         if (state.session?.session_id === sid) {
           clearLocalSessionState(`会话 ${sid} 已过期或不存在，已清理本地状态。`, "info");
@@ -1114,7 +1211,9 @@ export function mount(container, ctx = {}) {
       }
     } finally {
       state.clearing = false;
-      updateControlsState();
+      if (!destroyed) {
+        updateControlsState();
+      }
     }
   }
 
@@ -1152,11 +1251,21 @@ export function mount(container, ctx = {}) {
         setError("请输入至少 1 个测试目标词或从对象库勾选目标。");
         return;
       }
+      const rawOverlap = String(tileOverlapInput.value ?? "").trim();
+      const parsedOverlap = Number(rawOverlap);
+      if (
+        !rawOverlap ||
+        !Number.isFinite(parsedOverlap) ||
+        parsedOverlap < 0 ||
+        parsedOverlap > 0.4
+      ) {
+        setError("切片重叠比例必须在 0–0.4 之间（如需关闭重叠请显式输入 0）。");
+        return;
+      }
       payload.targets = customWords;
       payload.target_ids = targetIds;
       payload.tile_mode = tileModeSelect.value || "FULL";
-      payload.tile_overlap =
-        tileOverlapInput.value === "" ? 0.15 : Number(tileOverlapInput.value);
+      payload.tile_overlap = parsedOverlap;
       const coordSpace = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
       state.coordSpace = coordSpace;
       payload.coord_space = coordSpace;
@@ -1172,6 +1281,9 @@ export function mount(container, ctx = {}) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (destroyed) {
+        return;
+      }
       if (state.session?.session_id !== payload.session_id) {
         return;
       }
@@ -1179,12 +1291,14 @@ export function mount(container, ctx = {}) {
       renderSessionFrames();
       renderResults();
     } catch (error) {
-      if (state.session?.session_id === payload.session_id) {
+      if (!destroyed && state.session?.session_id === payload.session_id) {
         setError(error.message || "测试运行失败");
       }
     } finally {
       state.running = false;
-      updateControlsState();
+      if (!destroyed) {
+        updateControlsState();
+      }
     }
   }
 
@@ -1225,6 +1339,14 @@ export function mount(container, ctx = {}) {
   loadMetadata();
 
   function cleanup() {
+    destroyed = true;
+    metadataSeq += 1;
+    const activeSid = state.session?.session_id ?? null;
+    state.session = null;
+    state.selectedFrameName = null;
+    state.lastRun = null;
+    renderedThumbSessionId = null;
+    bestEffortDeleteSession(activeSid);
     container.replaceChildren();
   }
 

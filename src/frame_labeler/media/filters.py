@@ -71,7 +71,10 @@ def _require_finite_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite number")
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} must be within [{min_value}, {max_value}]") from exc
     if not math.isfinite(parsed) or not (min_value <= parsed <= max_value):
         raise ValueError(f"{field_name} must be within [{min_value}, {max_value}]")
     return parsed

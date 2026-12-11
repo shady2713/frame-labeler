@@ -11,12 +11,18 @@ const CONFLICT_REASON_LABELS = {
 
 const ERROR_REASON_LABELS = {
   EMPTY_NAME: "目标名称为空",
+  RESERVED_NAME: "目标名称不能使用导出保留列名",
   INVALID_NAME_CHARACTERS: "目标名称含非法控制字符",
   NAME_TOO_LONG: "目标名称超过长度限制",
   INVALID_GROUP_CHARACTERS: "分组名称含非法控制字符",
   GROUP_NAME_TOO_LONG: "分组名称超过长度限制",
   INVALID_DESCRIPTION_CHARACTERS: "目标描述含非法空字符",
   DESCRIPTION_TOO_LONG: "目标描述超过长度限制",
+  INVALID_ARCHIVED: "归档状态字段值无效",
+  UNKNOWN_HEADER_COLUMN: "表头包含未识别的扩展列",
+  DUPLICATE_HEADER_COLUMN: "表头包含重复列",
+  MISSING_NAME_COLUMN: "表头缺少必需的目标名称列 (name)",
+  EXTRA_COLUMNS: "数据行包含超出表头列数的未映射数据",
   MALFORMED_LINE: "行格式无法解析",
 };
 
@@ -433,6 +439,9 @@ export function mount(container, ctx = {}) {
     importPreview: null,
     importBusy: false,
   };
+  let importSeq = 0;
+  let editDialogSeq = 0;
+  const busyTargetIds = new Set();
 
   container.replaceChildren();
 
@@ -884,6 +893,7 @@ export function mount(container, ctx = {}) {
             type: "button",
             "data-action": "toggle-archive",
             "data-target-id": item.target_id,
+            ...(busyTargetIds.has(item.target_id) ? { disabled: "" } : {}),
           },
         })
       );
@@ -939,6 +949,7 @@ export function mount(container, ctx = {}) {
 
   // Edit / Create dialog logic
   function openCreateDialog() {
+    editDialogSeq += 1;
     state.editingTarget = null;
     editTitle.textContent = "新增目标";
     editIdHint.hidden = true;
@@ -955,6 +966,7 @@ export function mount(container, ctx = {}) {
   }
 
   function openEditDialog(target) {
+    editDialogSeq += 1;
     state.editingTarget = target;
     editTitle.textContent = "编辑目标";
     editIdHint.textContent = `不可变 target_id: ${target.target_id}`;
@@ -985,42 +997,66 @@ export function mount(container, ctx = {}) {
       group_name: groupInput.value.trim() || DEFAULT_GROUP_NAME,
       description: descInput.value.trim(),
     };
+    const editingTarget = state.editingTarget;
+    const reqSeq = editDialogSeq;
 
     editError.hidden = true;
     editSubmitBtn.disabled = true;
     try {
-      if (state.editingTarget) {
+      if (editingTarget) {
         const updated = await apiFetch(
-          `/api/targets/${encodeURIComponent(state.editingTarget.target_id)}`,
+          `/api/targets/${encodeURIComponent(editingTarget.target_id)}`,
           {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           }
         );
-        editDialog.close();
+        if (signal.aborted) {
+          return;
+        }
+        if (reqSeq === editDialogSeq && editDialog.open) {
+          editDialog.close();
+        }
         await loadTargets();
-        notify(`已更新目标“${updated.name}”。`, "success");
+        if (!signal.aborted) {
+          notify(`已更新目标“${updated.name}”。`, "success");
+        }
       } else {
         const created = await apiFetch("/api/targets", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        editDialog.close();
+        if (signal.aborted) {
+          return;
+        }
+        if (reqSeq === editDialogSeq && editDialog.open) {
+          editDialog.close();
+        }
         await loadTargets();
-        notify(`已新增目标“${created.name}”（${created.target_id}）。`, "success");
+        if (!signal.aborted) {
+          notify(`已新增目标“${created.name}”（${created.target_id}）。`, "success");
+        }
       }
     } catch (error) {
-      editError.textContent = error.message || "保存失败";
-      editError.hidden = false;
+      if (!signal.aborted && reqSeq === editDialogSeq) {
+        editError.textContent = error.message || "保存失败";
+        editError.hidden = false;
+      }
     } finally {
-      editSubmitBtn.disabled = false;
+      if (!signal.aborted && reqSeq === editDialogSeq) {
+        editSubmitBtn.disabled = false;
+      }
     }
   }
 
   async function handleToggleArchive(target, triggerButton) {
+    if (busyTargetIds.has(target.target_id)) {
+      return;
+    }
     const nextArchived = !target.archived;
+    busyTargetIds.add(target.target_id);
     if (triggerButton) {
       triggerButton.disabled = true;
     }
@@ -1030,24 +1066,33 @@ export function mount(container, ctx = {}) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ archived: nextArchived }),
       });
+      if (signal.aborted) {
+        return;
+      }
       await loadTargets();
-      notify(
-        nextArchived
-          ? `已归档目标“${target.name}”（历史任务快照不受影响）。`
-          : `已恢复目标“${target.name}”。`,
-        "success"
-      );
+      if (!signal.aborted) {
+        notify(
+          nextArchived
+            ? `已归档目标“${target.name}”（历史任务快照不受影响）。`
+            : `已恢复目标“${target.name}”。`,
+          "success"
+        );
+      }
     } catch (error) {
-      notify(error.message || "更新目标归档状态失败", "error");
+      if (!signal.aborted) {
+        notify(error.message || "更新目标归档状态失败", "error");
+      }
     } finally {
-      if (triggerButton) {
-        triggerButton.disabled = false;
+      busyTargetIds.delete(target.target_id);
+      if (!signal.aborted) {
+        renderTable();
       }
     }
   }
 
   // Bulk import dialog logic
   function clearImportPreview() {
+    importSeq += 1;
     state.importPreview = null;
     previewContainer.hidden = true;
     previewContainer.replaceChildren();
@@ -1171,7 +1216,7 @@ export function mount(container, ctx = {}) {
       );
       const errorRows = report.errors.slice(0, MAX_PREVIEW_SAMPLE_ROWS).map((item) => [
         String(item.row),
-        formatErrorReason(item.reason),
+        item.message ? String(item.message) : formatErrorReason(item.reason),
         String(item.raw ?? ""),
       ]);
       previewContainer.appendChild(buildPreviewTable(["行号", "原因", "原始内容"], errorRows));
@@ -1252,32 +1297,49 @@ export function mount(container, ctx = {}) {
     });
   }
 
+  function canCommitPreview(report) {
+    if (!report) {
+      return false;
+    }
+    const blockedByErrorMode =
+      report.conflict_strategy === "error" &&
+      (report.conflict_count > 0 || report.error_count > 0);
+    const hasChanges = report.added_count > 0 || report.updated_count > 0;
+    return !blockedByErrorMode && hasChanges;
+  }
+
   async function handleImportPreview() {
     if (state.importBusy) {
       return;
     }
+    const reqId = ++importSeq;
     state.importBusy = true;
     importPreviewBtn.disabled = true;
     importCommitBtn.disabled = true;
     try {
       const report = await submitImportRequest(true);
+      if (signal.aborted || reqId !== importSeq) {
+        return;
+      }
       if (!report) {
         return;
       }
       state.importPreview = report;
       renderImportReport(report);
-      const blockedByErrorMode =
-        report.conflict_strategy === "error" &&
-        (report.conflict_count > 0 || report.error_count > 0);
-      const hasChanges = report.added_count > 0 || report.updated_count > 0;
-      importCommitBtn.disabled = blockedByErrorMode || !hasChanges;
+      importCommitBtn.disabled = !canCommitPreview(report);
     } catch (error) {
+      if (signal.aborted || reqId !== importSeq) {
+        return;
+      }
       clearImportPreview();
       importError.textContent = error.message || "预览失败";
       importError.hidden = false;
     } finally {
-      state.importBusy = false;
-      importPreviewBtn.disabled = false;
+      if (!signal.aborted) {
+        state.importBusy = false;
+        importPreviewBtn.disabled = false;
+        importCommitBtn.disabled = !canCommitPreview(state.importPreview);
+      }
     }
   }
 
@@ -1286,11 +1348,15 @@ export function mount(container, ctx = {}) {
     if (state.importBusy || !state.importPreview) {
       return;
     }
+    const reqId = importSeq;
     state.importBusy = true;
     importPreviewBtn.disabled = true;
     importCommitBtn.disabled = true;
     try {
       const report = await submitImportRequest(false);
+      if (signal.aborted || reqId !== importSeq) {
+        return;
+      }
       if (!report) {
         return;
       }
@@ -1298,19 +1364,31 @@ export function mount(container, ctx = {}) {
       renderImportReport(report);
       if (report.committed) {
         await loadTargets();
-        notify(
-          `批量导入完成：新增 ${report.added_count} 条，更新 ${report.updated_count} 条，冲突 ${report.conflict_count} 条。`,
-          "success"
-        );
+        if (!signal.aborted) {
+          notify(
+            `批量导入完成：新增 ${report.added_count} 条，更新 ${report.updated_count} 条，冲突 ${report.conflict_count} 条。`,
+            "success"
+          );
+        }
       } else {
-        notify(`批量导入未提交：检测到 ${report.conflict_count} 条冲突。`, "error");
+        const errCnt = Number(report.error_count ?? 0);
+        const confCnt = Number(report.conflict_count ?? 0);
+        notify(
+          `批量导入未提交：检测到 ${confCnt} 条冲突，${errCnt} 条格式/表头错误。`,
+          "error"
+        );
       }
     } catch (error) {
-      importError.textContent = error.message || "提交导入失败";
-      importError.hidden = false;
+      if (!signal.aborted && reqId === importSeq) {
+        importError.textContent = error.message || "提交导入失败";
+        importError.hidden = false;
+      }
     } finally {
-      state.importBusy = false;
-      importPreviewBtn.disabled = false;
+      if (!signal.aborted) {
+        state.importBusy = false;
+        importPreviewBtn.disabled = false;
+        importCommitBtn.disabled = !canCommitPreview(state.importPreview);
+      }
     }
   }
 
@@ -1328,11 +1406,17 @@ export function mount(container, ctx = {}) {
         mode: "same-origin",
         headers: { "X-Requested-With": "frame-labeler" },
       });
+      if (signal.aborted) {
+        return;
+      }
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         throw new Error(body?.message ?? `导出失败（${response.status}）`);
       }
       const blob = await response.blob();
+      if (signal.aborted) {
+        return;
+      }
       const objectUrl = URL.createObjectURL(blob);
       const link = createEl("a", {
         attrs: { href: objectUrl, download: "targets.csv" },
@@ -1343,9 +1427,13 @@ export function mount(container, ctx = {}) {
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       notify("已开始下载 targets.csv。", "success");
     } catch (error) {
-      notify(error.message || "导出 CSV 失败", "error");
+      if (!signal.aborted) {
+        notify(error.message || "导出 CSV 失败", "error");
+      }
     } finally {
-      exportButton.disabled = false;
+      if (!signal.aborted) {
+        exportButton.disabled = false;
+      }
     }
   }
 
@@ -1422,9 +1510,13 @@ export function mount(container, ctx = {}) {
   );
 
   editCancelBtn.addEventListener("click", () => editDialog.close(), { signal });
+  editDialog.addEventListener("close", () => {
+    editDialogSeq += 1;
+  }, { signal });
   editForm.addEventListener("submit", handleEditSubmit, { signal });
 
   importCloseBtn.addEventListener("click", () => importDialog.close(), { signal });
+  importDialog.addEventListener("close", clearImportPreview, { signal });
   importPreviewBtn.addEventListener("click", handleImportPreview, { signal });
   importForm.addEventListener("submit", handleImportCommit, { signal });
 

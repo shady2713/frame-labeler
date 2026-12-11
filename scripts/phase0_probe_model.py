@@ -52,13 +52,18 @@ _BBOX_REQUIRED_KEYS = frozenset({"target", "bbox"})
 _BBOX_ALLOWED_KEYS = frozenset({"target", "bbox", "confidence"})
 
 
-def _load_production_helpers() -> tuple[Callable[..., Any] | None, Callable[..., Any] | None]:
-    """Reuse production parsers and view preparation when frame_labeler is importable."""
+def _load_production_helpers() -> tuple[
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+]:
+    """Reuse production parsers, prompts, and view preparation when importable."""
     try:
         from frame_labeler.inference.parsers import get_parser
+        from frame_labeler.inference.prompts import build_batch_prompt
         from frame_labeler.media.tiling import prepare_view_image
 
-        return get_parser, prepare_view_image
+        return get_parser, prepare_view_image, build_batch_prompt
     except ImportError:
         repo_src = Path(__file__).resolve().parents[1] / "src"
         if (repo_src / "frame_labeler").is_dir():
@@ -67,15 +72,16 @@ def _load_production_helpers() -> tuple[Callable[..., Any] | None, Callable[...,
                 sys.path.insert(0, repo_src_str)
             try:
                 from frame_labeler.inference.parsers import get_parser
+                from frame_labeler.inference.prompts import build_batch_prompt
                 from frame_labeler.media.tiling import prepare_view_image
 
-                return get_parser, prepare_view_image
+                return get_parser, prepare_view_image, build_batch_prompt
             except ImportError:
-                return None, None
-        return None, None
+                return None, None, None
+        return None, None, None
 
 
-_PROD_GET_PARSER, _PROD_PREPARE_VIEW_IMAGE = _load_production_helpers()
+_PROD_GET_PARSER, _PROD_PREPARE_VIEW_IMAGE, _PROD_BUILD_BATCH_PROMPT = _load_production_helpers()
 
 
 @dataclass(frozen=True)
@@ -405,27 +411,37 @@ def make_image_url(
 
 
 def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
+    if _PROD_BUILD_BATCH_PROMPT is not None:
+        mode = "CLASSIFICATION" if profile == "json_cls" else "DETECTION"
+        return _PROD_BUILD_BATCH_PROMPT(
+            [{"name": name} for name in targets],
+            mode=mode,
+            parser_profile=profile,
+            coord_space=coord_space,
+        )
     target_list = json.dumps(targets, ensure_ascii=False)
     if profile == "json_cls":
         return (
             f"Targets: {target_list}\n"
-            "Return only one JSON object mapping every listed target to true or false, "
-            "using the exact names. Decide whether each target is present in the image."
+            "Return only one JSON object mapping every listed target name to true or false, "
+            "using the exact target names with no omissions or extra keys."
         )
-    units = "normalized to 0–1000" if coord_space == "normalized" else "in sent-image pixels"
+    units = "normalized to 0-1000" if coord_space == "normalized" else "in sent-image pixels"
     prompt = (
         f"Targets: {target_list}\n"
-        "Locate all instances of the listed targets. Use the exact target names and "
-        f"top-left, bottom-right coordinates {units}. "
+        "Locate all instances of the listed targets in this image. "
+        "Use the exact target names and [x1, y1, x2, y2] top-left, "
+        f"bottom-right coordinates {units}. "
     )
-    if profile == "json_bbox":
+    if profile == "wevisone_token":
         return prompt + (
-            'Return only a JSON list of {"target":"<name>","bbox":[x1,y1,x2,y2]} '
-            "objects, or [] when no listed targets are present."
+            "Return only <|object_ref_start|>{target}<|object_ref_end|>"
+            "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|> records, "
+            "or None when no listed targets are present."
         )
     return prompt + (
-        f"Return only {TOKEN_TARGET}{TOKEN_BOX} records, one per detection, "
-        "or None when no listed targets are present."
+        'Return only a JSON array of {"target": "<exact_name>", "bbox": [x1, y1, x2, y2]} '
+        "objects, or [] when no listed targets are present."
     )
 
 
@@ -672,7 +688,9 @@ def detection_judgments(detections: list[dict], targets: list[str], exhaustive: 
     for target in targets:
         reasons = {box["filtered_reason"] for box in detections if box["target"] == target}
         if None in reasons:
-            result[target] = judgment("POSITIVE")
+            has_extra_filtered = any(r is not None for r in reasons)
+            reason_val = "HAS_FILTERED_EXTRA" if has_extra_filtered else None
+            result[target] = judgment("POSITIVE", reason_val)
         elif reasons:
             result[target] = judgment("UNJUDGED", "FILTERED_ONLY:" + ",".join(sorted(reasons)))
         elif unknown_target:
@@ -691,6 +709,8 @@ def decode_response(status: int, raw: object) -> tuple[str | None, str | None, s
     finish = first.get("finish_reason") if isinstance(first, dict) else None
     reason = finish if isinstance(finish, str) else None
     if status != 200:
+        if 500 <= status <= 599:
+            return reason, None, "HTTP_5XX"
         return reason, None, f"HTTP_{status}"
     if not isinstance(first, dict):
         return reason, None, "INVALID_RESPONSE"
@@ -1134,7 +1154,7 @@ def endpoint_url(base_url: str) -> tuple[str, bool]:
         or url.fragment
     ):
         raise ValueError("base URL must be HTTP(S) without credentials, query or fragment")
-    url = url.copy_with(path=(url.path.rstrip("/") or "/v1") + "/chat/completions")
+    url = url.copy_with(path=url.path.rstrip("/") + "/chat/completions")
     host = url.host.rstrip(".").lower()
     try:
         loopback = ipaddress.ip_address(host).is_loopback
@@ -1194,7 +1214,7 @@ def arguments() -> argparse.ArgumentParser:
             "png is an explicit lossless opt-in deviation recorded in the report)"
         ),
     )
-    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument(
         "--retries", type=int, default=0, help="additional attempts per failed batch"

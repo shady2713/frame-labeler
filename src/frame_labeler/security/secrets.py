@@ -58,7 +58,7 @@ def normalize_base_url(url: str) -> str:
     stripped = url.strip()
     if not stripped:
         raise ValueError("base_url 不能为空")
-    if any(ch.isspace() or ord(ch) < 32 for ch in stripped):
+    if any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in stripped):
         raise ValueError("base_url 不能包含空白或控制字符")
     if "\\" in stripped:
         raise ValueError("base_url 不能包含反斜杠")
@@ -91,9 +91,22 @@ def normalize_base_url(url: str) -> str:
         port = None
 
     host_part = f"[{host}]" if ":" in host else host
+    if ":" not in host:
+        try:
+            host.encode("idna")
+        except UnicodeError as exc:
+            raise ValueError("base_url 主机名格式非法") from exc
     netloc = f"{host_part}:{port}" if port is not None else host_part
     path = parsed.path.rstrip("/")
-    return f"{scheme}://{netloc}{path}"
+    canonical = f"{scheme}://{netloc}{path}"
+    try:
+        # Ensure downstream httpx URL parser accepts the canonicalized base_url.
+        import httpx
+
+        httpx.URL(canonical)
+    except Exception as exc:
+        raise ValueError("base_url 格式非法") from exc
+    return canonical
 
 
 def _validate_config_version(config_version: int) -> int:
@@ -252,10 +265,15 @@ class SecretStore:
             self._atomic_write_locked({"endpoints": endpoints})
             return True
 
+    def validate_store(self) -> None:
+        """Strictly validate secrets.json (reject symlinks/corrupt JSON) before DB mutations."""
+        with self._lock:
+            self._load_payload(strict=True)
+
     def has_api_key(self, endpoint_id: str) -> bool:
         """Return True if endpoint_id has a non-empty secret entry stored."""
         with self._lock:
-            if not self.path.exists():
+            if self.path.is_symlink() or not self.path.exists():
                 return False
             payload = self._load_payload(strict=False)
             record = payload["endpoints"].get(endpoint_id)

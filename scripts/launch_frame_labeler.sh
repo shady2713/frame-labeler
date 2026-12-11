@@ -30,6 +30,11 @@ fi
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8765}
 DATA_DIR=${DATA_DIR:-$HOME/frame-labeler-data}
+if [[ "$DATA_DIR" == "~" ]]; then
+    DATA_DIR="$HOME"
+elif [[ "$DATA_DIR" == "~/"* ]]; then
+    DATA_DIR="$HOME/${DATA_DIR#\~/}"
+fi
 export HOST PORT DATA_DIR
 LOG_FILE="$DATA_DIR/logs/server.log"
 
@@ -109,8 +114,13 @@ wait_for_service() {
 
         if [[ -n "$child_pid" ]]; then
             if ! kill -0 "$child_pid" 2>/dev/null; then
-                local recent_log
-                recent_log=$(tail -c "+$((log_offset + 1))" -- "$LOG_FILE" 2>/dev/null | tail -n 12 || true)
+                local recent_log current_size effective_offset
+                current_size=$(stat -c %s -- "$LOG_FILE" 2>/dev/null || echo 0)
+                effective_offset=$log_offset
+                if ((current_size < effective_offset)); then
+                    effective_offset=0
+                fi
+                recent_log=$(tail -c "+$((effective_offset + 1))" -- "$LOG_FILE" 2>/dev/null | tail -n 12 || true)
                 if [[ "${recent_log,,}" == *"address already in use"* ]]; then
                     fail "端口 $PORT 已被其他服务占用。"$'\n'"$recent_log"
                 fi
@@ -131,7 +141,13 @@ wait_for_service() {
     done
 }
 
+if [[ -L "$DATA_DIR/logs" || -L "$LOG_FILE" ]]; then
+    fail "日志路径不能为符号链接。"
+fi
 mkdir -p -- "$DATA_DIR/logs" || fail "无法创建数据目录。"
+if [[ -L "$DATA_DIR/logs" || -L "$LOG_FILE" ]]; then
+    fail "日志路径不能为符号链接。"
+fi
 if [[ -L "$DATA_DIR/frame-labeler.lock" ]]; then
     fail "单实例锁文件不能为符号链接。"
 fi

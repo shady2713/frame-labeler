@@ -164,11 +164,14 @@ export function mount(container, ctx = {}) {
   let targetSearchText = "";
   let estimateTimer = null;
   let estimateSeq = 0;
+  let refreshSeq = 0;
+  let tasksSeq = 0;
   let submittingTask = false;
   let runningSampleTest = false;
   let sampleTestSeq = 0;
   let lastSampleData = null;
   let selectedSampleIdx = 0;
+  const busyTaskRowIds = new Set();
 
   container.replaceChildren();
 
@@ -329,7 +332,7 @@ export function mount(container, ctx = {}) {
     ],
     "FULL"
   );
-  const tileOverlapInput = createNumberInput("tk-overlap", { min: 0, max: 0.4, step: 0.05, value: 0.15 });
+  const tileOverlapInput = createNumberInput("tk-overlap", { min: 0, max: 0.4, step: 0.01, value: 0.15 });
   const batchSizeInput = createNumberInput("tk-batch-size", { min: 1, max: 200, step: 1, value: 8 });
   const coordSpaceSelect = createSelect(
     "tk-coord-space",
@@ -340,11 +343,11 @@ export function mount(container, ctx = {}) {
     "normalized"
   );
   const minBoxPxInput = createNumberInput("tk-min-box-px", { min: 0, max: 4096, step: 1, value: 8 });
-  const maxBoxCovInput = createNumberInput("tk-max-box-cov", { min: 0.05, max: 1, step: 0.01, value: 0.95 });
+  const maxBoxCovInput = createNumberInput("tk-max-box-cov", { min: 0.01, max: 1, step: 0.01, value: 0.95 });
   const fullTileCovInput = createNumberInput("tk-full-tile-cov", { min: 0, max: 1, step: 0.01, value: 0.95 });
-  const nmsIouInput = createNumberInput("tk-nms-iou", { min: 0.05, max: 1, step: 0.05, value: 0.5 });
+  const nmsIouInput = createNumberInput("tk-nms-iou", { min: 0.01, max: 1, step: 0.01, value: 0.5 });
   const maxRetriesInput = createNumberInput("tk-max-retries", { min: 0, max: 10, step: 1, value: 2 });
-  const cooldownInput = createNumberInput("tk-cooldown-sec", { min: 1, max: 3600, step: 5, value: 60 });
+  const cooldownInput = createNumberInput("tk-cooldown-sec", { min: 1, max: 3600, step: 1, value: 60 });
 
   const blankEnabledSelect = createSelect(
     "tk-blank-enabled",
@@ -1356,26 +1359,44 @@ export function mount(container, ctx = {}) {
       });
       ops.appendChild(openBtn);
 
+      const isRowBusy = busyTaskRowIds.has(task.task_id);
       if (task.status === "QUEUED" || task.status === "PAUSED") {
         const runBtn = document.createElement("button");
         runBtn.type = "button";
         runBtn.style.padding = "0.3rem 0.6rem";
         runBtn.style.fontSize = "0.82rem";
         runBtn.textContent = task.status === "QUEUED" ? "启动" : "继续";
+        runBtn.disabled = isRowBusy;
         runBtn.addEventListener("click", async () => {
+          if (busyTaskRowIds.has(task.task_id)) {
+            return;
+          }
           const action = task.status === "QUEUED" ? "start" : "resume";
+          const actionLabel = runBtn.textContent;
+          busyTaskRowIds.add(task.task_id);
+          runBtn.disabled = true;
           try {
             await apiFetch(`/api/tasks/${encodeURIComponent(task.task_id)}/${action}`, {
               method: "POST",
             });
-            showToast(`任务“${task.name}”已${runBtn.textContent}`, "success");
+            if (destroyed) {
+              return;
+            }
+            showToast(`任务“${task.name}”已${actionLabel}`, "success");
             if (openWorkspace) {
               openWorkspace(task.task_id);
             } else {
               await loadTasksOnly();
             }
           } catch (err) {
-            showToast(err.message || "启动任务失败", "error");
+            if (!destroyed) {
+              showToast(err.message || "启动任务失败", "error");
+            }
+          } finally {
+            busyTaskRowIds.delete(task.task_id);
+            if (!destroyed) {
+              renderTaskHistory();
+            }
           }
         });
         ops.appendChild(runBtn);
@@ -1387,17 +1408,22 @@ export function mount(container, ctx = {}) {
       delBtn.style.padding = "0.3rem 0.6rem";
       delBtn.style.fontSize = "0.82rem";
       delBtn.textContent = "删除";
-      delBtn.disabled = ACTIVE_STATUSES.has(task.status);
+      delBtn.disabled = ACTIVE_STATUSES.has(task.status) || isRowBusy;
       delBtn.addEventListener("click", async () => {
+        if (busyTaskRowIds.has(task.task_id)) {
+          return;
+        }
         const ok = await confirmDialog(
           "删除任务",
           `确定删除任务“${task.name}”及其保留帧文件？该操作不可恢复（若正在导出将被拒绝）。`,
           "确认删除",
           { danger: true }
         );
-        if (!ok) {
+        if (!ok || destroyed || busyTaskRowIds.has(task.task_id)) {
           return;
         }
+        busyTaskRowIds.add(task.task_id);
+        delBtn.disabled = true;
         try {
           const result = await apiFetch(`/api/tasks/${encodeURIComponent(task.task_id)}`, {
             method: "DELETE",
@@ -1423,6 +1449,11 @@ export function mount(container, ctx = {}) {
           if (!destroyed) {
             showToast(err.message || "删除任务失败", "error");
           }
+        } finally {
+          busyTaskRowIds.delete(task.task_id);
+          if (!destroyed) {
+            renderTaskHistory();
+          }
         }
       });
       ops.appendChild(delBtn);
@@ -1434,21 +1465,24 @@ export function mount(container, ctx = {}) {
   }
 
   async function loadTasksOnly() {
+    const tSeq = ++tasksSeq;
     try {
       const data = await apiFetch("/api/tasks");
-      if (destroyed) {
+      if (destroyed || tSeq !== tasksSeq) {
         return;
       }
       tasksList = Array.isArray(data.items) ? data.items : [];
       renderTaskHistory();
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && tSeq === tasksSeq) {
         showToast(error.message || "加载任务列表失败", "error");
       }
     }
   }
 
   async function refresh(applyDefaults = false) {
+    const rSeq = ++refreshSeq;
+    const tSeq = ++tasksSeq;
     setFormNotice("");
     try {
       const [settings, targetsData, endpointsData, tasksData] = await Promise.all([
@@ -1460,21 +1494,29 @@ export function mount(container, ctx = {}) {
       if (destroyed) {
         return;
       }
-      const isInitial = settingsCache === null;
-      settingsCache = settings;
-      if (isInitial || applyDefaults) {
-        applySettingsDefaults(settings);
+      if (rSeq === refreshSeq) {
+        const isInitial = settingsCache === null;
+        const prevRootsJson = JSON.stringify(settingsCache?.allowed_video_roots ?? null);
+        const nextRootsJson = JSON.stringify(settings?.allowed_video_roots ?? null);
+        settingsCache = settings;
+        if (isInitial || applyDefaults) {
+          applySettingsDefaults(settings);
+        }
+        if (!isInitial && prevRootsJson !== nextRootsJson) {
+          dirPicker.reload();
+        }
+        targetsList = Array.isArray(targetsData.items) ? targetsData.items : [];
+        endpointsList = Array.isArray(endpointsData.items) ? endpointsData.items : [];
+        renderTargetsSelector();
+        renderEndpointsSelector();
+        updateActionState();
       }
-      targetsList = Array.isArray(targetsData.items) ? targetsData.items : [];
-      endpointsList = Array.isArray(endpointsData.items) ? endpointsData.items : [];
-      tasksList = Array.isArray(tasksData.items) ? tasksData.items : [];
-
-      renderTargetsSelector();
-      renderEndpointsSelector();
-      renderTaskHistory();
-      updateActionState();
+      if (tSeq === tasksSeq) {
+        tasksList = Array.isArray(tasksData.items) ? tasksData.items : [];
+        renderTaskHistory();
+      }
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && rSeq === refreshSeq) {
         setFormNotice(error.message || "加载任务配置数据失败", "danger");
       }
     }

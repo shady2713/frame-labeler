@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import Any
 
 from frame_labeler.db.repositories import TILE_COUNTS
@@ -87,10 +88,10 @@ def estimate_task_requests(
     requests_per_frame = views_per_frame * batches_per_view
 
     estimated_raw_frames = 0
+    interval_ms = Decimal(str(frame_interval_sec)) * Decimal(1000)
     for duration_ms in video_durations_ms:
         if duration_ms > 0:
-            duration_sec = duration_ms / 1000.0
-            estimated_raw_frames += max(1, math.floor(duration_sec / frame_interval_sec))
+            estimated_raw_frames += max(1, int(Decimal(duration_ms) // interval_ms))
 
     group_names = {_normalize_group_name(target.get("group_name")) for target in targets}
     return {

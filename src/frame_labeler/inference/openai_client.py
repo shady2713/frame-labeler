@@ -183,9 +183,10 @@ def validate_chat_completion_response(
     if isinstance(usage, dict):
         raw_pt = usage.get("prompt_tokens")
         raw_ct = usage.get("completion_tokens")
-        if type(raw_pt) is int:
+        max_sqlite_int = (1 << 63) - 1
+        if type(raw_pt) is int and 0 <= raw_pt <= max_sqlite_int:
             prompt_tokens = raw_pt
-        if type(raw_ct) is int:
+        if type(raw_ct) is int and 0 <= raw_ct <= max_sqlite_int:
             completion_tokens = raw_ct
 
     if finish_reason_raw != "stop":

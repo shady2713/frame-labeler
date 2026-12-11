@@ -221,7 +221,7 @@ def _bake_uploaded_image(
 ) -> tuple[int, int, int]:
     """Enforce pixel ceiling, apply ImageOps.exif_transpose, strip EXIF, save upright JPEG."""
     try:
-        with Image.open(raw_path) as opened:
+        with Image.open(raw_path, formats=("JPEG", "PNG", "WEBP")) as opened:
             orig_w, orig_h = opened.size
             if orig_w <= 0 or orig_h <= 0:
                 raise PlaygroundValidationError("上传图像尺寸无效")
@@ -231,7 +231,34 @@ def _bake_uploaded_image(
                 )
             opened.load()
             transposed = ImageOps.exif_transpose(opened)
-            rgb = transposed.convert("RGB")
+            if transposed.mode.startswith("I;16"):
+                rgb = transposed.point(
+                    lambda p: p * (255.0 / 65535.0), mode="L"
+                ).convert("RGB")
+            elif transposed.mode in ("I", "F"):
+                extrema = transposed.getextrema()
+                lo = float(extrema[0]) if isinstance(extrema, tuple) else 0.0
+                hi = float(extrema[1]) if isinstance(extrema, tuple) else 255.0
+                if hi > 255.0 or lo < 0.0:
+                    span = hi - lo
+                    if span > 0.0:
+                        scale = 255.0 / span
+                        rgb = transposed.point(
+                            lambda p, _lo=lo, _s=scale: (p - _lo) * _s, mode="L"
+                        ).convert("RGB")
+                    else:
+                        val = max(0, min(255, round(hi * (255.0 / 65535.0))))
+                        rgb = Image.new("RGB", transposed.size, (val, val, val))
+                else:
+                    rgb = transposed.convert("L").convert("RGB")
+            elif transposed.mode in ("RGBA", "LA", "PA") or (
+                transposed.mode == "P" and "transparency" in transposed.info
+            ):
+                rgba = transposed.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+            else:
+                rgb = transposed.convert("RGB")
             width, height = rgb.size
             # Omit exif parameter so all EXIF tags (including Orientation) are stripped.
             rgb.save(dest_path, format="JPEG", quality=92)
@@ -461,6 +488,8 @@ class PlaygroundService:
 
     def clear_tmp_dir(self) -> None:
         """Remove all contents inside playground_tmp/ (for startup recovery)."""
+        if self.root_dir.is_symlink():
+            raise PlaygroundForbiddenError("禁止通过符号链接访问暂存根目录")
         self.root_dir.mkdir(parents=True, exist_ok=True)
         for entry in self.root_dir.iterdir():
             if not entry.is_symlink() and entry.is_dir():
@@ -757,6 +786,8 @@ class PlaygroundService:
                 f"不支持的文件格式: {original_filename or '(空文件名)'}"
             )
 
+        if self.root_dir.is_symlink():
+            raise PlaygroundForbiddenError("禁止通过符号链接访问暂存根目录")
         self.root_dir.mkdir(parents=True, exist_ok=True)
         await self._ensure_session_slot()
 
@@ -1496,8 +1527,8 @@ class PlaygroundService:
         system_prompt: str | None = None,
         targets: Sequence[str | Mapping[str, Any]] | None = None,
         target_ids: Sequence[str] | None = None,
-        tile_mode: str = "FULL",
-        tile_overlap: float = 0.15,
+        tile_mode: str | None = None,
+        tile_overlap: float | None = None,
         coord_space: str = "normalized",
         batch_size: int | None = None,
         guardrails: Mapping[str, Any] | None = None,
@@ -1517,9 +1548,14 @@ class PlaygroundService:
             if not clean_prompt:
                 raise PlaygroundValidationError("自由提示词模式必须填写非空提示词")
         else:
-            if tile_mode not in ("FULL", "GRID_2X2", "GRID_3X3"):
+            if tile_mode is not None and tile_mode not in ("FULL", "GRID_2X2", "GRID_3X3"):
                 raise PlaygroundValidationError(f"不支持的切片模式: {tile_mode}")
-            if not math.isfinite(tile_overlap) or not (0.0 <= tile_overlap <= 0.4):
+            if tile_overlap is not None and (
+                isinstance(tile_overlap, bool)
+                or not isinstance(tile_overlap, (int, float))
+                or not math.isfinite(tile_overlap)
+                or not (0.0 <= float(tile_overlap) <= 0.4)
+            ):
                 raise PlaygroundValidationError("tile_overlap 必须在 [0.0, 0.4] 范围内")
             if coord_space not in ("normalized", "pixels"):
                 raise PlaygroundValidationError(f"不支持的坐标空间: {coord_space}")
@@ -1576,24 +1612,86 @@ class PlaygroundService:
                     custom_targets=targets,
                 )
 
+            effective_tile_mode = (
+                tile_mode
+                if tile_mode is not None
+                else str(inference_defaults.get("tile_mode", "FULL"))
+            )
+            effective_tile_overlap_raw = (
+                tile_overlap
+                if tile_overlap is not None
+                else inference_defaults.get("tile_overlap", 0.15)
+            )
+            if effective_tile_mode not in ("FULL", "GRID_2X2", "GRID_3X3"):
+                raise PlaygroundValidationError(f"不支持的切片模式: {effective_tile_mode}")
+            try:
+                effective_tile_overlap = float(effective_tile_overlap_raw)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise PlaygroundValidationError("tile_overlap 必须是有限数值") from exc
+            if (
+                isinstance(effective_tile_overlap_raw, bool)
+                or not math.isfinite(effective_tile_overlap)
+                or not (0.0 <= effective_tile_overlap <= 0.4)
+            ):
+                raise PlaygroundValidationError("tile_overlap 必须在 [0.0, 0.4] 范围内")
+
+            def _parse_gr_float(
+                name: str,
+                raw_val: Any,
+                *,
+                low: float,
+                high: float,
+                inclusive_low: bool = True,
+            ) -> float:
+                if isinstance(raw_val, bool):
+                    raise PlaygroundValidationError(f"{name} 必须是有效数值")
+                try:
+                    parsed_val = float(raw_val)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise PlaygroundValidationError(f"{name} 必须是有限数值") from exc
+                low_ok = parsed_val >= low if inclusive_low else parsed_val > low
+                if not math.isfinite(parsed_val) or not (low_ok and parsed_val <= high):
+                    bracket = "[" if inclusive_low else "("
+                    raise PlaygroundValidationError(f"{name} 必须在 {bracket}{low}, {high}] 范围内")
+                return parsed_val
+
             gr_src = guardrails or {}
+            min_box_px = _parse_gr_float(
+                "min_box_px",
+                gr_src.get("min_box_px", inference_defaults.get("min_box_px", 8.0)),
+                low=1.0,
+                high=10000.0,
+            )
+            max_box_coverage = _parse_gr_float(
+                "max_box_coverage",
+                gr_src.get(
+                    "max_box_coverage", inference_defaults.get("max_box_coverage", 0.95)
+                ),
+                low=0.0,
+                high=1.0,
+                inclusive_low=False,
+            )
+            full_tile_coverage = _parse_gr_float(
+                "full_tile_coverage",
+                gr_src.get(
+                    "full_tile_coverage", inference_defaults.get("full_tile_coverage", 0.95)
+                ),
+                low=0.0,
+                high=1.0,
+            )
+            nms_iou = _parse_gr_float(
+                "nms_iou",
+                gr_src.get("nms_iou", inference_defaults.get("nms_iou", 0.50)),
+                low=0.0,
+                high=1.0,
+                inclusive_low=False,
+            )
             guardrail_config = GuardrailConfig(
-                min_box_px=float(
-                    gr_src.get("min_box_px", inference_defaults.get("min_box_px", 8.0))
-                ),
-                max_box_coverage=float(
-                    gr_src.get(
-                        "max_box_coverage", inference_defaults.get("max_box_coverage", 0.95)
-                    )
-                ),
-                full_tile_coverage=float(
-                    gr_src.get(
-                        "full_tile_coverage", inference_defaults.get("full_tile_coverage", 0.95)
-                    )
-                ),
+                min_box_px=min_box_px,
+                max_box_coverage=max_box_coverage,
+                full_tile_coverage=full_tile_coverage,
                 coord_space=coord_space,
             )
-            nms_iou = float(gr_src.get("nms_iou", inference_defaults.get("nms_iou", 0.50)))
             effective_batch_size = int(
                 batch_size if batch_size is not None else inference_defaults.get("batch_size", 8)
             )
@@ -1610,8 +1708,8 @@ class PlaygroundService:
                         prompt=clean_prompt,
                         system_prompt=system_prompt,
                         targets=resolved_targets,
-                        tile_mode=tile_mode,
-                        tile_overlap=tile_overlap,
+                        tile_mode=effective_tile_mode,
+                        tile_overlap=effective_tile_overlap,
                         guardrail_config=guardrail_config,
                         nms_iou=nms_iou,
                         batch_size=effective_batch_size,
@@ -1623,8 +1721,8 @@ class PlaygroundService:
             return {
                 "session_id": session_id,
                 "mode": mode,
-                "tile_mode": tile_mode if mode == "TARGET_SIMULATION" else "FULL",
-                "tile_overlap": tile_overlap if mode == "TARGET_SIMULATION" else 0.0,
+                "tile_mode": effective_tile_mode if mode == "TARGET_SIMULATION" else "FULL",
+                "tile_overlap": effective_tile_overlap if mode == "TARGET_SIMULATION" else 0.0,
                 "frames": [self._serialize_frame(session_id, f) for f in selected_frames],
                 "targets": resolved_targets,
                 "results": list(results),

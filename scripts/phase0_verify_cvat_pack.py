@@ -523,9 +523,29 @@ def write_yolo(yolo_dir: Path, plan: ExportPlan, images_dir: Path) -> None:
     yaml.append(f"nc: {len(class_ids)}")
     yaml.append("names:" if class_ids else "names: {}")
     yaml.extend(
-        f"  {index}: {_json(target.name)}" for index, target in enumerate(plan.targets)
+        f"  {index}: {_yaml_quote(target.name)}" for index, target in enumerate(plan.targets)
     )
     _write_text(yolo_dir / "data.yaml", "\n".join(yaml) + "\n")
+
+
+def _is_yaml_illegal_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        code == 0x7F
+        or 0x80 <= code <= 0x9F
+        or code in (0x2028, 0x2029, 0xFFFE, 0xFFFF)
+    )
+
+
+def _yaml_quote(value: str) -> str:
+    """Emit a double-quoted YAML scalar safe against PyYAML/YAML 1.1+ illegal characters."""
+    escaped = _json(value)
+    return "".join(f"\\u{ord(ch):04x}" if _is_yaml_illegal_char(ch) else ch for ch in escaped)
+
+
+def _split_lines_lf(text: str) -> list[str]:
+    """Split text strictly on LF/CRLF/CR so Unicode line separators never break YAML lines."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 def write_yolo_zip(yolo_dir: Path, zip_path: Path) -> None:
@@ -783,9 +803,13 @@ def _yaml_scalar(value: str) -> str:
 
 def _read_yolo_yaml(text: str) -> tuple[dict[str, str], dict[int, str]]:
     """Read CVAT's scalar keys and block names mapping/sequence without a YAML dependency."""
+    _require(
+        not any(_is_yaml_illegal_char(ch) for ch in text),
+        "YOLO data.yaml contains unescaped YAML-illegal control or line-separator characters",
+    )
     options, names = {}, {}
     reading_names = False
-    for line in text.splitlines():
+    for line in _split_lines_lf(text):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         # Skip comments outside quoted strings, including quotes escaped inside names.
@@ -860,7 +884,7 @@ def _yolo_boxes(
 ) -> list[tuple[int, XYWH]]:
     boxes = []
     width, height = size
-    for row in text.splitlines():
+    for row in _split_lines_lf(text):
         if not row.strip():
             continue
         parts = row.split()
@@ -930,7 +954,7 @@ def _read_yolo(
             manifests.add(reference)
             paths = [
                 root / _safe_posix_path(line.strip())
-                for line in read_text(reference).splitlines()
+                for line in _split_lines_lf(read_text(reference))
                 if line.strip()
             ]
         else:
@@ -1230,7 +1254,9 @@ def verify_cvat_pack_static(pack_dir: Path) -> dict:
         image_paths = {path.name: path for path in images_dir.iterdir()}
         _require(
             all(
-                path.is_file() and FILE_NAME.fullmatch(path.name)
+                path.is_file()
+                and not path.is_symlink()
+                and FILE_NAME.fullmatch(path.name)
                 for path in image_paths.values()
             ),
             "images/ contains an invalid frame name or entry",
@@ -1357,7 +1383,7 @@ def compare_cvat_roundtrip(
     report = {
         "ok": False,
         "format": {".zip": "YOLO", ".json": "COCO"}.get(suffix),
-        "tolerance_px": tolerance_px,
+        "tolerance_px": tolerance_px if math.isfinite(tolerance_px) else None,
         "errors": [],
         "category_mismatches": [],
         "missing_files": [],
@@ -1462,7 +1488,10 @@ def generate_sample_pack(
                 draw = ImageDraw.Draw(image)
                 for box in frame.boxes:
                     x, y, w, h = box.xywh
-                    draw.rectangle((x, y, x + w - 1, y + h - 1), fill=(200, 150, 65))
+                    draw.rectangle(
+                        (x, y, max(x, x + w - 1), max(y, y + h - 1)),
+                        fill=(200, 150, 65),
+                    )
                 image.save(image_path, format="JPEG", quality=90)
             frames.append(frame)
         return write_export_pack(
@@ -1521,7 +1550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = compare_cvat_roundtrip(
             args.pack_dir, args.reexported_path, args.tolerance_px
         )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     return 0 if report["ok"] else 1
 
 

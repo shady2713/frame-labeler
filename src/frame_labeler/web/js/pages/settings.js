@@ -217,9 +217,25 @@ export function mount(container, ctx = {}) {
   let shutdownAccepted = false;
   let includeArchived = false;
   let endpoints = [];
+  let endpointsSeq = 0;
+  let settingsSeq = 0;
+  const testingEndpointIds = new Set();
+  const mutatingEndpointIds = new Set();
+  let activeEndpointDialog = null;
   const probeResults = new Map();
   let currentSettings = null;
   let draftRoots = [];
+
+  function closeActiveEndpointDialog() {
+    const dlg = activeEndpointDialog;
+    activeEndpointDialog = null;
+    if (dlg) {
+      if (typeof dlg.close === "function" && dlg.open) {
+        dlg.close();
+      }
+      dlg.remove();
+    }
+  }
 
   container.replaceChildren();
   const root = document.createElement("div");
@@ -358,6 +374,7 @@ export function mount(container, ctx = {}) {
     pollingPaused = true;
     statusPollSeq += 1;
     clearStatusTimer();
+    closeActiveEndpointDialog();
   }
 
   function resumePolling() {
@@ -534,19 +551,32 @@ export function mount(container, ctx = {}) {
       const opsRow = document.createElement("div");
       opsRow.className = "fl-ep-ops";
 
+      const isTesting = testingEndpointIds.has(ep.endpoint_id);
+      const isMutating = mutatingEndpointIds.has(ep.endpoint_id);
+
       const testBtn = document.createElement("button");
       testBtn.type = "button";
-      testBtn.textContent = "测试连通";
+      testBtn.textContent = isTesting ? "测试中..." : "测试连通";
+      testBtn.disabled = isTesting || isMutating;
       testBtn.addEventListener("click", async () => {
-        testBtn.disabled = true;
-        testBtn.textContent = "测试中...";
+        if (testingEndpointIds.has(ep.endpoint_id) || mutatingEndpointIds.has(ep.endpoint_id)) {
+          return;
+        }
+        testingEndpointIds.add(ep.endpoint_id);
+        renderEndpointsTable();
         try {
           const result = await apiFetch(`/api/endpoints/${encodeURIComponent(ep.endpoint_id)}/test`, {
             method: "POST",
           });
+          if (unmounted) {
+            return;
+          }
           probeResults.set(ep.endpoint_id, result);
           showToast(result.message, result.ok ? "success" : "error");
         } catch (error) {
+          if (unmounted) {
+            return;
+          }
           probeResults.set(ep.endpoint_id, {
             ok: false,
             error_code: error.code || "ERROR",
@@ -555,6 +585,7 @@ export function mount(container, ctx = {}) {
           });
           showToast(error.message, "error");
         } finally {
+          testingEndpointIds.delete(ep.endpoint_id);
           if (!unmounted) {
             renderEndpointsTable();
           }
@@ -565,30 +596,46 @@ export function mount(container, ctx = {}) {
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.textContent = "编辑";
+      editBtn.disabled = isMutating;
       editBtn.addEventListener("click", () => openEndpointDialog(ep));
       opsRow.appendChild(editBtn);
 
       const archiveBtn = document.createElement("button");
       archiveBtn.type = "button";
       archiveBtn.textContent = ep.archived ? "已归档" : "归档退役";
-      archiveBtn.disabled = Boolean(ep.archived);
+      archiveBtn.disabled = Boolean(ep.archived) || isMutating;
       archiveBtn.addEventListener("click", async () => {
+        if (mutatingEndpointIds.has(ep.endpoint_id)) {
+          return;
+        }
         const ok = await confirmDialog(
           `归档退役节点“${ep.name}”？`,
           "归档后该节点将停用且不再参与新任务，但历史任务与检测框溯源完整保留。",
           "确认归档"
         );
-        if (!ok || unmounted) {
+        if (!ok || unmounted || mutatingEndpointIds.has(ep.endpoint_id)) {
           return;
         }
+        mutatingEndpointIds.add(ep.endpoint_id);
+        renderEndpointsTable();
         try {
           await apiFetch(`/api/endpoints/${encodeURIComponent(ep.endpoint_id)}/archive`, {
             method: "POST",
           });
+          if (unmounted) {
+            return;
+          }
           showToast(`节点“${ep.name}”已归档退役`, "success");
           await loadEndpoints();
         } catch (error) {
-          showToast(error.message, "error");
+          if (!unmounted) {
+            showToast(error.message, "error");
+          }
+        } finally {
+          mutatingEndpointIds.delete(ep.endpoint_id);
+          if (!unmounted) {
+            renderEndpointsTable();
+          }
         }
       });
       opsRow.appendChild(archiveBtn);
@@ -597,25 +644,41 @@ export function mount(container, ctx = {}) {
       deleteBtn.type = "button";
       deleteBtn.className = "danger";
       deleteBtn.textContent = "删除";
+      deleteBtn.disabled = isMutating;
       deleteBtn.addEventListener("click", async () => {
+        if (mutatingEndpointIds.has(ep.endpoint_id)) {
+          return;
+        }
         const ok = await confirmDialog(
           `物理删除节点“${ep.name}”？`,
           "仅未被任何历史任务、批次或检测框引用的节点可物理删除；若已被引用，请改用“归档退役”。",
           "确认删除",
           { danger: true }
         );
-        if (!ok || unmounted) {
+        if (!ok || unmounted || mutatingEndpointIds.has(ep.endpoint_id)) {
           return;
         }
+        mutatingEndpointIds.add(ep.endpoint_id);
+        renderEndpointsTable();
         try {
           await apiFetch(`/api/endpoints/${encodeURIComponent(ep.endpoint_id)}`, {
             method: "DELETE",
           });
+          if (unmounted) {
+            return;
+          }
           probeResults.delete(ep.endpoint_id);
           showToast(`节点“${ep.name}”已删除`, "success");
           await loadEndpoints();
         } catch (error) {
-          showToast(error.message, error.status === 409 ? "warning" : "error");
+          if (!unmounted) {
+            showToast(error.message, error.status === 409 ? "warning" : "error");
+          }
+        } finally {
+          mutatingEndpointIds.delete(ep.endpoint_id);
+          if (!unmounted) {
+            renderEndpointsTable();
+          }
         }
       });
       opsRow.appendChild(deleteBtn);
@@ -644,24 +707,27 @@ export function mount(container, ctx = {}) {
   }
 
   async function loadEndpoints() {
+    const seq = ++endpointsSeq;
     try {
       const qs = includeArchived ? "?include_archived=true" : "";
       const data = await apiFetch(`/api/endpoints${qs}`);
-      if (!unmounted) {
+      if (!unmounted && seq === endpointsSeq) {
         endpoints = Array.isArray(data.items) ? data.items : [];
         renderEndpointsTable();
       }
     } catch (error) {
-      if (!unmounted) {
+      if (!unmounted && seq === endpointsSeq) {
         showToast(error.message, "error");
       }
     }
   }
 
   function openEndpointDialog(existing = null) {
+    closeActiveEndpointDialog();
     const isEdit = Boolean(existing);
     const dialog = document.createElement("dialog");
     dialog.className = "fl-ep-dialog";
+    activeEndpointDialog = dialog;
 
     const title = document.createElement("h2");
     title.textContent = isEdit
@@ -677,6 +743,7 @@ export function mount(container, ctx = {}) {
     dialog.appendChild(urlWarn);
 
     const form = document.createElement("form");
+    form.noValidate = true;
     const grid = document.createElement("div");
     grid.className = "fl-ep-form-grid";
 
@@ -807,6 +874,25 @@ export function mount(container, ctx = {}) {
       event.preventDefault();
       formErr.hidden = true;
 
+      if (!nameInput.value.trim()) {
+        formErr.textContent = "节点名称不能为空。";
+        formErr.hidden = false;
+        if (typeof nameInput.focus === "function") nameInput.focus();
+        return;
+      }
+      if (!baseUrlInput.value.trim()) {
+        formErr.textContent = "API Base URL 不能为空。";
+        formErr.hidden = false;
+        if (typeof baseUrlInput.focus === "function") baseUrlInput.focus();
+        return;
+      }
+      if (!modelInput.value.trim()) {
+        formErr.textContent = "模型标识 (model) 不能为空。";
+        formErr.hidden = false;
+        if (typeof modelInput.focus === "function") modelInput.focus();
+        return;
+      }
+
       const concParsed = parseRequiredNumber(concInput, "最大并发数", {
         integer: true,
         min: 1,
@@ -869,6 +955,9 @@ export function mount(container, ctx = {}) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
+          if (unmounted) {
+            return;
+          }
           showToast(`节点“${payload.name}”已更新`, "success");
         } else {
           await apiFetch("/api/endpoints", {
@@ -876,20 +965,32 @@ export function mount(container, ctx = {}) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
+          if (unmounted) {
+            return;
+          }
           showToast(`节点“${payload.name}”已创建`, "success");
         }
-        dialog.close();
+        if (activeEndpointDialog === dialog) {
+          dialog.close();
+        }
         await loadEndpoints();
       } catch (error) {
-        formErr.textContent = error.message;
-        formErr.hidden = false;
+        if (!unmounted) {
+          formErr.textContent = error.message;
+          formErr.hidden = false;
+        }
       } finally {
         saveBtn.disabled = false;
       }
     });
 
     dialog.appendChild(form);
-    dialog.addEventListener("close", () => dialog.remove());
+    dialog.addEventListener("close", () => {
+      if (activeEndpointDialog === dialog) {
+        activeEndpointDialog = null;
+      }
+      dialog.remove();
+    });
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === "function") {
       dialog.showModal();
@@ -1008,21 +1109,33 @@ export function mount(container, ctx = {}) {
 
   saveRootsBtn.addEventListener("click", async () => {
     saveRootsBtn.disabled = true;
+    const seq = ++settingsSeq;
     try {
       const updated = await apiFetch("/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allowed_video_roots: draftRoots }),
       });
-      currentSettings = updated;
-      draftRoots = [...(updated.allowed_video_roots ?? [])];
-      renderRootsList();
+      if (unmounted) {
+        return;
+      }
+      if (seq === settingsSeq) {
+        currentSettings = updated;
+        draftRoots = [...(updated.allowed_video_roots ?? [])];
+        renderRootsList();
+      }
       await dirPicker.reload();
-      showToast("视频根目录白名单已保存", "success");
+      if (!unmounted) {
+        showToast("视频根目录白名单已保存", "success");
+      }
     } catch (error) {
-      showToast(error.message, "error");
+      if (!unmounted) {
+        showToast(error.message, "error");
+      }
     } finally {
-      saveRootsBtn.disabled = false;
+      if (!unmounted) {
+        saveRootsBtn.disabled = false;
+      }
     }
   });
 
@@ -1033,6 +1146,7 @@ export function mount(container, ctx = {}) {
   paramsPanel.className = "panel";
 
   const paramsForm = document.createElement("form");
+  paramsForm.noValidate = true;
   const paramsHeader = document.createElement("div");
   paramsHeader.className = "fl-settings-header";
   const paramsTitle = document.createElement("h2");
@@ -1358,6 +1472,7 @@ export function mount(container, ctx = {}) {
       },
     };
 
+    const seq = ++settingsSeq;
     try {
       const updated = await apiFetch("/api/settings", {
         method: "PUT",
@@ -1365,7 +1480,9 @@ export function mount(container, ctx = {}) {
         body: JSON.stringify(payload),
       });
       if (!unmounted) {
-        fillSettingsForm(updated);
+        if (seq === settingsSeq) {
+          fillSettingsForm(updated);
+        }
         showToast("全局默认参数已保存", "success");
       }
     } catch (error) {
@@ -1380,13 +1497,14 @@ export function mount(container, ctx = {}) {
   });
 
   async function loadSettings() {
+    const seq = ++settingsSeq;
     try {
       const settings = await apiFetch("/api/settings");
-      if (!unmounted) {
+      if (!unmounted && seq === settingsSeq) {
         fillSettingsForm(settings);
       }
     } catch (error) {
-      if (!unmounted) {
+      if (!unmounted && seq === settingsSeq) {
         showToast(error.message, "error");
       }
     }
@@ -1399,7 +1517,9 @@ export function mount(container, ctx = {}) {
   const unmount = () => {
     unmounted = true;
     pausePolling();
+    closeActiveEndpointDialog();
     dirPicker.destroy();
+    container.replaceChildren();
   };
 
   return {

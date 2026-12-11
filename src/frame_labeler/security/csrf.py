@@ -1,3 +1,5 @@
+import ipaddress
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers
@@ -8,6 +10,65 @@ from frame_labeler import SERVICE_NAME
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+_WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", ""})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _normalize_hostname(host: str) -> str:
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned
+
+
+def build_allowed_hosts(
+    bind_host: str, extra_hosts: Iterable[str] = ()
+) -> tuple[frozenset[str], bool]:
+    """Compute allowed Host header hostnames and whether numeric IP literals are allowed."""
+    normalized_bind = _normalize_hostname(bind_host)
+    allowed = {_normalize_hostname(item) for item in extra_hosts if item and item.strip()}
+    allow_ip_literals = normalized_bind in _WILDCARD_BIND_HOSTS
+    if normalized_bind in ("127.0.0.1", "localhost"):
+        allowed.update({"127.0.0.1", "localhost"})
+    elif normalized_bind == "::1":
+        allowed.update({"::1", "localhost"})
+    elif allow_ip_literals:
+        allowed.add("localhost")
+    else:
+        allowed.add(normalized_bind)
+    return frozenset(allowed), allow_ip_literals
+
+
+def _is_ip_literal(hostname: str) -> bool:
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return True
+
+
+def _host_allowed(
+    headers: Headers,
+    scheme: str,
+    *,
+    allowed_hosts: frozenset[str],
+    allow_ip_literals: bool,
+    is_testclient: bool,
+) -> bool:
+    hosts = headers.getlist("host")
+    if len(hosts) != 1:
+        return False
+    expected = _parse_authority(hosts[0], scheme)
+    if expected is None:
+        return False
+    hostname = expected[1]
+    if is_testclient and hostname == "testserver":
+        return True
+    if hostname in allowed_hosts:
+        return True
+    if allow_ip_literals and _is_ip_literal(hostname):
+        return True
+    return False
 
 
 def _has_invalid_header_chars(value: str) -> bool:
@@ -99,20 +160,51 @@ def _same_origin(headers: Headers, scheme: str) -> bool:
 
 
 class CSRFMiddleware:
-    def __init__(self, app: ASGIApp):
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        bind_host: str = "127.0.0.1",
+        extra_allowed_hosts: Iterable[str] = (),
+    ):
         self.app = app
+        self.allowed_hosts, self.allow_ip_literals = build_allowed_hosts(
+            bind_host, extra_allowed_hosts
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] == "http"
-            and scope["method"].upper() not in SAFE_METHODS
-            and not _same_origin(Headers(scope=scope), scope["scheme"])
-        ):
-            response = JSONResponse(
-                {"error_code": "FORBIDDEN", "message": "同源请求校验失败", "detail": None},
-                status_code=403,
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            client = scope.get("client")
+            server = scope.get("server")
+            # Starlette TestClient sets client[0]=="testclient"; httpx.ASGITransport sets
+            # server[0]=="testserver" (real uvicorn sockets always populate numeric getsockname IP).
+            is_testclient = bool(
+                (client and client[0] == "testclient")
+                or (server and server[0] == "testserver")
             )
-            await response(scope, receive, send)
-            return
+            if not _host_allowed(
+                headers,
+                scope["scheme"],
+                allowed_hosts=self.allowed_hosts,
+                allow_ip_literals=self.allow_ip_literals,
+                is_testclient=is_testclient,
+            ):
+                response = JSONResponse(
+                    {"error_code": "FORBIDDEN", "message": "非法的 Host 请求头", "detail": None},
+                    status_code=403,
+                )
+                await response(scope, receive, send)
+                return
+
+            if scope["method"].upper() not in SAFE_METHODS and not _same_origin(
+                headers, scope["scheme"]
+            ):
+                response = JSONResponse(
+                    {"error_code": "FORBIDDEN", "message": "同源请求校验失败", "detail": None},
+                    status_code=403,
+                )
+                await response(scope, receive, send)
+                return
 
         await self.app(scope, receive, send)
