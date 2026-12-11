@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 HASH_CHUNK_BYTES = 1024 * 1024
 SAMPLE_CHUNK_BYTES = 64 * 1024
 DEFAULT_PROBE_TIMEOUT_SEC = 30.0
+DEFAULT_REAP_TIMEOUT_SEC = 5.0
 
 
 class VideoProbeError(RuntimeError):
@@ -86,6 +88,23 @@ def stat_matches(
     )
 
 
+def _lstat_regular_snapshot(path: Path) -> FileStatSnapshot | None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return _snapshot_from_stat_result(st)
+
+
+def _open_regular_nofollow(path: Path) -> Any:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(path), flags)
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def verify_post_extract_stat(
     path: Path,
     pre_stat: FileStatSnapshot,
@@ -94,10 +113,10 @@ def verify_post_extract_stat(
 ) -> bool:
     """Post-extraction check that source stat (and optional sample hash) did not change."""
     try:
-        post_stat = take_stat_snapshot(path)
+        post_stat = _lstat_regular_snapshot(path)
     except OSError:
         return False
-    if not stat_matches(
+    if post_stat is None or not stat_matches(
         post_stat,
         pre_stat.file_dev,
         pre_stat.file_ino,
@@ -107,15 +126,18 @@ def verify_post_extract_stat(
         return False
     if expected_sample_sha256 is not None:
         try:
-            with path.open("rb") as handle:
-                fd_stat = _snapshot_from_stat_result(os.fstat(handle.fileno()))
+            with _open_regular_nofollow(path) as handle:
+                fstat_before = os.fstat(handle.fileno())
+                if not stat.S_ISREG(fstat_before.st_mode):
+                    return False
+                fd_stat = _snapshot_from_stat_result(fstat_before)
                 if fd_stat != pre_stat:
                     return False
                 sample_digest = _sample_sha256_from_handle(handle, fd_stat.file_size_bytes)
                 fd_after = _snapshot_from_stat_result(os.fstat(handle.fileno()))
                 if fd_after != pre_stat:
                     return False
-            if take_stat_snapshot(path) != pre_stat:
+            if _lstat_regular_snapshot(path) != pre_stat:
                 return False
         except OSError:
             return False
@@ -192,8 +214,8 @@ def compute_file_fingerprint(path: Path) -> FileFingerprint:
     )
 
 
-def verify_source_unchanged(
-    path: Path,
+def verify_source_and_snapshot(
+    path: str | Path,
     *,
     expected_dev: int | None,
     expected_ino: int | None,
@@ -202,20 +224,30 @@ def verify_source_unchanged(
     expected_sample_sha256: str | None,
     expected_sha256: str | None,
     force_full_hash: bool = False,
-) -> bool:
-    """Pre-extraction source integrity verification.
+) -> FileStatSnapshot | None:
+    """Atomically verify source integrity on a single no-follow FD and return its snapshot.
 
-    Checks (dev, ino, size, mtime_ns) + sample_sha256 on the same open descriptor;
-    if either changed (including equal-size/same-mtime content swap), verifies full
-    SHA-256 against expected_sha256. Any concurrent replacement during checks fails closed.
+    Rejects symlinks and non-regular files, verifies (dev, ino, size, mtime_ns) and
+    sample_sha256 on the same open descriptor, falling back to full SHA-256 verification
+    against expected_sha256 when metadata/sample changed. Returns the verified
+    FileStatSnapshot on match, or None on mismatch, symlink, or I/O error.
     """
+    target_path = Path(path)
     try:
-        with path.open("rb") as handle:
-            st_before = _snapshot_from_stat_result(os.fstat(handle.fileno()))
+        if _lstat_regular_snapshot(target_path) is None:
+            return None
+        with _open_regular_nofollow(target_path) as handle:
+            fstat_before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fstat_before.st_mode):
+                return None
+            st_before = _snapshot_from_stat_result(fstat_before)
+            if _lstat_regular_snapshot(target_path) != st_before:
+                return None
+
             current_sample = _sample_sha256_from_handle(handle, st_before.file_size_bytes)
             st_after_sample = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-            if st_after_sample != st_before or take_stat_snapshot(path) != st_before:
-                return False
+            if st_after_sample != st_before or _lstat_regular_snapshot(target_path) != st_before:
+                return None
 
             if (
                 not force_full_hash
@@ -225,10 +257,10 @@ def verify_source_unchanged(
                 and expected_sample_sha256 is not None
                 and current_sample == expected_sample_sha256
             ):
-                return True
+                return st_before
 
             if expected_sha256 is None:
-                return False
+                return None
 
             handle.seek(0)
             hasher = hashlib.sha256()
@@ -238,11 +270,38 @@ def verify_source_unchanged(
                     break
                 hasher.update(chunk)
             st_after_full = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-            if st_after_full != st_before or take_stat_snapshot(path) != st_before:
-                return False
-            return hasher.hexdigest() == expected_sha256
+            if st_after_full != st_before or _lstat_regular_snapshot(target_path) != st_before:
+                return None
+            return st_before if hasher.hexdigest() == expected_sha256 else None
     except OSError:
-        return False
+        return None
+
+
+def verify_source_unchanged(
+    path: str | Path,
+    *,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    expected_size: int | None,
+    expected_mtime_ns: int | None,
+    expected_sample_sha256: str | None,
+    expected_sha256: str | None,
+    force_full_hash: bool = False,
+) -> bool:
+    """Pre-extraction source integrity verification."""
+    return (
+        verify_source_and_snapshot(
+            path,
+            expected_dev=expected_dev,
+            expected_ino=expected_ino,
+            expected_size=expected_size,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_sample_sha256=expected_sample_sha256,
+            expected_sha256=expected_sha256,
+            force_full_hash=force_full_hash,
+        )
+        is not None
+    )
 
 
 def _parse_float(value: Any) -> float | None:
@@ -250,7 +309,7 @@ def _parse_float(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(parsed):
         return None
@@ -266,9 +325,10 @@ def _parse_fps(value: Any) -> float | None:
         den = _parse_float(den_str)
         if num is None or den is None or den <= 0 or num <= 0:
             return None
-        return num / den
+        fps = num / den
+        return fps if math.isfinite(fps) and fps > 0 else None
     parsed = _parse_float(value)
-    return parsed if parsed is not None and parsed > 0 else None
+    return parsed if parsed is not None and math.isfinite(parsed) and parsed > 0 else None
 
 
 def _extract_rotation_deg(stream: dict[str, Any]) -> int:
@@ -318,7 +378,18 @@ def _parse_hms_duration(value: Any) -> float | None:
     if hours < 0 or minutes < 0 or seconds < 0:
         return None
     total = hours * 3600.0 + minutes * 60.0 + seconds
-    return total if total > 0 else None
+    return total if math.isfinite(total) and total > 0 else None
+
+
+def _seconds_to_ms(value: float | None, *, require_positive: bool = False) -> int | None:
+    if value is None:
+        return None
+    if require_positive and value <= 0:
+        return None
+    ms_float = value * 1000.0
+    if not math.isfinite(ms_float):
+        return None
+    return max(1, round(ms_float)) if require_positive else round(ms_float)
 
 
 def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
@@ -360,21 +431,24 @@ def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
     ):
         raise VideoProbeError("主视频流宽高无效")
 
-    duration_sec = _parse_float(selected.get("duration"))
-    if duration_sec is None or duration_sec <= 0:
-        duration_sec = _parse_float(fmt_dict.get("duration"))
-    if duration_sec is None or duration_sec <= 0:
+    duration_ms = _seconds_to_ms(_parse_float(selected.get("duration")), require_positive=True)
+    if duration_ms is None:
+        duration_ms = _seconds_to_ms(_parse_float(fmt_dict.get("duration")), require_positive=True)
+    if duration_ms is None:
         tags = selected.get("tags")
         if isinstance(tags, dict):
-            duration_sec = _parse_hms_duration(tags.get("DURATION") or tags.get("duration"))
-    if duration_sec is None or duration_sec <= 0:
+            duration_ms = _seconds_to_ms(
+                _parse_hms_duration(tags.get("DURATION") or tags.get("duration")),
+                require_positive=True,
+            )
+    if duration_ms is None:
         raise VideoProbeError("无法解析有效视频时长")
-    duration_ms = max(1, round(duration_sec * 1000.0))
 
-    start_sec = _parse_float(selected.get("start_time"))
-    if start_sec is None:
-        start_sec = _parse_float(fmt_dict.get("start_time"))
-    stream_start_ms = round(start_sec * 1000.0) if start_sec is not None else 0
+    stream_start_ms = _seconds_to_ms(_parse_float(selected.get("start_time")))
+    if stream_start_ms is None:
+        stream_start_ms = _seconds_to_ms(_parse_float(fmt_dict.get("start_time")))
+    if stream_start_ms is None:
+        stream_start_ms = 0
 
     fps = _parse_fps(selected.get("avg_frame_rate")) or _parse_fps(selected.get("r_frame_rate"))
     rotation_deg = _extract_rotation_deg(selected)
@@ -388,6 +462,18 @@ def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
         fps=fps,
         rotation_deg=rotation_deg,
     )
+
+
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_REAP_TIMEOUT_SEC)
+        except (asyncio.TimeoutError, ProcessLookupError, OSError):
+            pass
 
 
 async def probe_video(
@@ -409,28 +495,21 @@ async def probe_video(
     ]
 
     async def _execute() -> tuple[int, bytes, bytes]:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise VideoProbeError(f"无法启动 ffprobe: {exc}") from exc
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except asyncio.TimeoutError as exc:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
+            await _kill_and_reap(proc)
             raise VideoProbeError(f"ffprobe 超时（>{timeout_sec}s）") from exc
         except BaseException:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
+            await _kill_and_reap(proc)
             raise
         return proc.returncode or 0, stdout, stderr
 

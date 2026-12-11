@@ -114,7 +114,10 @@ def build_tiles(
         raise ValueError(f"Unsupported tile_mode: {tile_mode}")
     if isinstance(overlap, bool) or not isinstance(overlap, (int, float)):
         raise ValueError("overlap must be a finite float within [0.0, 0.4]")
-    overlap_f = float(overlap)
+    try:
+        overlap_f = float(overlap)
+    except OverflowError as exc:
+        raise ValueError("overlap must be within [0.0, 0.4]") from exc
     if not math.isfinite(overlap_f) or not (0.0 <= overlap_f <= 0.4):
         raise ValueError("overlap must be within [0.0, 0.4]")
 
@@ -290,7 +293,10 @@ def map_box_local_clip_then_offset(
     for raw_val, axis_extent, tile_extent in zip(raw_bbox, axis_extents, tile_extents):
         if type(raw_val) not in (int, float):
             return None
-        num = float(raw_val)
+        try:
+            num = float(raw_val)
+        except OverflowError:
+            return None
         if not math.isfinite(num):
             return None
         margin = OUT_OF_BOUNDS_TOLERANCE_RATIO * axis_extent
@@ -370,7 +376,10 @@ def _read_field(item: Any, name: str, default: Any = None) -> Any:
 def _valid_confidence(value: Any) -> float | None:
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
     return parsed if math.isfinite(parsed) else None
 
 
@@ -409,7 +418,10 @@ def run_cross_tile_nms(
     """
     if isinstance(iou_threshold, bool) or not isinstance(iou_threshold, (int, float)):
         raise ValueError("iou_threshold must be a finite float within (0.0, 1.0]")
-    iou_thr = float(iou_threshold)
+    try:
+        iou_thr = float(iou_threshold)
+    except OverflowError as exc:
+        raise ValueError("iou_threshold must be within (0.0, 1.0]") from exc
     if not math.isfinite(iou_thr) or not (0.0 < iou_thr <= 1.0):
         raise ValueError("iou_threshold must be within (0.0, 1.0]")
 
@@ -450,50 +462,82 @@ def run_cross_tile_nms(
         if len(target_items) < 2:
             continue
 
-        all_have_conf = all(item.confidence is not None for item in target_items)
-        if same_spec_comparable is False:
-            comparable_conf = False
-        elif same_spec_comparable is True:
-            comparable_conf = all_have_conf
-        else:
-            model_specs = {item.model_spec for item in target_items}
-            comparable_conf = all_have_conf and len(model_specs) == 1
+        item_count = len(target_items)
+        boxes_xywh = [(item.x, item.y, item.w, item.h) for item in target_items]
+        visited = [False] * item_count
 
-        if comparable_conf:
-            ordered = sorted(
-                target_items,
-                key=lambda item: (
-                    -(item.confidence if item.confidence is not None else 0.0),
-                    item.touches_tile_edge,
-                    -(item.w * item.h),
-                    item.tile_index,
-                    item.detection_id,
-                ),
-            )
-        else:
-            ordered = sorted(
-                target_items,
-                key=lambda item: (
-                    item.touches_tile_edge,
-                    -(item.w * item.h),
-                    item.tile_index,
-                    item.detection_id,
-                ),
-            )
+        for start_idx in range(item_count):
+            if visited[start_idx]:
+                continue
+            component: list[_NormalizedNMSItem] = []
+            stack = [start_idx]
+            visited[start_idx] = True
+            while stack:
+                idx = stack.pop()
+                component.append(target_items[idx])
+                box_a = boxes_xywh[idx]
+                for other_idx in range(item_count):
+                    if (
+                        not visited[other_idx]
+                        and compute_iou(box_a, boxes_xywh[other_idx]) >= iou_thr
+                    ):
+                        visited[other_idx] = True
+                        stack.append(other_idx)
 
-        winners: list[_NormalizedNMSItem] = []
-        for candidate in ordered:
-            cand_box = (candidate.x, candidate.y, candidate.w, candidate.h)
-            winner_id: int | None = None
-            for winner in winners:
-                win_box = (winner.x, winner.y, winner.w, winner.h)
-                if compute_iou(cand_box, win_box) >= iou_thr:
-                    winner_id = winner.detection_id
-                    break
-            if winner_id is not None:
-                result[candidate.detection_id] = winner_id
+            if len(component) < 2:
+                continue
+
+            all_have_conf = all(item.confidence is not None for item in component)
+            if same_spec_comparable is False:
+                comparable_conf = False
+            elif same_spec_comparable is True:
+                comparable_conf = all_have_conf
             else:
-                winners.append(candidate)
+                all_known_spec = all(
+                    item.model_spec[0] is not None
+                    and item.model_spec[0] != ""
+                    and item.model_spec[1] is not None
+                    and item.model_spec[1] != ""
+                    for item in component
+                )
+                model_specs = {item.model_spec for item in component}
+                comparable_conf = all_have_conf and all_known_spec and len(model_specs) == 1
+
+            if comparable_conf:
+                ordered = sorted(
+                    component,
+                    key=lambda item: (
+                        -(item.confidence if item.confidence is not None else 0.0),
+                        item.touches_tile_edge,
+                        -(item.w * item.h),
+                        item.tile_index,
+                        item.detection_id,
+                    ),
+                )
+            else:
+                ordered = sorted(
+                    component,
+                    key=lambda item: (
+                        item.touches_tile_edge,
+                        -(item.w * item.h),
+                        item.tile_index,
+                        item.detection_id,
+                    ),
+                )
+
+            winners: list[_NormalizedNMSItem] = []
+            for candidate in ordered:
+                cand_box = (candidate.x, candidate.y, candidate.w, candidate.h)
+                winner_id: int | None = None
+                for winner in winners:
+                    win_box = (winner.x, winner.y, winner.w, winner.h)
+                    if compute_iou(cand_box, win_box) >= iou_thr:
+                        winner_id = winner.detection_id
+                        break
+                if winner_id is not None:
+                    result[candidate.detection_id] = winner_id
+                else:
+                    winners.append(candidate)
 
     return result
 

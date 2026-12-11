@@ -71,11 +71,15 @@ class JsonBboxParser:
             confidence_raw = item.get("confidence")
             confidence: float | None = None
             if confidence_raw is not None:
-                if type(confidence_raw) not in (int, float) or not math.isfinite(
-                    float(confidence_raw)
-                ):
+                if type(confidence_raw) not in (int, float):
                     raise ParserError("检测记录 confidence 必须为有限数值")
-                confidence = float(confidence_raw)
+                try:
+                    parsed_confidence = float(confidence_raw)
+                except OverflowError as exc:
+                    raise ParserError("检测记录 confidence 必须为有限数值") from exc
+                if not math.isfinite(parsed_confidence):
+                    raise ParserError("检测记录 confidence 必须为有限数值")
+                confidence = parsed_confidence
 
             detections.append(
                 RawDetection(

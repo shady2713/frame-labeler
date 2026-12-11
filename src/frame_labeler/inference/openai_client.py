@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import httpx
 from PIL import Image
@@ -16,9 +18,17 @@ from PIL import Image
 from frame_labeler.inference.guardrails import TileRegion
 from frame_labeler.inference.parsers.base import ParserError, strict_json_loads
 from frame_labeler.inference.prompts import build_chat_messages
+from frame_labeler.media.tiling import TileSpec, prepare_view_image
 
 MAX_EXCERPT_CHARS = 1000
 DEFAULT_MAX_TOKENS = 2048
+
+_JSON_AUTH_BEARER_PATTERN = re.compile(
+    r'(?i)("authorization"\s*:\s*"bearer\s+)(?!\[REDACTED\]")([^"]+)(")'
+)
+_PLAIN_AUTH_BEARER_PATTERN = re.compile(
+    r"""(?i)(["']?authorization["']?\s*[:=]\s*["']?\s*bearer\s+)(?!\[REDACTED\])([^\s"',;}\]]+)"""
+)
 
 
 @dataclass(frozen=True)
@@ -37,27 +47,17 @@ class VisionCallResult:
 
 def prepare_tile_image_url(
     image_path: Path,
-    tile: TileRegion,
+    tile: TileRegion | TileSpec,
     *,
     max_image_edge: int = 0,
 ) -> tuple[str, tuple[int, int]]:
     """Crop a tile from the immutable landed JPEG, optionally downscale, and base64-encode."""
     with Image.open(image_path) as opened:
         image = opened.convert("RGB")
-    if tile.is_grid:
-        image = image.crop(tile.crop_box)
-    width, height = image.size
-    if max_image_edge > 0 and max(width, height) > max_image_edge:
-        longest = max(width, height)
-        new_size = (
-            max(1, round(width * max_image_edge / longest)),
-            max(1, round(height * max_image_edge / longest)),
-        )
-        image = image.resize(new_size, Image.Resampling.BILINEAR)
-        width, height = image.size
+    sent_image, width, height = prepare_view_image(image, tile, max_image_edge=max_image_edge)
 
     buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=92)
+    sent_image.save(buffer, format="JPEG", quality=92)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{encoded}", (width, height)
 
@@ -84,6 +84,28 @@ def _excerpt(text: str | None) -> str | None:
     if not text:
         return None
     return text[:MAX_EXCERPT_CHARS]
+
+
+def _scrub_secrets(text: str | None, api_key: str | None) -> str | None:
+    """Redact plaintext/encoded api_key variants and Authorization Bearer headers."""
+    if text is None:
+        return None
+    scrubbed = text
+    if api_key:
+        variants = {
+            api_key,
+            quote(api_key, safe=""),
+            quote_plus(api_key),
+            json.dumps(api_key, ensure_ascii=True)[1:-1],
+            json.dumps(api_key, ensure_ascii=False)[1:-1],
+        }
+        non_empty = sorted((v for v in variants if v), key=len, reverse=True)
+        if non_empty:
+            pattern = re.compile("|".join(re.escape(v) for v in non_empty))
+            scrubbed = pattern.sub("[REDACTED]", scrubbed)
+    scrubbed = _JSON_AUTH_BEARER_PATTERN.sub(r"\1[REDACTED]\3", scrubbed)
+    scrubbed = _PLAIN_AUTH_BEARER_PATTERN.sub(r"\1[REDACTED]", scrubbed)
+    return scrubbed
 
 
 def validate_chat_completion_response(
@@ -283,7 +305,7 @@ class OpenAIVisionClient:
                 error_message=f"请求超时（>{timeout_sec}s）",
                 latency_ms=latency_ms,
             )
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, httpx.InvalidURL, UnicodeEncodeError) as exc:
             latency_ms = max(0, round((time.monotonic() - start) * 1000))
             return VisionCallResult(
                 ok=False,
@@ -296,8 +318,14 @@ class OpenAIVisionClient:
             )
 
         latency_ms = max(0, round((time.monotonic() - start) * 1000))
-        return validate_chat_completion_response(
+        result = validate_chat_completion_response(
             response.status_code,
             response.text,
             latency_ms=latency_ms,
+        )
+        raw_excerpt_source = result.content if result.ok else response.text
+        return replace(
+            result,
+            error_message=_scrub_secrets(result.error_message, api_key),
+            raw_response_excerpt=_excerpt(_scrub_secrets(raw_excerpt_source, api_key)),
         )
