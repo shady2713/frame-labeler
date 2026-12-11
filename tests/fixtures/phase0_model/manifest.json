@@ -1,0 +1,83 @@
+{
+  "source": "synthetic",
+  "targets": ["A", "B", "C"],
+  "frames": [
+    {
+      "id": "single_small_target",
+      "file": "single_small_target.png",
+      "expected_blank": false,
+      "expected_targets": ["A"],
+      "tags": ["single_small_target"]
+    },
+    {
+      "id": "multiple_targets",
+      "file": "multiple_targets.png",
+      "expected_blank": false,
+      "expected_targets": ["A", "B", "C"],
+      "tags": ["multiple_targets"]
+    },
+    {
+      "id": "clear_negative",
+      "file": "clear_negative.png",
+      "expected_blank": false,
+      "expected_targets": [],
+      "tags": ["clear_negative"]
+    },
+    {
+      "id": "flat_tiny_target",
+      "file": "flat_tiny_target.png",
+      "expected_blank": false,
+      "expected_targets": ["A"],
+      "tags": ["flat_field", "tiny_target", "local_contrast"]
+    },
+    {
+      "id": "pure_black",
+      "file": "pure_black.png",
+      "expected_blank": true,
+      "expected_targets": [],
+      "tags": ["pure_black"]
+    },
+    {
+      "id": "pure_white",
+      "file": "pure_white.png",
+      "expected_blank": true,
+      "expected_targets": [],
+      "tags": ["pure_white"]
+    },
+    {
+      "id": "solid_gray",
+      "file": "solid_gray.png",
+      "expected_blank": true,
+      "expected_targets": [],
+      "tags": ["solid_color", "gray"]
+    },
+    {
+      "id": "solid_blue",
+      "file": "solid_blue.png",
+      "expected_blank": true,
+      "expected_targets": [],
+      "tags": ["solid_color", "blue"]
+    },
+    {
+      "id": "low_light_target",
+      "file": "low_light_target.png",
+      "expected_blank": false,
+      "expected_targets": ["A"],
+      "tags": ["low_light", "small_target", "local_contrast"]
+    },
+    {
+      "id": "similar_a",
+      "file": "similar_a.png",
+      "expected_blank": false,
+      "expected_targets": ["A"],
+      "tags": ["similar_pair"]
+    },
+    {
+      "id": "similar_b",
+      "file": "similar_b.png",
+      "expected_blank": false,
+      "expected_targets": ["A"],
+      "tags": ["similar_pair"]
+    }
+  ]
+}
