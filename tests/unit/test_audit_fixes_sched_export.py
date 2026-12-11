@@ -851,8 +851,8 @@ async def test_item05_lifecycle_lock_and_limiter_owner_guard(tmp_path: Path) -> 
             config, db, task_id="task_own", status="QUEUED", run_epoch=0
         )
 
-        # Part A: Classic EndpointLimiterPool (no owner param) must NOT be clobbered when a
-        # stale runner exits after engine ownership moved to a newer run_epoch.
+        # Part A: Real EndpointLimiterPool (owner-aware after merge) must NOT be clobbered when a
+        # stale runner exits after a newer runner registered its own owner token.
         limiter = EndpointLimiterPool()
         entered_call = asyncio.Event()
         release_call = asyncio.Event()
@@ -877,14 +877,18 @@ async def test_item05_lifecycle_lock_and_limiter_owner_guard(tmp_path: Path) -> 
             await asyncio.wait_for(entered_call.wait(), timeout=5.0)
             assert limiter.is_main_task_active("ep_1") is True
 
-            # Simulate ownership shifting to a newer task/epoch before runner 1 reaches finally
+            # Simulate a newer runner registering its own owner before runner 1 reaches finally
+            limiter.set_main_task_active(True, endpoint_id="ep_1", owner="task_other:99")
             with engine._runner_state_lock:
                 engine._active_task_id = "task_other"
                 engine._active_run_epoch = 99
             release_call.set()
             await engine.wait_until_idle(timeout=5.0)
-            # Runner 1 saw ownership no longer matched -> did NOT clobber ep_1 active flag!
+            # Runner 1 cleared only its own owner token -> newer runner keeps ep_1 active!
             assert limiter.is_main_task_active("ep_1") is True
+            # Once the newer runner releases its owner, ep_1 becomes inactive.
+            limiter.set_main_task_active(False, endpoint_id="ep_1", owner="task_other:99")
+            assert limiter.is_main_task_active("ep_1") is False
         finally:
             with engine._runner_state_lock:
                 engine._active_task_id = None
@@ -910,7 +914,7 @@ async def test_item05_lifecycle_lock_and_limiter_owner_guard(tmp_path: Path) -> 
                 owner: str | None = None,
             ) -> None:
                 owner_calls2.append((active, endpoint_id, owner))
-                super().set_main_task_active(active, endpoint_id=endpoint_id)
+                super().set_main_task_active(active, endpoint_id=endpoint_id, owner=owner)
 
         async def _fast_ok(_req: httpx.Request) -> httpx.Response:
             return httpx.Response(
@@ -1307,7 +1311,9 @@ async def test_item10_preprocessing_cleans_tmp_and_uses_verify_source_and_snapsh
         finally:
             await engine.shutdown()
 
-        assert verify_and_snap_called[0] == 1
+        # Both video-level verify_source_unchanged (which delegates to verify_source_and_snapshot)
+        # and frame-level pre-extract verify_source_and_snapshot invoke _fake_verify_and_snap.
+        assert verify_and_snap_called[0] == 2
         assert seen_post_pre_stat == [snap_used_marker]
         # Extracted tmp file MUST be cleaned up on cancellation!
         assert list(config.tmp_dir.iterdir()) == []
