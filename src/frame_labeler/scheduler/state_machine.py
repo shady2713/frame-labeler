@@ -6,17 +6,20 @@ import json
 import shutil
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from frame_labeler.config import BYTES_PER_GB, DEFAULT_MIN_FREE_DISK_GB, Config, utc_now
 from frame_labeler.db.connection import Database
 from frame_labeler.db.repositories import (
+    TILE_COUNTS,
     get_setting,
+    get_targets_by_ids,
     get_task_summary,
     recompute_frame_aggregates,
 )
+from frame_labeler.scheduler.batching import plan_appended_targets
 
 ACTIVE_TASK_STATUSES = ("PREPROCESSING", "RUNNING")
 QUIESCENT_TASK_STATUSES = ("PAUSED", "COMPLETED", "COMPLETED_WITH_FAILURES")
@@ -106,10 +109,15 @@ class TaskStateMachine:
         assert summary is not None
         return summary
 
-    def start_or_resume_task(self, task_id: str, *, action: str) -> tuple[dict[str, Any], bool]:
+    def start_or_resume_task(
+        self, task_id: str, *, action: str, enospc_active: bool = False
+    ) -> tuple[dict[str, Any], bool]:
         """Atomically transition QUEUED/PAUSED -> PREPROCESSING/RUNNING enforcing single-active."""
         if action not in ("start", "resume"):
             raise ValueError(f"Unsupported action: {action}")
+
+        if enospc_active:
+            raise LowDiskSpaceError("磁盘已满（ENOSPC），请清理空间后再启动或继续任务")
 
         ok, free_gb, min_gb = self.check_disk_space()
         if not ok:
@@ -516,8 +524,301 @@ class TaskStateMachine:
         assert summary is not None
         return summary, retried_count
 
-    def delete_task(self, task_id: str) -> None:
+    def append_targets(
+        self, task_id: str, target_ids: Sequence[str]
+    ) -> tuple[dict[str, Any], int, int]:
+        """Idempotently append new targets in quiescent states without re-slicing old batches."""
+        unique_ids = list(dict.fromkeys(str(tid) for tid in target_ids if str(tid)))
+        if not unique_ids:
+            raise InvalidTaskConfigError("至少需要提供 1 个目标 ID")
+
+        now = utc_now()
         with self.database.write_tx() as conn:
+            task = conn.execute(
+                """
+                SELECT task_id, status, snapshot_json, estimated_requests
+                FROM tasks
+                WHERE task_id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            if task is None:
+                raise TaskNotFoundError(f"任务不存在: {task_id}")
+            if task["status"] not in QUIESCENT_TASK_STATUSES:
+                raise TaskConflictError(
+                    f"任务当前状态为 {task['status']}，仅停稳态允许追加目标"
+                )
+
+            snapshot = json.loads(task["snapshot_json"]) if task["snapshot_json"] else {}
+            existing_ids = {str(t["target_id"]) for t in (snapshot.get("targets") or ())}
+            db_targets = get_targets_by_ids(conn, unique_ids)
+            found_ids = {str(t["target_id"]) for t in db_targets}
+            missing = [tid for tid in unique_ids if tid not in found_ids]
+            if missing:
+                raise InvalidTaskConfigError(f"存在未找到的目标 ID: {missing}")
+
+            archived_new = [
+                str(t["name"])
+                for t in db_targets
+                if int(t.get("archived", 0)) == 1 and str(t["target_id"]) not in existing_ids
+            ]
+            if archived_new:
+                raise InvalidTaskConfigError(f"已归档目标无法追加至任务: {archived_new}")
+
+            updated_snapshot, added_targets, added_batches = plan_appended_targets(
+                snapshot, db_targets
+            )
+            if not added_targets:
+                summary = get_task_summary(conn, task_id)
+                assert summary is not None
+                return summary, 0, 0
+
+            num_tiles = TILE_COUNTS.get(str(updated_snapshot.get("tile_mode", "FULL")), 1)
+            retained_rows = conn.execute(
+                """
+                SELECT frame_id, result_revision
+                FROM frames
+                WHERE task_id = ? AND preprocess_status = 'RETAINED'
+                ORDER BY frame_id ASC
+                """,
+                (task_id,),
+            ).fetchall()
+
+            added_batch_rows_count = 0
+            added_target_ids = [str(t["target_id"]) for t in added_targets]
+            new_estimated = int(task["estimated_requests"] or 0) + (
+                len(retained_rows) * num_tiles * len(added_batches)
+            )
+            next_status = (
+                "PAUSED"
+                if task["status"] in ("COMPLETED", "COMPLETED_WITH_FAILURES")
+                else task["status"]
+            )
+            next_pause_reason = (
+                "TARGETS_APPENDED"
+                if task["status"] in ("COMPLETED", "COMPLETED_WITH_FAILURES")
+                else None
+            )
+
+            if next_pause_reason is not None:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?,
+                        pause_reason = ?,
+                        completed_at = NULL,
+                        snapshot_json = ?,
+                        estimated_requests = ?,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (
+                        next_status,
+                        next_pause_reason,
+                        json.dumps(updated_snapshot, ensure_ascii=False),
+                        new_estimated,
+                        now,
+                        task_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET snapshot_json = ?,
+                        estimated_requests = ?,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (
+                        json.dumps(updated_snapshot, ensure_ascii=False),
+                        new_estimated,
+                        now,
+                        task_id,
+                    ),
+                )
+
+            for frow in retained_rows:
+                frame_id = int(frow["frame_id"])
+                next_rev = int(frow["result_revision"]) + 1
+                conn.execute(
+                    "UPDATE frames SET result_revision = ?, updated_at = ? WHERE frame_id = ?",
+                    (next_rev, now, frame_id),
+                )
+                batch_inserts = [
+                    (
+                        task_id,
+                        frame_id,
+                        tile_idx,
+                        int(entry["batch_index"]),
+                        json.dumps(entry["target_ids"], ensure_ascii=False),
+                        next_rev,
+                        now,
+                        now,
+                    )
+                    for tile_idx in range(num_tiles)
+                    for entry in added_batches
+                ]
+                if batch_inserts:
+                    conn.executemany(
+                        """
+                        INSERT INTO frame_batches (
+                            task_id, frame_id, tile_index, batch_index, target_ids_json,
+                            result_revision, is_active, lease_version, status,
+                            retry_count, reclaim_count, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 1, 0, 'PENDING', 0, 0, ?, ?)
+                        """,
+                        batch_inserts,
+                    )
+                    added_batch_rows_count += len(batch_inserts)
+                recompute_frame_aggregates(conn, frame_id, added_target_ids)
+
+            summary = get_task_summary(conn, task_id)
+
+        assert summary is not None
+        return summary, len(added_targets), added_batch_rows_count
+
+    def rerun_endpoint(self, task_id: str, endpoint_id: str) -> tuple[dict[str, Any], int]:
+        """Supersede active batches produced by endpoint_id and synchronously recompute NMS."""
+        clean_ep_id = str(endpoint_id or "").strip()
+        if not clean_ep_id:
+            raise InvalidTaskConfigError("必须指定要重跑的模型节点 ID")
+
+        now = utc_now()
+        with self.database.write_tx() as conn:
+            task = conn.execute(
+                """
+                SELECT task_id, status, endpoint_ids_json, snapshot_json
+                FROM tasks
+                WHERE task_id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            if task is None:
+                raise TaskNotFoundError(f"任务不存在: {task_id}")
+            if task["status"] not in QUIESCENT_TASK_STATUSES:
+                raise TaskConflictError(
+                    f"任务当前状态为 {task['status']}，仅停稳态允许按节点重跑"
+                )
+
+            known_eids = set(json.loads(task["endpoint_ids_json"] or "[]"))
+            snapshot = json.loads(task["snapshot_json"]) if task["snapshot_json"] else {}
+            for ep in snapshot.get("endpoints") or ():
+                if isinstance(ep, Mapping) and ep.get("endpoint_id"):
+                    known_eids.add(str(ep["endpoint_id"]))
+
+            target_rows = conn.execute(
+                """
+                SELECT fb.batch_id, fb.frame_id, fb.tile_index, fb.batch_index,
+                       fb.target_ids_json, fb.result_revision
+                FROM frame_batches fb
+                JOIN frames f ON f.frame_id = fb.frame_id
+                WHERE fb.task_id = ?
+                  AND fb.is_active = 1
+                  AND fb.endpoint_id = ?
+                  AND fb.status IN ('SUCCEEDED', 'FAILED')
+                  AND f.preprocess_status = 'RETAINED'
+                ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
+                """,
+                (task_id, clean_ep_id),
+            ).fetchall()
+
+            if not target_rows:
+                if clean_ep_id not in known_eids:
+                    has_any_hist = conn.execute(
+                        """
+                        SELECT 1 FROM frame_batches
+                        WHERE task_id = ? AND endpoint_id = ?
+                        LIMIT 1
+                        """,
+                        (task_id, clean_ep_id),
+                    ).fetchone()
+                    if has_any_hist is None:
+                        raise InvalidTaskConfigError(f"该任务不包含模型节点: {clean_ep_id}")
+                summary = get_task_summary(conn, task_id)
+                assert summary is not None
+                return summary, 0
+
+            affected_frames: dict[int, list[sqlite3.Row]] = {}
+            for row in target_rows:
+                affected_frames.setdefault(int(row["frame_id"]), []).append(row)
+
+            rerun_count = 0
+            for frame_id, rows in affected_frames.items():
+                current_rev = conn.execute(
+                    "SELECT result_revision FROM frames WHERE frame_id = ?",
+                    (frame_id,),
+                ).fetchone()["result_revision"]
+                next_rev = int(current_rev) + 1
+                conn.execute(
+                    "UPDATE frames SET result_revision = ?, updated_at = ? WHERE frame_id = ?",
+                    (next_rev, now, frame_id),
+                )
+                affected_targets: set[str] = set()
+                for row in rows:
+                    # Preserve original status (SUCCEEDED/FAILED) for audit; deactivate only.
+                    conn.execute(
+                        """
+                        UPDATE frame_batches
+                        SET is_active = 0, superseded_at = ?, updated_at = ?
+                        WHERE batch_id = ? AND is_active = 1
+                        """,
+                        (now, now, row["batch_id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO frame_batches (
+                            task_id, frame_id, tile_index, batch_index, target_ids_json,
+                            result_revision, is_active, lease_version, status,
+                            retry_count, reclaim_count, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 1, 0, 'PENDING', 0, 0, ?, ?)
+                        """,
+                        (
+                            task_id,
+                            frame_id,
+                            row["tile_index"],
+                            row["batch_index"],
+                            row["target_ids_json"],
+                            next_rev,
+                            now,
+                            now,
+                        ),
+                    )
+                    affected_targets.update(json.loads(row["target_ids_json"]))
+                    rerun_count += 1
+
+                # Synchronously recompute active-set NMS and frame summaries in the SAME tx.
+                recompute_frame_aggregates(conn, frame_id, sorted(affected_targets))
+
+            if task["status"] in ("COMPLETED", "COMPLETED_WITH_FAILURES"):
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'PAUSED',
+                        pause_reason = 'RERUN_ENDPOINT_PENDING',
+                        completed_at = NULL,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (now, task_id),
+                )
+
+            summary = get_task_summary(conn, task_id)
+
+        assert summary is not None
+        return summary, rerun_count
+
+    def delete_task(
+        self, task_id: str, *, active_exports: Mapping[str, int] | None = None
+    ) -> None:
+        if active_exports and int(active_exports.get(task_id, 0)) > 0:
+            raise TaskConflictError("该任务正在导出快照中，无法删除")
+
+        with self.database.write_tx() as conn:
+            if active_exports and int(active_exports.get(task_id, 0)) > 0:
+                raise TaskConflictError("该任务正在导出快照中，无法删除")
             row = conn.execute(
                 "SELECT task_id, status FROM tasks WHERE task_id = ?",
                 (task_id,),

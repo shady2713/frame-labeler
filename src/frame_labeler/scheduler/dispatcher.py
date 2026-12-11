@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from threading import RLock
@@ -53,10 +54,13 @@ class EndpointHealthState:
     cooldown_until: float | None = None
     half_open_in_flight: bool = False
     config_mismatch: bool = False
+    config_mismatch_task_id: str | None = None
     last_error: str | None = None
     in_flight_attempts: set[str] = field(default_factory=set)
     succeeded_count: int = 0
     failed_count: int = 0
+    total_latency_ms: int = 0
+    completed_timestamps: deque[float] = field(default_factory=deque)
     owned_views: set[tuple[int, int]] = field(default_factory=set)
 
     @property
@@ -100,8 +104,20 @@ class BatchDispatcher:
                 state.cooldown_until = None
                 state.half_open_in_flight = False
                 state.config_mismatch = False
+                state.config_mismatch_task_id = None
                 state.last_error = None
                 state.owned_views.clear()
+
+    def clear_config_mismatch(self, endpoint_ids: Sequence[str]) -> None:
+        """Clear task-scoped config mismatch flags before starting/resuming a task."""
+        with self._lock:
+            for endpoint_id in endpoint_ids:
+                state = self.get_health_state(endpoint_id)
+                if state.config_mismatch:
+                    state.config_mismatch = False
+                    state.config_mismatch_task_id = None
+                    if state.last_error and "配置" in state.last_error:
+                        state.last_error = None
 
     def clear_task_affinity(self, endpoint_ids: Sequence[str]) -> None:
         with self._lock:
@@ -117,11 +133,15 @@ class BatchDispatcher:
                 return False
             return self._monotonic() < state.cooldown_until
 
-    def can_dispatch_to_endpoint(self, endpoint_id: str) -> tuple[bool, int, bool]:
+    def can_dispatch_to_endpoint(
+        self, endpoint_id: str, *, task_id: str | None = None
+    ) -> tuple[bool, int, bool]:
         """Check availability; return (allowed, health_epoch, is_half_open_probe)."""
         with self._lock:
             state = self.get_health_state(endpoint_id)
-            if state.config_mismatch:
+            if state.config_mismatch and (
+                task_id is None or state.config_mismatch_task_id in (None, task_id)
+            ):
                 return False, state.health_epoch, False
             now = self._monotonic()
             if state.cooldown_until is not None:
@@ -135,45 +155,68 @@ class BatchDispatcher:
                 return True, state.health_epoch, True
             return True, state.health_epoch, False
 
-    def any_endpoint_available(self, endpoint_ids: Sequence[str]) -> bool:
+    def any_endpoint_available(
+        self, endpoint_ids: Sequence[str], *, task_id: str | None = None
+    ) -> bool:
         now = self._monotonic()
         with self._lock:
             for endpoint_id in endpoint_ids:
                 state = self.get_health_state(endpoint_id)
-                if state.config_mismatch:
+                if state.config_mismatch and (
+                    task_id is None or state.config_mismatch_task_id in (None, task_id)
+                ):
                     continue
                 if state.cooldown_until is None or now >= state.cooldown_until:
                     return True
             return False
 
-    def get_endpoint_metrics(self, endpoint_ids: Sequence[str]) -> list[dict[str, Any]]:
+    def _prune_rate_window(self, state: EndpointHealthState, now: float) -> None:
+        cutoff = now - 60.0
+        while state.completed_timestamps and state.completed_timestamps[0] < cutoff:
+            state.completed_timestamps.popleft()
+
+    def get_endpoint_metrics(
+        self, endpoint_ids: Sequence[str], *, task_id: str | None = None
+    ) -> list[dict[str, Any]]:
         now = self._monotonic()
         result: list[dict[str, Any]] = []
         with self._lock:
             for endpoint_id in endpoint_ids:
                 state = self.get_health_state(endpoint_id)
+                self._prune_rate_window(state, now)
                 remaining = (
                     max(0.0, state.cooldown_until - now)
                     if state.cooldown_until is not None and now < state.cooldown_until
                     else 0.0
                 )
+                is_mismatch = state.config_mismatch and (
+                    task_id is None or state.config_mismatch_task_id in (None, task_id)
+                )
                 status = "HEALTHY"
-                if state.config_mismatch:
+                if is_mismatch:
                     status = "CONFIG_MISMATCH"
                 elif remaining > 0.0:
                     status = "COOLDOWN"
                 elif state.half_open_in_flight:
                     status = "HALF_OPEN"
+                avg_latency = (
+                    round(state.total_latency_ms / state.succeeded_count, 1)
+                    if state.succeeded_count > 0
+                    else None
+                )
                 result.append(
                     {
                         "endpoint_id": endpoint_id,
                         "status": status,
+                        "config_mismatch": is_mismatch,
                         "health_epoch": state.health_epoch,
                         "consecutive_failures": state.consecutive_failures,
                         "cooldown_remaining_sec": round(remaining, 2),
                         "in_flight": state.in_flight,
                         "succeeded_count": state.succeeded_count,
                         "failed_count": state.failed_count,
+                        "batches_per_min": len(state.completed_timestamps),
+                        "avg_latency_ms": avg_latency,
                         "last_error": state.last_error,
                     }
                 )
@@ -198,7 +241,9 @@ class BatchDispatcher:
     ) -> BatchLease | None:
         """Atomically acquire one PENDING active batch lease for an eligible endpoint."""
         endpoint_id = str(endpoint_snapshot["endpoint_id"])
-        allowed, health_epoch, is_probe = self.can_dispatch_to_endpoint(endpoint_id)
+        allowed, health_epoch, is_probe = self.can_dispatch_to_endpoint(
+            endpoint_id, task_id=task_id
+        )
         if not allowed:
             return None
 
@@ -212,8 +257,18 @@ class BatchDispatcher:
         now = utc_now()
         attempt_id = uuid.uuid4().hex
 
+        now_mono = self._monotonic()
         with self._lock:
             owned_views = set(self.get_health_state(endpoint_id).owned_views)
+            other_owned_views: set[tuple[int, int]] = set()
+            for other_eid, other_state in self._health.items():
+                if other_eid == endpoint_id:
+                    continue
+                if other_state.config_mismatch:
+                    continue
+                if other_state.cooldown_until is not None and now_mono < other_state.cooldown_until:
+                    continue
+                other_owned_views.update(other_state.owned_views)
 
         selected_row: dict[str, Any] | None = None
         new_lease_version: int = 0
@@ -273,7 +328,7 @@ class BatchDispatcher:
                       AND fb.status = 'PENDING'
                       AND f.preprocess_status = 'RETAINED'
                     ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
-                    LIMIT 256
+                    LIMIT 512
                     """,
                     (task_id,),
                 ).fetchall()
@@ -284,6 +339,10 @@ class BatchDispatcher:
                         key=lambda row: (
                             0
                             if (int(row["frame_id"]), int(row["tile_index"])) in owned_views
+                            else 1,
+                            0
+                            if (int(row["frame_id"]), int(row["tile_index"]))
+                            not in other_owned_views
                             else 1,
                             0 if int(row["frame_has_progress"]) == 1 else 1,
                             int(row["frame_id"]),
@@ -322,8 +381,9 @@ class BatchDispatcher:
             with self._lock:
                 state = self.get_health_state(endpoint_id)
                 state.config_mismatch = True
+                state.config_mismatch_task_id = task_id
                 state.half_open_in_flight = False
-                state.last_error = "节点配置版本或模型规格已变更，与任务冻结快照不一致"
+                state.last_error = "节点配置版本、启停状态或模型规格已变更，与任务冻结快照不一致"
             return None
 
         if selected_row is None:
@@ -497,9 +557,13 @@ class BatchDispatcher:
         finally:
             self._finish_in_flight(lease)
 
+        now_mono = self._monotonic()
         with self._lock:
             state = self.get_health_state(lease.endpoint_id)
             state.succeeded_count += 1
+            state.total_latency_ms += max(0, int(latency_ms))
+            self._prune_rate_window(state, now_mono)
+            state.completed_timestamps.append(now_mono)
             if state.health_epoch == lease.health_epoch:
                 state.consecutive_failures = 0
                 state.cooldown_until = None

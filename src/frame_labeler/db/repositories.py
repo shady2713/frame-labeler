@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from frame_labeler.config import utc_now
+from frame_labeler.media.tiling import NMSBox, run_cross_tile_nms
+from frame_labeler.media.tiling import compute_iou as compute_iou
 
 TILE_COUNTS: dict[str, int] = {"FULL": 1, "GRID_2X2": 4, "GRID_3X3": 9}
 
@@ -61,29 +63,17 @@ def get_targets_by_ids(
     return [by_id[tid] for tid in target_ids if tid in by_id]
 
 
-def compute_iou(
-    box_a: tuple[float, float, float, float],
-    box_b: tuple[float, float, float, float],
-) -> float:
-    """Compute IoU between two (x, y, w, h) bounding boxes."""
-    ax, ay, aw, ah = box_a
-    bx, by, bw, bh = box_b
-    inter_x1 = max(ax, bx)
-    inter_y1 = max(ay, by)
-    inter_x2 = min(ax + aw, bx + bw)
-    inter_y2 = min(ay + ah, by + bh)
-    inter_w = max(0.0, inter_x2 - inter_x1)
-    inter_h = max(0.0, inter_y2 - inter_y1)
-    inter_area = inter_w * inter_h
-    if inter_area <= 0.0:
-        return 0.0
-    union_area = aw * ah + bw * bh - inter_area
-    return (inter_area / union_area) if union_area > 0.0 else 0.0
-
-
 def _num_tiles_from_snapshot(snapshot: dict[str, Any]) -> int:
     tile_mode = snapshot.get("tile_mode", "FULL")
     return TILE_COUNTS.get(tile_mode, 1)
+
+
+def _endpoint_max_edge_map(snapshot: Mapping[str, Any]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for ep in snapshot.get("endpoints") or ():
+        if isinstance(ep, Mapping) and ep.get("endpoint_id") is not None:
+            result[str(ep["endpoint_id"])] = int(ep.get("max_image_edge", 0))
+    return result
 
 
 def _recompute_active_nms(
@@ -92,6 +82,7 @@ def _recompute_active_nms(
     *,
     target_ids: Sequence[str] | None,
     nms_iou: float,
+    endpoint_max_edges: Mapping[str, int] | None = None,
 ) -> None:
     """Recompute cross-tile NMS strictly over active batches (fb.is_active = 1)."""
     if target_ids is not None:
@@ -101,7 +92,7 @@ def _recompute_active_nms(
         rows = conn.execute(
             f"""
             SELECT d.detection_id, d.target_id, d.tile_index, d.x, d.y, d.w, d.h,
-                   d.confidence, d.touches_tile_edge,
+                   d.confidence, d.touches_tile_edge, d.endpoint_id,
                    fb.actual_model, fb.actual_parser_profile
             FROM detections d
             JOIN frame_batches fb ON fb.batch_id = d.batch_id AND fb.is_active = 1
@@ -116,7 +107,7 @@ def _recompute_active_nms(
         rows = conn.execute(
             """
             SELECT d.detection_id, d.target_id, d.tile_index, d.x, d.y, d.w, d.h,
-                   d.confidence, d.touches_tile_edge,
+                   d.confidence, d.touches_tile_edge, d.endpoint_id,
                    fb.actual_model, fb.actual_parser_profile
             FROM detections d
             JOIN frame_batches fb ON fb.batch_id = d.batch_id AND fb.is_active = 1
@@ -132,70 +123,43 @@ def _recompute_active_nms(
 
     # Clear existing suppression pointers on all active valid detections first so
     # detections previously suppressed by a now-inactive batch immediately recover.
-    active_ids = [row["detection_id"] for row in rows]
+    active_ids = [int(row["detection_id"]) for row in rows]
     placeholders = ",".join("?" for _ in active_ids)
     conn.execute(
         f"UPDATE detections SET suppressed_by = NULL WHERE detection_id IN ({placeholders})",
         tuple(active_ids),
     )
 
-    by_target: dict[str, list[sqlite3.Row]] = {}
-    for row in rows:
-        by_target.setdefault(row["target_id"], []).append(row)
+    edge_map = endpoint_max_edges or {}
+    nms_boxes = [
+        NMSBox(
+            detection_id=int(row["detection_id"]),
+            target_id=str(row["target_id"]),
+            tile_index=int(row["tile_index"]),
+            x=float(row["x"]),
+            y=float(row["y"]),
+            w=float(row["w"]),
+            h=float(row["h"]),
+            confidence=row["confidence"],
+            touches_tile_edge=bool(row["touches_tile_edge"]),
+            actual_model=row["actual_model"],
+            actual_parser_profile=row["actual_parser_profile"],
+            max_image_edge=(
+                edge_map.get(str(row["endpoint_id"]))
+                if row["endpoint_id"] is not None
+                else None
+            ),
+            filtered_reason=None,
+        )
+        for row in rows
+    ]
 
-    suppressed_updates: list[tuple[int, int]] = []
-    for detections in by_target.values():
-        if len(detections) < 2:
-            continue
-        all_have_conf = all(row["confidence"] is not None for row in detections)
-        model_specs = {(row["actual_model"], row["actual_parser_profile"]) for row in detections}
-        comparable_conf = all_have_conf and len(model_specs) == 1
-
-        if comparable_conf:
-            ordered = sorted(
-                detections,
-                key=lambda row: (
-                    -float(row["confidence"]),
-                    int(row["touches_tile_edge"]),
-                    -(float(row["w"]) * float(row["h"])),
-                    int(row["tile_index"]),
-                    int(row["detection_id"]),
-                ),
-            )
-        else:
-            ordered = sorted(
-                detections,
-                key=lambda row: (
-                    int(row["touches_tile_edge"]),
-                    -(float(row["w"]) * float(row["h"])),
-                    int(row["tile_index"]),
-                    int(row["detection_id"]),
-                ),
-            )
-
-        winners: list[sqlite3.Row] = []
-        for candidate in ordered:
-            cand_box = (
-                float(candidate["x"]),
-                float(candidate["y"]),
-                float(candidate["w"]),
-                float(candidate["h"]),
-            )
-            winner_id: int | None = None
-            for winner in winners:
-                win_box = (
-                    float(winner["x"]),
-                    float(winner["y"]),
-                    float(winner["w"]),
-                    float(winner["h"]),
-                )
-                if compute_iou(cand_box, win_box) >= nms_iou:
-                    winner_id = int(winner["detection_id"])
-                    break
-            if winner_id is not None:
-                suppressed_updates.append((winner_id, int(candidate["detection_id"])))
-            else:
-                winners.append(candidate)
+    suppression_map = run_cross_tile_nms(nms_boxes, iou_threshold=nms_iou)
+    suppressed_updates = [
+        (winner_id, det_id)
+        for det_id, winner_id in suppression_map.items()
+        if winner_id is not None
+    ]
 
     if suppressed_updates:
         conn.executemany(
@@ -327,6 +291,7 @@ def recompute_frame_aggregates(
         frame_id,
         target_ids=affected_target_ids,
         nms_iou=nms_iou,
+        endpoint_max_edges=_endpoint_max_edge_map(snapshot),
     )
 
     per_target, hit_target_count, has_partial_coverage = aggregate_frame_judgments(
@@ -400,6 +365,18 @@ def get_task_summary(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
             (task_id,),
         ).fetchall()
     }
+    frame_inference_counts = {
+        r["inference_status"]: r["cnt"]
+        for r in conn.execute(
+            """
+            SELECT inference_status, COUNT(*) AS cnt
+            FROM frames
+            WHERE task_id = ? AND preprocess_status = 'RETAINED'
+            GROUP BY inference_status
+            """,
+            (task_id,),
+        ).fetchall()
+    }
     batch_counts = {
         r["status"]: r["cnt"]
         for r in conn.execute(
@@ -439,6 +416,12 @@ def get_task_summary(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
         "counts": {
             "videos": video_counts,
             "frames": frame_counts,
+            "frames_inference": {
+                "PENDING": frame_inference_counts.get("PENDING", 0),
+                "RUNNING": frame_inference_counts.get("RUNNING", 0),
+                "COMPLETE": frame_inference_counts.get("COMPLETE", 0),
+                "PARTIAL_FAILED": frame_inference_counts.get("PARTIAL_FAILED", 0),
+            },
             "batches": {
                 "PENDING": batch_counts.get("PENDING", 0),
                 "RUNNING": batch_counts.get("RUNNING", 0),

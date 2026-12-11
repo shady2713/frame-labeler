@@ -3,29 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
+import io
 import json
 import logging
 import shutil
+import sqlite3
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 from frame_labeler.config import Config, utc_now
 from frame_labeler.db.connection import Database
-from frame_labeler.db.repositories import get_setting, get_task_summary
+from frame_labeler.db.repositories import (
+    get_endpoints_by_ids,
+    get_setting,
+    get_targets_by_ids,
+    get_task_summary,
+)
 from frame_labeler.inference.guardrails import (
     GuardrailConfig,
     ViewJudgment,
-    build_tile_regions,
     evaluate_detection_batch,
 )
 from frame_labeler.inference.limiter import EndpointLimiterPool, TrafficClass
-from frame_labeler.inference.openai_client import (
-    OpenAIVisionClient,
-    prepare_tile_image_url,
-)
+from frame_labeler.inference.openai_client import OpenAIVisionClient
 from frame_labeler.inference.parsers import ParserError, get_parser
 from frame_labeler.inference.prompts import build_batch_prompt
 from frame_labeler.media.extractor import (
@@ -35,21 +42,189 @@ from frame_labeler.media.extractor import (
     extract_frame_to_tmp,
     persist_frame_immutable,
 )
+from frame_labeler.media.filters import (
+    BlankFilterConfig,
+    BlankFilterResult,
+    DedupConfig,
+    DedupMatch,
+    DHashDedupIndex,
+    compute_dhash64,
+    evaluate_blank_frame,
+)
+from frame_labeler.media.tiling import (
+    NMSBox,
+    TileSpec,
+    build_tiles,
+    prepare_view_image,
+    run_cross_tile_nms,
+)
 from frame_labeler.media.video_probe import (
     VideoProbeError,
     compute_file_fingerprint,
     probe_video,
-    stat_matches,
     take_stat_snapshot,
+    verify_post_extract_stat,
     verify_source_unchanged,
 )
+from frame_labeler.scheduler.batching import (
+    build_batch_plan,
+    validate_task_endpoints,
+)
 from frame_labeler.scheduler.dispatcher import BatchDispatcher, BatchLease
-from frame_labeler.scheduler.state_machine import TaskConflictError, TaskStateMachine
-from frame_labeler.security.paths import PathAccessDenied, validate_video_file
+from frame_labeler.scheduler.state_machine import (
+    InvalidTaskConfigError,
+    TaskConflictError,
+    TaskStateMachine,
+)
+from frame_labeler.security.paths import (
+    PathAccessDenied,
+    collect_video_paths,
+    validate_video_file,
+)
 from frame_labeler.security.secrets import SecretStore
 
 logger = logging.getLogger(__name__)
 MAX_FAILED_FRAMES_PER_VIDEO = 3
+DEFAULT_DISK_CHECK_INTERVAL_SEC = 10.0
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    if isinstance(exc, OSError):
+        return exc.errno == errno.ENOSPC
+    if isinstance(exc, sqlite3.Error):
+        return (
+            getattr(exc, "sqlite_errorname", None) == "SQLITE_FULL"
+            or str(exc) == "database or disk is full"
+        )
+    return False
+
+
+def _scrub_secret_text(text: str | None, secret: str | None) -> str | None:
+    if text is None or not secret:
+        return text
+    return text.replace(secret, "***")
+
+
+def _analyze_extracted_frame(
+    tmp_path: Path,
+    blank_config: BlankFilterConfig,
+) -> tuple[BlankFilterResult, str | None]:
+    """Decode temp frame once to run M5 bad-frame filter and 64-bit dHash."""
+    with Image.open(tmp_path) as opened:
+        rgb = opened.convert("RGB")
+    blank_res = evaluate_blank_frame(rgb, blank_config)
+    dhash = None if blank_res.is_blank else compute_dhash64(rgb)
+    return blank_res, dhash
+
+
+def _prepare_tile_data_url(
+    image_path: Path,
+    tile: TileSpec,
+    *,
+    max_image_edge: int = 0,
+) -> tuple[str, tuple[int, int]]:
+    """Crop & optionally downscale tile via media.tiling.prepare_view_image and encode JPEG."""
+    with Image.open(image_path) as opened:
+        image = opened.convert("RGB")
+    sent_image, sent_w, sent_h = prepare_view_image(image, tile, max_image_edge=max_image_edge)
+    buffer = io.BytesIO()
+    sent_image.save(buffer, format="JPEG", quality=92)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}", (sent_w, sent_h)
+
+
+def _encode_jpeg_file_data_url(image_path: Path) -> str:
+    encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def _pick_evenly_spaced_items(items: Sequence[Any], limit: int) -> list[Any]:
+    if limit <= 0 or not items:
+        return []
+    if len(items) <= limit:
+        return list(items)
+    if limit == 1:
+        return [items[len(items) // 2]]
+    step = (len(items) - 1) / (limit - 1)
+    chosen_indices: list[int] = []
+    seen: set[int] = set()
+    for i in range(limit):
+        idx = min(len(items) - 1, round(i * step))
+        while idx in seen and idx + 1 < len(items):
+            idx += 1
+        seen.add(idx)
+        chosen_indices.append(idx)
+    return [items[idx] for idx in chosen_indices]
+
+
+def _aggregate_in_memory_judgments(
+    targets: Sequence[Mapping[str, Any]],
+    view_grid: Mapping[tuple[str, int], tuple[str, str | None]],
+    *,
+    num_tiles: int,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    per_target: list[dict[str, Any]] = []
+    hit_target_count = 0
+    frame_partial_coverage = False
+
+    for target in targets:
+        tid = str(target["target_id"])
+        pos_cnt = 0
+        neg_cnt = 0
+        views: list[dict[str, Any]] = []
+        reasons: set[str] = set()
+
+        for tile_idx in range(num_tiles):
+            entry = view_grid.get((tid, tile_idx))
+            if entry is None:
+                view_status = "UNJUDGED"
+                view_reason: str | None = "MISSING_VIEW"
+            else:
+                view_status, view_reason = entry
+            if view_status == "POSITIVE":
+                pos_cnt += 1
+            elif view_status == "NEGATIVE":
+                neg_cnt += 1
+            if view_reason:
+                reasons.add(view_reason)
+            views.append(
+                {"tile_index": tile_idx, "status": view_status, "reason": view_reason}
+            )
+
+        unjudged_cnt = num_tiles - pos_cnt - neg_cnt
+        target_partial = unjudged_cnt > 0
+        if target_partial:
+            frame_partial_coverage = True
+
+        if pos_cnt >= 1:
+            conclusion = "PRESENT"
+            csv_value = "1"
+            hit_target_count += 1
+        elif neg_cnt == num_tiles and num_tiles > 0:
+            conclusion = "ABSENT"
+            csv_value = "0"
+        else:
+            conclusion = "UNJUDGED"
+            csv_value = ""
+
+        per_target.append(
+            {
+                "target_id": tid,
+                "name": str(target["name"]),
+                "group_name": str(target.get("group_name", "")),
+                "status": conclusion,
+                "csv_value": csv_value,
+                "partial_coverage": target_partial,
+                "positive_views": pos_cnt,
+                "negative_views": neg_cnt,
+                "unjudged_views": unjudged_cnt,
+                "total_views": num_tiles,
+                "reasons": sorted(reasons),
+                "views": views,
+            }
+        )
+
+    return per_target, hit_target_count, frame_partial_coverage
 
 
 def _clear_tmp_dir(tmp_dir: Path) -> None:
@@ -86,9 +261,12 @@ class TaskEngine:
         openai_client: OpenAIVisionClient | None = None,
         dispatcher: BatchDispatcher | None = None,
         on_enospc: Callable[[], None] | None = None,
+        enospc_provider: Callable[[], bool] | None = None,
         api_key_provider: Callable[[dict[str, Any]], str | None] | None = None,
         limiter_pool: EndpointLimiterPool | None = None,
         ffmpeg_concurrency: int = 2,
+        disk_check_interval_sec: float = DEFAULT_DISK_CHECK_INTERVAL_SEC,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.database = database
@@ -97,19 +275,27 @@ class TaskEngine:
         self._owns_client = openai_client is None
         self.openai_client = openai_client or OpenAIVisionClient()
         self._on_enospc = on_enospc
+        self._enospc_provider = enospc_provider
         self._api_key_provider = api_key_provider or (
             lambda endpoint: _read_bound_api_key(self.config, endpoint)
         )
         self.limiter_pool = limiter_pool
         self._ffmpeg_sem = asyncio.Semaphore(max(1, ffmpeg_concurrency))
+        self.disk_check_interval_sec = max(0.01, float(disk_check_interval_sec))
+        self._monotonic = monotonic_fn
         self._runner_task: asyncio.Task[None] | None = None
         self._active_task_id: str | None = None
         self._active_run_epoch: int | None = None
 
+    def _is_enospc_flagged(self) -> bool:
+        return bool(self._enospc_provider()) if self._enospc_provider is not None else False
+
     async def start_task(self, task_id: str) -> dict[str, Any]:
         summary, reset_cooldowns = self.state_machine.start_or_resume_task(
-            task_id, action="start"
+            task_id, action="start", enospc_active=self._is_enospc_flagged()
         )
+        self.dispatcher.clear_config_mismatch(summary["endpoint_ids"])
+        self.dispatcher.clear_task_affinity(summary["endpoint_ids"])
         if reset_cooldowns:
             self.dispatcher.reset_endpoint_health(summary["endpoint_ids"])
         self._launch_runner(task_id, int(summary["run_epoch"]))
@@ -117,8 +303,9 @@ class TaskEngine:
 
     async def resume_task(self, task_id: str) -> dict[str, Any]:
         summary, reset_cooldowns = self.state_machine.start_or_resume_task(
-            task_id, action="resume"
+            task_id, action="resume", enospc_active=self._is_enospc_flagged()
         )
+        self.dispatcher.clear_config_mismatch(summary["endpoint_ids"])
         if reset_cooldowns:
             self.dispatcher.reset_endpoint_health(summary["endpoint_ids"])
         self._launch_runner(task_id, int(summary["run_epoch"]))
@@ -222,19 +409,22 @@ class TaskEngine:
             await self._run_inference_loop(task_id, run_epoch, snapshot)
         except asyncio.CancelledError:
             raise
-        except OSError as exc:
-            if exc.errno == errno.ENOSPC:
+        except (OSError, sqlite3.Error) as exc:
+            if _is_disk_full_error(exc):
                 self._handle_enospc(task_id, run_epoch)
             else:
-                logger.exception("Task %s failed with OSError", task_id)
+                logger.exception("Task %s failed with storage error", task_id)
                 self.state_machine.fail_task(
                     task_id, expected_run_epoch=run_epoch, error_message=str(exc)
                 )
         except Exception as exc:
-            logger.exception("Task %s failed unexpectedly", task_id)
-            self.state_machine.fail_task(
-                task_id, expected_run_epoch=run_epoch, error_message=str(exc)
-            )
+            if _is_disk_full_error(exc):
+                self._handle_enospc(task_id, run_epoch)
+            else:
+                logger.exception("Task %s failed unexpectedly", task_id)
+                self.state_machine.fail_task(
+                    task_id, expected_run_epoch=run_epoch, error_message=str(exc)
+                )
         finally:
             if self._active_task_id == task_id and self._active_run_epoch == run_epoch:
                 self._active_task_id = None
@@ -247,6 +437,8 @@ class TaskEngine:
         tile_mode = str(snapshot.get("tile_mode", "FULL"))
         tile_overlap = float(snapshot.get("tile_overlap", 0.15))
         batch_plan = snapshot.get("batch_plan") or []
+        blank_config = BlankFilterConfig.from_settings(snapshot.get("blank_filter") or {})
+        dedup_config = DedupConfig.from_settings(snapshot.get("dedup") or {})
 
         with self.database.read_snapshot() as conn:
             allowed_roots = get_setting(conn, "allowed_video_roots", [])
@@ -257,6 +449,17 @@ class TaskEngine:
                     (task_id,),
                 ).fetchall()
             ]
+            dedup_index: DHashDedupIndex | None = (
+                DHashDedupIndex.from_database(
+                    conn,
+                    scope=dedup_config.scope,
+                    task_id=task_id,
+                    max_hamming=dedup_config.max_hamming,
+                    version=dedup_config.version,
+                )
+                if dedup_config.enabled
+                else None
+            )
 
         seen_sha256: set[str] = {
             v["sha256"]
@@ -419,22 +622,64 @@ class TaskEngine:
                         break
                     continue
 
-                # Post-extraction stat verification against in-place source replacement.
-                try:
-                    post_stat = take_stat_snapshot(real_video_path)
-                except OSError:
-                    post_stat = None
-                if post_stat is None or not stat_matches(
-                    post_stat,
-                    pre_stat.file_dev,
-                    pre_stat.file_ino,
-                    pre_stat.file_size_bytes,
-                    pre_stat.mtime_ns,
-                ):
-                    tmp_jpg.unlink(missing_ok=True)
+                # Post-extraction stat + sample-hash verification against in-place replacement.
+                post_ok = await asyncio.to_thread(
+                    verify_post_extract_stat,
+                    real_video_path,
+                    pre_stat,
+                    expected_sample_sha256=video["sample_sha256"],
+                )
+                if not post_ok:
+                    extracted.tmp_path.unlink(missing_ok=True)
                     self._mark_video_status(video_id, "SOURCE_CHANGED", "抽帧期间源视频被替换")
                     video_aborted = True
                     break
+
+                # M5-04 bad-frame local-contrast filter + M5-05 64-bit dHash computation.
+                try:
+                    blank_result, dhash = await asyncio.to_thread(
+                        _analyze_extracted_frame,
+                        extracted.tmp_path,
+                        blank_config,
+                    )
+                except OSError as exc:
+                    extracted.tmp_path.unlink(missing_ok=True)
+                    if exc.errno == errno.ENOSPC:
+                        raise
+                    failed_count = self._record_frame_extract_failure(
+                        video_id, frame_id, failed_count
+                    )
+                    if failed_count >= MAX_FAILED_FRAMES_PER_VIDEO:
+                        self._mark_video_status(video_id, "ERROR", f"帧分析失败: {exc}")
+                        video_aborted = True
+                        break
+                    continue
+
+                if blank_result.is_blank:
+                    extracted.tmp_path.unlink(missing_ok=True)
+                    self._commit_skipped_blank_frame(
+                        frame_id=frame_id,
+                        width=extracted.width,
+                        height=extracted.height,
+                        actual_pts_ms=extracted.actual_pts_ms,
+                        blank_result=blank_result,
+                    )
+                    continue
+
+                if dedup_index is not None and dhash is not None:
+                    dup_match = dedup_index.find_match(dhash)
+                    if dup_match is not None:
+                        extracted.tmp_path.unlink(missing_ok=True)
+                        self._commit_duplicate_frame(
+                            frame_id=frame_id,
+                            width=extracted.width,
+                            height=extracted.height,
+                            actual_pts_ms=extracted.actual_pts_ms,
+                            blank_result=blank_result,
+                            dhash=dhash,
+                            match=dup_match,
+                        )
+                        continue
 
                 dest_path = self.config.frames_dir / task_id / file_name
                 try:
@@ -453,7 +698,7 @@ class TaskEngine:
                     continue
 
                 num_tiles = len(
-                    build_tile_regions(
+                    build_tiles(
                         extracted.width, extracted.height, tile_mode, tile_overlap
                     )
                 )
@@ -463,9 +708,14 @@ class TaskEngine:
                     width=extracted.width,
                     height=extracted.height,
                     actual_pts_ms=extracted.actual_pts_ms,
+                    blank_result=blank_result,
+                    dhash=dhash,
+                    dedup_version=dedup_config.version if dedup_config.enabled else None,
                     num_tiles=num_tiles,
                     batch_plan=batch_plan,
                 )
+                if dedup_index is not None and dhash is not None:
+                    dedup_index.add(frame_id, file_name, dhash)
 
             if not video_aborted:
                 self._mark_video_status(video_id, "DONE", None)
@@ -626,6 +876,81 @@ class TaskEngine:
             )
         return new_count
 
+    def _commit_skipped_blank_frame(
+        self,
+        *,
+        frame_id: int,
+        width: int,
+        height: int,
+        actual_pts_ms: int | None,
+        blank_result: BlankFilterResult,
+    ) -> None:
+        now = utc_now()
+        with self.database.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE frames
+                SET width = ?, height = ?, actual_pts_ms = ?,
+                    luma_mean = ?, luma_std = ?, luma_range = ?, blank_filter_version = ?,
+                    preprocess_status = 'SKIPPED_BLANK',
+                    updated_at = ?
+                WHERE frame_id = ?
+                """,
+                (
+                    width,
+                    height,
+                    actual_pts_ms,
+                    blank_result.luma_mean,
+                    blank_result.luma_std,
+                    blank_result.luma_range,
+                    blank_result.version,
+                    now,
+                    frame_id,
+                ),
+            )
+
+    def _commit_duplicate_frame(
+        self,
+        *,
+        frame_id: int,
+        width: int,
+        height: int,
+        actual_pts_ms: int | None,
+        blank_result: BlankFilterResult,
+        dhash: str,
+        match: DedupMatch,
+    ) -> None:
+        now = utc_now()
+        with self.database.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE frames
+                SET width = ?, height = ?, actual_pts_ms = ?,
+                    luma_mean = ?, luma_std = ?, luma_range = ?, blank_filter_version = ?,
+                    dhash = ?, duplicate_of = ?, duplicate_of_file_name = ?,
+                    dhash_distance = ?, dedup_version = ?,
+                    preprocess_status = 'DUPLICATE',
+                    updated_at = ?
+                WHERE frame_id = ?
+                """,
+                (
+                    width,
+                    height,
+                    actual_pts_ms,
+                    blank_result.luma_mean,
+                    blank_result.luma_std,
+                    blank_result.luma_range,
+                    blank_result.version,
+                    dhash,
+                    match.duplicate_of,
+                    match.duplicate_of_file_name,
+                    match.distance,
+                    match.version,
+                    now,
+                    frame_id,
+                ),
+            )
+
     def _commit_retained_frame_and_batches(
         self,
         *,
@@ -634,6 +959,9 @@ class TaskEngine:
         width: int,
         height: int,
         actual_pts_ms: int | None,
+        blank_result: BlankFilterResult | None = None,
+        dhash: str | None = None,
+        dedup_version: str | None = None,
         num_tiles: int,
         batch_plan: list[dict[str, Any]],
     ) -> None:
@@ -648,6 +976,8 @@ class TaskEngine:
                 """
                 UPDATE frames
                 SET width = ?, height = ?, actual_pts_ms = ?,
+                    luma_mean = ?, luma_std = ?, luma_range = ?, blank_filter_version = ?,
+                    dhash = ?, dedup_version = ?,
                     preprocess_status = 'RETAINED',
                     inference_status = ?,
                     updated_at = ?
@@ -657,6 +987,12 @@ class TaskEngine:
                     width,
                     height,
                     actual_pts_ms,
+                    blank_result.luma_mean if blank_result is not None else None,
+                    blank_result.luma_std if blank_result is not None else None,
+                    blank_result.luma_range if blank_result is not None else None,
+                    blank_result.version if blank_result is not None else None,
+                    dhash,
+                    dedup_version,
                     "COMPLETE" if not batch_plan else "PENDING",
                     now,
                     frame_id,
@@ -719,7 +1055,10 @@ class TaskEngine:
             per_endpoint_in_flight[eid] = max(0, per_endpoint_in_flight[eid] - 1)
             wake_event.set()
 
+        enospc_hit = False
+
         async def _execute_attempt(lease: BatchLease, endpoint: dict[str, Any]) -> None:
+            nonlocal enospc_hit
             try:
                 await self._execute_single_lease(
                     lease=lease,
@@ -731,10 +1070,18 @@ class TaskEngine:
                     max_retries=max_retries,
                     cooldown_sec=cooldown_sec,
                 )
+            except (OSError, sqlite3.Error) as exc:
+                if _is_disk_full_error(exc):
+                    enospc_hit = True
+                    self._handle_enospc(task_id, run_epoch)
+                    wake_event.set()
+                else:
+                    raise
             finally:
                 self.dispatcher.release_lease_tracking(lease)
 
         active_limiter_eids: list[str] = []
+        last_disk_check = -1e9
         try:
             if self.limiter_pool is not None:
                 for eid in endpoint_ids:
@@ -745,8 +1092,16 @@ class TaskEngine:
                     active_limiter_eids.append(eid)
 
             while self._is_epoch_active(task_id, run_epoch, ("RUNNING",)):
-                if self._pause_for_low_disk_if_needed(task_id, run_epoch):
+                if enospc_hit or self._is_enospc_flagged():
+                    if not enospc_hit:
+                        self._handle_enospc(task_id, run_epoch)
                     return
+
+                now_mono = self._monotonic()
+                if now_mono - last_disk_check >= self.disk_check_interval_sec:
+                    last_disk_check = now_mono
+                    if self._pause_for_low_disk_if_needed(task_id, run_epoch):
+                        return
 
                 dispatched_any = False
                 for eid in endpoint_ids:
@@ -774,7 +1129,7 @@ class TaskEngine:
                     await asyncio.sleep(0)
                     continue
 
-                if not self.dispatcher.any_endpoint_available(endpoint_ids):
+                if not self.dispatcher.any_endpoint_available(endpoint_ids, task_id=task_id):
                     final = self.state_machine.complete_task(
                         task_id, expected_run_epoch=run_epoch
                     )
@@ -845,8 +1200,8 @@ class TaskEngine:
         frame_w = int(frame_row["width"])
         frame_h = int(frame_row["height"])
         frame_path = self.config.frames_dir / lease.task_id / str(frame_row["file_name"])
-        regions = build_tile_regions(frame_w, frame_h, tile_mode, tile_overlap)
-        tile = regions[lease.tile_index]
+        tiles = build_tiles(frame_w, frame_h, tile_mode, tile_overlap)
+        tile = tiles[lease.tile_index]
 
         batch_targets = [
             targets_by_id[tid] for tid in lease.target_ids if tid in targets_by_id
@@ -870,7 +1225,7 @@ class TaskEngine:
 
         try:
             image_url, sent_size = await asyncio.to_thread(
-                prepare_tile_image_url,
+                _prepare_tile_data_url,
                 frame_path,
                 tile,
                 max_image_edge=max_image_edge,
@@ -944,7 +1299,7 @@ class TaskEngine:
             return
 
         try:
-            parser = get_parser(parser_profile)
+            parser = get_parser(parser_profile, mode=mode)
             parsed = parser.parse(call_result.content or "", target_names)
         except ParserError as exc:
             self.dispatcher.commit_failure_or_retry(
@@ -989,3 +1344,519 @@ class TaskEngine:
             detections=detections,
             judgments=judgments,
         )
+
+    async def run_sample_test(
+        self,
+        *,
+        video_paths: Sequence[str],
+        target_ids: Sequence[str],
+        endpoint_ids: Sequence[str],
+        frame_interval_sec: float = 2.0,
+        sample_count: int = 5,
+        tile_mode: str = "FULL",
+        tile_overlap: float = 0.15,
+        batch_size: int = 8,
+        allow_mixed_endpoints: bool = False,
+        coord_space: str = "normalized",
+        blank_filter: Mapping[str, Any] | None = None,
+        guardrails: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Extract 5-10 frames to tmp, run proposed task config, guarantee ZERO DB writes."""
+        unique_target_ids = list(dict.fromkeys(str(tid) for tid in target_ids if str(tid)))
+        unique_endpoint_ids = list(dict.fromkeys(str(eid) for eid in endpoint_ids if str(eid)))
+        if not unique_target_ids:
+            raise InvalidTaskConfigError("至少需要选择 1 个目标")
+        if not unique_endpoint_ids:
+            raise InvalidTaskConfigError("至少需要选择 1 个模型节点")
+
+        clamped_sample_count = max(1, min(10, int(sample_count)))
+
+        # Strictly read-only DB snapshot: ZERO writes to any of the 9 SQLite business tables.
+        with self.database.read_snapshot() as conn:
+            allowed_roots = get_setting(conn, "allowed_video_roots", [])
+            targets = get_targets_by_ids(conn, unique_target_ids)
+            endpoints = get_endpoints_by_ids(conn, unique_endpoint_ids)
+            default_blank = get_setting(conn, "blank_filter", {}) or {}
+            inference_defaults = get_setting(conn, "inference_defaults", {}) or {}
+
+        if len(targets) != len(unique_target_ids):
+            found = {str(t["target_id"]) for t in targets}
+            missing = [tid for tid in unique_target_ids if tid not in found]
+            raise InvalidTaskConfigError(f"存在未找到的目标 ID: {missing}")
+
+        if len(endpoints) != len(unique_endpoint_ids):
+            found = {str(ep["endpoint_id"]) for ep in endpoints}
+            missing = [eid for eid in unique_endpoint_ids if eid not in found]
+            raise InvalidTaskConfigError(f"存在未找到的模型节点 ID: {missing}")
+
+        mode, warnings = validate_task_endpoints(
+            endpoints, allow_mixed_endpoints=allow_mixed_endpoints
+        )
+        resolved_videos = collect_video_paths(video_paths, allowed_roots)
+        if not resolved_videos:
+            raise InvalidTaskConfigError("未扫描到任何支持的视频文件")
+
+        blank_config = BlankFilterConfig.from_settings(
+            blank_filter if blank_filter is not None else default_blank
+        )
+        gr_src = dict(guardrails) if guardrails is not None else {}
+        guardrail_config = GuardrailConfig(
+            min_box_px=float(gr_src.get("min_box_px", inference_defaults.get("min_box_px", 8.0))),
+            max_box_coverage=float(
+                gr_src.get("max_box_coverage", inference_defaults.get("max_box_coverage", 0.95))
+            ),
+            full_tile_coverage=float(
+                gr_src.get(
+                    "full_tile_coverage", inference_defaults.get("full_tile_coverage", 0.95)
+                )
+            ),
+            coord_space=coord_space,
+        )
+        nms_iou = float(gr_src.get("nms_iou", inference_defaults.get("nms_iou", 0.50)))
+
+        frozen_targets = [
+            {
+                "target_id": str(t["target_id"]),
+                "name": str(t["name"]),
+                "group_name": str(t.get("group_name") or "默认分组"),
+                "description": str(t.get("description") or ""),
+            }
+            for t in sorted(
+                targets,
+                key=lambda item: (
+                    str(item.get("group_name") or "默认分组"),
+                    str(item["target_id"]),
+                ),
+            )
+        ]
+        targets_by_id = {t["target_id"]: t for t in frozen_targets}
+        target_name_by_id = {t["target_id"]: t["name"] for t in frozen_targets}
+        batch_plan = build_batch_plan(frozen_targets, batch_size, plan_version=1)
+
+        probed_candidates: list[tuple[Path, Any, int]] = []
+        failed_probe_paths: list[str] = []
+        for path in resolved_videos:
+            try:
+                probe = await probe_video(path, semaphore=self._ffmpeg_sem)
+            except VideoProbeError:
+                failed_probe_paths.append(str(path))
+                continue
+            timestamps = compute_sample_timestamps_ms(probe.duration_ms, frame_interval_sec)
+            for ts_ms in timestamps:
+                probed_candidates.append((path, probe, ts_ms))
+
+        if not probed_candidates:
+            raise InvalidTaskConfigError("所有选中视频均无法探测有效视频流")
+
+        chosen_samples = _pick_evenly_spaced_items(probed_candidates, clamped_sample_count)
+        sample_dir = self.config.tmp_dir / f"sample_test_{uuid.uuid4().hex[:12]}"
+        sample_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _eval_endpoint_on_frame(
+            frame_path: Path,
+            width: int,
+            height: int,
+            endpoint: dict[str, Any],
+        ) -> dict[str, Any]:
+            ep_id = str(endpoint["endpoint_id"])
+            ep_name = str(endpoint["name"])
+            ep_mode = str(endpoint["mode"])
+            ep_model = str(endpoint["model"])
+            parser_profile = str(endpoint["parser_profile"])
+            max_conc = max(1, int(endpoint.get("max_concurrency", 4)))
+            max_image_edge = int(endpoint.get("max_image_edge", 0))
+            timeout_sec = float(endpoint.get("timeout_sec", 60))
+
+            start_t = self._monotonic()
+            try:
+                api_key = self._api_key_provider(endpoint)
+            except Exception as exc:
+                return {
+                    "endpoint_id": ep_id,
+                    "endpoint_name": ep_name,
+                    "model": ep_model,
+                    "mode": ep_mode,
+                    "parser_profile": parser_profile,
+                    "ok": False,
+                    "error_code": "CREDENTIAL_MISMATCH",
+                    "error_message": str(exc) or "端点凭据校验失败（fail-closed）",
+                    "latency_ms": max(0, round((self._monotonic() - start_t) * 1000)),
+                    "detections": [],
+                    "valid_detections": [],
+                    "filtered_detections": [],
+                    "suppressed_detections": [],
+                    "judgments": [],
+                    "raw_text": "",
+                    "batches": [],
+                }
+
+            tiles = build_tiles(width, height, tile_mode, tile_overlap)
+
+            async def _run_batch(tile: TileSpec, entry: dict[str, Any]) -> dict[str, Any]:
+                b_targets = [
+                    targets_by_id[tid] for tid in entry["target_ids"] if tid in targets_by_id
+                ]
+                t_names = [str(t["name"]) for t in b_targets]
+                image_url, sent_size = await asyncio.to_thread(
+                    _prepare_tile_data_url,
+                    frame_path,
+                    tile,
+                    max_image_edge=max_image_edge,
+                )
+                prompt = build_batch_prompt(
+                    b_targets,
+                    mode=ep_mode,
+                    parser_profile=parser_profile,
+                    coord_space=guardrail_config.coord_space,
+                )
+                if self.limiter_pool is not None:
+                    async with self.limiter_pool.acquire(
+                        ep_id, max_conc, TrafficClass.SAMPLE_TEST
+                    ):
+                        call_res = await self.openai_client.call_vision(
+                            base_url=str(endpoint["base_url"]),
+                            model=ep_model,
+                            image_url=image_url,
+                            prompt=prompt,
+                            timeout_sec=timeout_sec,
+                            api_key=api_key,
+                        )
+                else:
+                    call_res = await self.openai_client.call_vision(
+                        base_url=str(endpoint["base_url"]),
+                        model=ep_model,
+                        image_url=image_url,
+                        prompt=prompt,
+                        timeout_sec=timeout_sec,
+                        api_key=api_key,
+                    )
+
+                raw_text = (
+                    call_res.content
+                    if call_res.ok and call_res.content is not None
+                    else (call_res.raw_response_excerpt or "")
+                )
+                raw_text = _scrub_secret_text(raw_text, api_key) or ""
+                if not call_res.ok:
+                    err_code = call_res.error_code or "REQUEST_ERROR"
+                    err_msg = _scrub_secret_text(call_res.error_message, api_key) or "请求失败"
+                    return {
+                        "tile_index": tile.tile_index,
+                        "batch_index": int(entry["batch_index"]),
+                        "ok": False,
+                        "finish_reason": call_res.finish_reason,
+                        "error_code": err_code,
+                        "error_message": err_msg,
+                        "latency_ms": call_res.latency_ms,
+                        "prompt_tokens": call_res.prompt_tokens,
+                        "completion_tokens": call_res.completion_tokens,
+                        "raw_text": raw_text,
+                        "evaluated_detections": [],
+                        "judgments": [
+                            ViewJudgment(
+                                target_id=str(t["target_id"]),
+                                status="UNJUDGED",
+                                reason=err_code,
+                            )
+                            for t in b_targets
+                        ],
+                    }
+
+                try:
+                    parser = get_parser(parser_profile, mode=ep_mode)
+                    parsed = parser.parse(call_res.content or "", t_names)
+                except ParserError as exc:
+                    return {
+                        "tile_index": tile.tile_index,
+                        "batch_index": int(entry["batch_index"]),
+                        "ok": False,
+                        "finish_reason": call_res.finish_reason,
+                        "error_code": "PARSE_ERROR",
+                        "error_message": _scrub_secret_text(str(exc), api_key) or "解析失败",
+                        "latency_ms": call_res.latency_ms,
+                        "prompt_tokens": call_res.prompt_tokens,
+                        "completion_tokens": call_res.completion_tokens,
+                        "raw_text": raw_text,
+                        "evaluated_detections": [],
+                        "judgments": [
+                            ViewJudgment(
+                                target_id=str(t["target_id"]),
+                                status="UNJUDGED",
+                                reason="PARSE_ERROR",
+                            )
+                            for t in b_targets
+                        ],
+                    }
+
+                if parsed.mode == "CLASSIFICATION":
+                    name_to_id = {str(t["name"]): str(t["target_id"]) for t in b_targets}
+                    judgments = [
+                        ViewJudgment(
+                            target_id=name_to_id[name],
+                            status="POSITIVE" if present else "NEGATIVE",
+                            reason=None,
+                        )
+                        for name, present in (parsed.classifications or {}).items()
+                    ]
+                    eval_dets = []
+                else:
+                    eval_dets, judgments = evaluate_detection_batch(
+                        parsed.detections,
+                        batch_targets=b_targets,
+                        tile=tile,
+                        sent_size=sent_size,
+                        frame_size=(width, height),
+                        config=guardrail_config,
+                    )
+
+                return {
+                    "tile_index": tile.tile_index,
+                    "batch_index": int(entry["batch_index"]),
+                    "ok": True,
+                    "finish_reason": call_res.finish_reason,
+                    "error_code": None,
+                    "error_message": None,
+                    "latency_ms": call_res.latency_ms,
+                    "prompt_tokens": call_res.prompt_tokens,
+                    "completion_tokens": call_res.completion_tokens,
+                    "raw_text": raw_text,
+                    "evaluated_detections": eval_dets,
+                    "judgments": judgments,
+                }
+
+            batch_outcomes = await asyncio.gather(
+                *(_run_batch(tile, entry) for tile in tiles for entry in batch_plan)
+            )
+            batch_outcomes.sort(key=lambda item: (item["tile_index"], item["batch_index"]))
+
+            all_dets: list[dict[str, Any]] = []
+            view_grid: dict[tuple[str, int], tuple[str, str | None]] = {}
+            batches_out: list[dict[str, Any]] = []
+            next_det_id = 1
+            for outcome in batch_outcomes:
+                t_idx = int(outcome["tile_index"])
+                for det in outcome["evaluated_detections"]:
+                    tid = str(det.target_id)
+                    all_dets.append(
+                        {
+                            "detection_id": next_det_id,
+                            "tile_index": t_idx,
+                            "target_id": tid,
+                            "target_name": target_name_by_id.get(tid, tid),
+                            "x": det.x,
+                            "y": det.y,
+                            "w": det.w,
+                            "h": det.h,
+                            "confidence": det.confidence,
+                            "touches_tile_edge": det.touches_tile_edge,
+                            "filtered_reason": det.filtered_reason,
+                            "suppressed_by": None,
+                            "actual_model": ep_model,
+                            "actual_parser_profile": parser_profile,
+                            "max_image_edge": max_image_edge,
+                        }
+                    )
+                    next_det_id += 1
+                for j in outcome["judgments"]:
+                    view_grid[(j.target_id, t_idx)] = (j.status, j.reason)
+                batches_out.append(
+                    {
+                        "tile_index": t_idx,
+                        "batch_index": outcome["batch_index"],
+                        "ok": outcome["ok"],
+                        "finish_reason": outcome["finish_reason"],
+                        "error_code": outcome["error_code"],
+                        "error_message": outcome["error_message"],
+                        "latency_ms": outcome["latency_ms"],
+                        "prompt_tokens": outcome["prompt_tokens"],
+                        "completion_tokens": outcome["completion_tokens"],
+                        "raw_text": outcome["raw_text"],
+                    }
+                )
+
+            if all_dets:
+                suppression_map = run_cross_tile_nms(
+                    [
+                        NMSBox(
+                            detection_id=int(d["detection_id"]),
+                            target_id=str(d["target_id"]),
+                            tile_index=int(d["tile_index"]),
+                            x=float(d["x"]),
+                            y=float(d["y"]),
+                            w=float(d["w"]),
+                            h=float(d["h"]),
+                            confidence=d["confidence"],
+                            touches_tile_edge=bool(d["touches_tile_edge"]),
+                            actual_model=d["actual_model"],
+                            actual_parser_profile=d["actual_parser_profile"],
+                            max_image_edge=d["max_image_edge"],
+                            filtered_reason=d["filtered_reason"],
+                        )
+                        for d in all_dets
+                    ],
+                    iou_threshold=nms_iou,
+                    same_spec_comparable=True,
+                )
+                for det in all_dets:
+                    det["suppressed_by"] = suppression_map.get(int(det["detection_id"]))
+
+            per_target, hit_cnt, partial_cov = _aggregate_in_memory_judgments(
+                frozen_targets, view_grid, num_tiles=len(tiles)
+            )
+            valid_dets = [
+                d for d in all_dets if d["filtered_reason"] is None and d["suppressed_by"] is None
+            ]
+            filtered_dets = [d for d in all_dets if d["filtered_reason"] is not None]
+            suppressed_dets = [
+                d
+                for d in all_dets
+                if d["filtered_reason"] is None and d["suppressed_by"] is not None
+            ]
+            combined_raw = (
+                str(batches_out[0]["raw_text"])
+                if len(batches_out) == 1
+                else "\n\n".join(
+                    f"[tile {b['tile_index']} / batch {b['batch_index']}]\n{b['raw_text']}"
+                    for b in batches_out
+                )
+            )
+            first_err = next((b for b in batches_out if not b["ok"]), None)
+            return {
+                "endpoint_id": ep_id,
+                "endpoint_name": ep_name,
+                "model": ep_model,
+                "mode": ep_mode,
+                "parser_profile": parser_profile,
+                "ok": all(b["ok"] for b in batches_out),
+                "error_code": first_err["error_code"] if first_err else None,
+                "error_message": first_err["error_message"] if first_err else None,
+                "latency_ms": max(0, round((self._monotonic() - start_t) * 1000)),
+                "hit_target_count": hit_cnt,
+                "has_partial_coverage": partial_cov,
+                "detections": all_dets,
+                "valid_detections": valid_dets,
+                "filtered_detections": filtered_dets,
+                "suppressed_detections": suppressed_dets,
+                "judgments": per_target,
+                "raw_text": combined_raw,
+                "batches": batches_out,
+            }
+
+        frames_out: list[dict[str, Any]] = []
+        retained_count = 0
+        skipped_blank_count = 0
+        try:
+            for idx, (vpath, probe, target_t_ms) in enumerate(chosen_samples):
+                file_name = f"sample_{idx:03d}.jpg"
+                tmp_jpg = sample_dir / file_name
+                try:
+                    extracted = await extract_frame_to_tmp(
+                        video_path=vpath,
+                        stream_index=probe.stream_index,
+                        target_t_ms=target_t_ms,
+                        stream_start_ms=probe.stream_start_ms,
+                        tmp_jpg_path=tmp_jpg,
+                        semaphore=self._ffmpeg_sem,
+                    )
+                except (FrameExtractionError, OSError) as exc:
+                    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                        raise
+                    frames_out.append(
+                        {
+                            "sample_index": idx,
+                            "source_path": str(vpath),
+                            "file_name": file_name,
+                            "target_t_ms": target_t_ms,
+                            "actual_pts_ms": None,
+                            "width": 0,
+                            "height": 0,
+                            "preprocess_status": "EXTRACT_FAILED",
+                            "error_message": str(exc),
+                            "blank_metrics": None,
+                            "image_url": None,
+                            "endpoint_results": [],
+                        }
+                    )
+                    continue
+
+                blank_res, _ = await asyncio.to_thread(
+                    _analyze_extracted_frame, extracted.tmp_path, blank_config
+                )
+                image_data_url = await asyncio.to_thread(
+                    _encode_jpeg_file_data_url, extracted.tmp_path
+                )
+                blank_metrics = {
+                    "is_blank": blank_res.is_blank,
+                    "reasons": list(blank_res.reasons),
+                    "luma_mean": round(blank_res.luma_mean, 3),
+                    "luma_std": round(blank_res.luma_std, 3),
+                    "luma_range": round(blank_res.luma_range, 3),
+                    "max_block_std": round(blank_res.max_block_std, 3),
+                    "version": blank_res.version,
+                }
+                if blank_res.is_blank:
+                    skipped_blank_count += 1
+                    extracted.tmp_path.unlink(missing_ok=True)
+                    frames_out.append(
+                        {
+                            "sample_index": idx,
+                            "source_path": str(vpath),
+                            "file_name": file_name,
+                            "target_t_ms": target_t_ms,
+                            "actual_pts_ms": extracted.actual_pts_ms,
+                            "width": extracted.width,
+                            "height": extracted.height,
+                            "preprocess_status": "SKIPPED_BLANK",
+                            "blank_metrics": blank_metrics,
+                            "image_url": image_data_url,
+                            "endpoint_results": [],
+                        }
+                    )
+                    continue
+
+                retained_count += 1
+                ep_results = await asyncio.gather(
+                    *(
+                        _eval_endpoint_on_frame(
+                            extracted.tmp_path,
+                            extracted.width,
+                            extracted.height,
+                            ep,
+                        )
+                        for ep in endpoints
+                    )
+                )
+                extracted.tmp_path.unlink(missing_ok=True)
+                frames_out.append(
+                    {
+                        "sample_index": idx,
+                        "source_path": str(vpath),
+                        "file_name": file_name,
+                        "target_t_ms": target_t_ms,
+                        "actual_pts_ms": extracted.actual_pts_ms,
+                        "width": extracted.width,
+                        "height": extracted.height,
+                        "preprocess_status": "RETAINED",
+                        "blank_metrics": blank_metrics,
+                        "image_url": image_data_url,
+                        "endpoint_results": list(ep_results),
+                    }
+                )
+        finally:
+            shutil.rmtree(sample_dir, ignore_errors=True)
+
+        return {
+            "sample_count": len(chosen_samples),
+            "extracted_count": len(frames_out),
+            "retained_count": retained_count,
+            "skipped_blank_count": skipped_blank_count,
+            "mode": mode,
+            "tile_mode": tile_mode,
+            "tile_overlap": float(tile_overlap),
+            "batch_size": int(batch_size),
+            "batches_per_view": len(batch_plan),
+            "warnings": warnings,
+            "failed_probe_paths": failed_probe_paths,
+            "targets": frozen_targets,
+            "frames": frames_out,
+        }

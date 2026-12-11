@@ -1,0 +1,1265 @@
+import {
+  apiFetch as defaultApiFetch,
+  subscribeEvents as defaultSubscribeEvents,
+} from "../api.js";
+import {
+  formatPtsMs,
+  formatTargetLabel,
+  renderBboxViewer,
+} from "../components/bbox_viewer.js";
+import {
+  confirmDialog as defaultConfirmDialog,
+  showToast as defaultShowToast,
+} from "../components/toast.js";
+
+const ACTIVE_STATUSES = new Set(["PREPROCESSING", "RUNNING"]);
+const QUIESCENT_STATUSES = new Set(["PAUSED", "COMPLETED", "COMPLETED_WITH_FAILURES"]);
+const TERMINAL_STATUSES = new Set([
+  "COMPLETED",
+  "COMPLETED_WITH_FAILURES",
+  "CANCELLED",
+  "FAILED",
+]);
+
+const TASK_STATUS_META = {
+  QUEUED: ["待启动", "default"],
+  PREPROCESSING: ["预处理中", "info"],
+  RUNNING: ["推理中", "info"],
+  PAUSED: ["已暂停", "warn"],
+  COMPLETED: ["已完成", "ok"],
+  COMPLETED_WITH_FAILURES: ["完成（含失败）", "warn"],
+  CANCELLED: ["已取消", "default"],
+  FAILED: ["已失败", "danger"],
+};
+
+const EP_STATUS_META = {
+  HEALTHY: ["健康", "ok"],
+  COOLDOWN: ["冷却中", "danger"],
+  HALF_OPEN: ["半开探测", "warn"],
+  CONFIG_MISMATCH: ["配置漂移/停用", "danger"],
+};
+
+const VIDEO_STATUS_META = {
+  PENDING: ["等待中", "default"],
+  PROBING: ["探测中", "info"],
+  EXTRACTING: ["抽帧中", "info"],
+  DONE: ["已完成", "ok"],
+  DUPLICATE_VIDEO: ["重复视频跳过", "warn"],
+  PROBE_FAILED: ["探测失败", "danger"],
+  SOURCE_CHANGED: ["源视频已变更", "danger"],
+  ERROR: ["抽帧错误", "danger"],
+};
+
+function makeBadge(text, tone = "default") {
+  const span = document.createElement("span");
+  span.className = "fl-status-badge";
+  if (tone !== "default") {
+    span.dataset.tone = tone;
+  }
+  span.textContent = String(text);
+  return span;
+}
+
+function makeStatCard(labelText) {
+  const card = document.createElement("div");
+  card.className = "fl-stat-card";
+  const label = document.createElement("span");
+  label.className = "fl-stat-label";
+  label.textContent = labelText;
+  const value = document.createElement("span");
+  value.className = "fl-stat-value";
+  value.textContent = "—";
+  const sub = document.createElement("span");
+  sub.className = "fl-stat-sub";
+  sub.textContent = "";
+  card.appendChild(label);
+  card.appendChild(value);
+  card.appendChild(sub);
+  return { card, value, sub };
+}
+
+function formatDurationMs(ms) {
+  if (ms === null || ms === undefined) {
+    return "—";
+  }
+  return `${(Number(ms) / 1000).toFixed(1)} s`;
+}
+
+export function mount(container, ctx = {}) {
+  const apiFetch = ctx.apiFetch ?? defaultApiFetch;
+  const subscribeEvents = ctx.subscribeEvents ?? defaultSubscribeEvents;
+  const showToast = ctx.showToast ?? ctx.toast?.showToast ?? defaultShowToast;
+  const confirmDialog = ctx.confirmDialog ?? ctx.toast?.confirmDialog ?? defaultConfirmDialog;
+
+  let destroyed = false;
+  let tasksList = [];
+  let selectedTaskId = null;
+  let currentMonitor = null;
+  let activeTab = "monitor";
+  let selectedFrameId = null;
+  let currentFrameDetail = null;
+  let lastFrameSyncKey = "";
+
+  let closeSse = null;
+  let fallbackPollTimer = null;
+  let appendDrawerOpen = false;
+  let appendCandidates = [];
+  const appendSelectedIds = new Set();
+
+  const customTabs = new Map();
+
+  container.replaceChildren();
+  const root = document.createElement("div");
+  root.className = "fl-stack";
+  container.appendChild(root);
+
+  // --- Card 1: Top Control & Alert Header ---
+  const headerCard = document.createElement("section");
+  headerCard.className = "panel";
+  root.appendChild(headerCard);
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "workspace-toolbar";
+
+  const titleGroup = document.createElement("div");
+  titleGroup.className = "fl-action-row";
+  const heading = document.createElement("h2");
+  heading.textContent = "任务监控与工作区";
+  const streamBadge = makeBadge("未连接", "default");
+  titleGroup.appendChild(heading);
+  titleGroup.appendChild(streamBadge);
+  toolbar.appendChild(titleGroup);
+
+  const controls = document.createElement("div");
+  controls.className = "workspace-controls";
+
+  const selectLabel = document.createElement("label");
+  selectLabel.className = "inline-field";
+  const selectSpan = document.createElement("span");
+  selectSpan.textContent = "当前任务";
+  const taskSelect = document.createElement("select");
+  taskSelect.id = "ws-task-select";
+  selectLabel.appendChild(selectSpan);
+  selectLabel.appendChild(taskSelect);
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.textContent = "刷新";
+  const startBtn = document.createElement("button");
+  startBtn.type = "button";
+  startBtn.className = "btn-primary";
+  startBtn.textContent = "启动";
+  startBtn.disabled = true;
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.textContent = "暂停";
+  pauseBtn.disabled = true;
+  const resumeBtn = document.createElement("button");
+  resumeBtn.type = "button";
+  resumeBtn.className = "btn-primary";
+  resumeBtn.textContent = "继续";
+  resumeBtn.disabled = true;
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "danger";
+  cancelBtn.textContent = "取消";
+  cancelBtn.disabled = true;
+
+  controls.appendChild(selectLabel);
+  controls.appendChild(refreshBtn);
+  controls.appendChild(startBtn);
+  controls.appendChild(pauseBtn);
+  controls.appendChild(resumeBtn);
+  controls.appendChild(cancelBtn);
+  toolbar.appendChild(controls);
+  headerCard.appendChild(toolbar);
+
+  const bannersHost = document.createElement("div");
+  bannersHost.className = "alerts";
+  headerCard.appendChild(bannersHost);
+
+  // Steady-state mutations bar
+  const steadyBar = document.createElement("div");
+  steadyBar.className = "fl-steady-bar";
+
+  const steadyLabel = document.createElement("span");
+  steadyLabel.className = "muted-note";
+  steadyLabel.textContent = "停稳态变更：";
+  steadyBar.appendChild(steadyLabel);
+
+  const retryFailedBtn = document.createElement("button");
+  retryFailedBtn.type = "button";
+  retryFailedBtn.textContent = "仅重试失败批次";
+  retryFailedBtn.disabled = true;
+  steadyBar.appendChild(retryFailedBtn);
+
+  const rerunSelect = document.createElement("select");
+  rerunSelect.setAttribute("aria-label", "选择要重跑的模型节点");
+  const rerunBtn = document.createElement("button");
+  rerunBtn.type = "button";
+  rerunBtn.textContent = "按节点重跑";
+  rerunBtn.disabled = true;
+  steadyBar.appendChild(rerunSelect);
+  steadyBar.appendChild(rerunBtn);
+
+  const appendToggleBtn = document.createElement("button");
+  appendToggleBtn.type = "button";
+  appendToggleBtn.textContent = "追加目标";
+  appendToggleBtn.disabled = true;
+  steadyBar.appendChild(appendToggleBtn);
+
+  const steadyHint = document.createElement("span");
+  steadyHint.className = "muted-note";
+  steadyBar.appendChild(steadyHint);
+
+  headerCard.appendChild(steadyBar);
+
+  // Inline Append Targets Drawer
+  const appendDrawer = document.createElement("div");
+  appendDrawer.className = "fl-append-drawer";
+  appendDrawer.hidden = true;
+  headerCard.appendChild(appendDrawer);
+
+  // --- Card 2: Workspace Tabs (Monitor / Frame Preview + Wave 2 Extension Hooks) ---
+  const mainCard = document.createElement("section");
+  mainCard.className = "panel";
+  root.appendChild(mainCard);
+
+  const tabStrip = document.createElement("div");
+  tabStrip.className = "fl-tab-strip";
+  tabStrip.setAttribute("role", "tablist");
+  mainCard.appendChild(tabStrip);
+
+  const monitorTabBtn = document.createElement("button");
+  monitorTabBtn.type = "button";
+  monitorTabBtn.className = "fl-tab-btn";
+  monitorTabBtn.dataset.workspaceTab = "monitor";
+  monitorTabBtn.setAttribute("role", "tab");
+  monitorTabBtn.setAttribute("aria-selected", "true");
+  monitorTabBtn.textContent = "进度与节点监控";
+
+  const previewTabBtn = document.createElement("button");
+  previewTabBtn.type = "button";
+  previewTabBtn.className = "fl-tab-btn";
+  previewTabBtn.dataset.workspaceTab = "preview";
+  previewTabBtn.setAttribute("role", "tab");
+  previewTabBtn.setAttribute("aria-selected", "false");
+  previewTabBtn.textContent = "保留帧带框预览";
+
+  tabStrip.appendChild(monitorTabBtn);
+  tabStrip.appendChild(previewTabBtn);
+
+  const tabBodiesHost = document.createElement("div");
+  mainCard.appendChild(tabBodiesHost);
+
+  // Tab Panel 1: Monitor
+  const monitorPane = document.createElement("div");
+  monitorPane.className = "fl-stack";
+  monitorPane.dataset.workspacePane = "monitor";
+  tabBodiesHost.appendChild(monitorPane);
+
+  const funnelGrid = document.createElement("div");
+  funnelGrid.className = "fl-funnel-grid";
+  const statusCard = makeStatCard("任务状态 / 方案版本");
+  const videoCard = makeStatCard("视频预处理进度");
+  const frameCard = makeStatCard("抽帧过滤漏斗");
+  const batchCard = makeStatCard("活跃批次进度");
+  const progressTrack = document.createElement("div");
+  progressTrack.className = "fl-progress-track";
+  const progressFill = document.createElement("div");
+  progressFill.className = "fl-progress-fill";
+  progressFill.style.width = "0%";
+  progressTrack.appendChild(progressFill);
+  batchCard.card.appendChild(progressTrack);
+  funnelGrid.appendChild(statusCard.card);
+  funnelGrid.appendChild(videoCard.card);
+  funnelGrid.appendChild(frameCard.card);
+  funnelGrid.appendChild(batchCard.card);
+  monitorPane.appendChild(funnelGrid);
+
+  const epSection = document.createElement("div");
+  const epSectionTitle = document.createElement("h3");
+  epSectionTitle.textContent = "模型节点实时状态（速率 / 在途并发 / 冷却 / 配置漂移）";
+  epSectionTitle.style.marginBottom = "0.65rem";
+  epSection.appendChild(epSectionTitle);
+  const epMonitorGrid = document.createElement("div");
+  epMonitorGrid.className = "fl-endpoint-monitor-grid";
+  epSection.appendChild(epMonitorGrid);
+  monitorPane.appendChild(epSection);
+
+  const videoSection = document.createElement("div");
+  const videoSectionTitle = document.createElement("h3");
+  videoSectionTitle.textContent = "任务视频处理清单";
+  videoSectionTitle.style.marginBottom = "0.5rem";
+  videoSection.appendChild(videoSectionTitle);
+  const videoTableWrap = document.createElement("div");
+  videoTableWrap.className = "fl-table-scroll";
+  const videoTable = document.createElement("table");
+  videoTable.className = "data-table";
+  const videoThead = document.createElement("thead");
+  const vHeadRow = document.createElement("tr");
+  for (const col of ["序号", "源视频路径", "状态", "时长 / 分辨率", "失败帧", "说明"]) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    vHeadRow.appendChild(th);
+  }
+  videoThead.appendChild(vHeadRow);
+  videoTable.appendChild(videoThead);
+  const videoTbody = document.createElement("tbody");
+  videoTable.appendChild(videoTbody);
+  videoTableWrap.appendChild(videoTable);
+  videoSection.appendChild(videoTableWrap);
+  monitorPane.appendChild(videoSection);
+
+  // Tab Panel 2: Frame Preview (reusing bbox_viewer.js)
+  const previewPane = document.createElement("div");
+  previewPane.dataset.workspacePane = "preview";
+  previewPane.hidden = true;
+  tabBodiesHost.appendChild(previewPane);
+
+  const previewGrid = document.createElement("div");
+  previewGrid.className = "workspace-grid";
+  previewGrid.style.marginTop = "0";
+  previewGrid.style.paddingTop = "0";
+  previewGrid.style.borderTop = "none";
+
+  const frameSidebar = document.createElement("aside");
+  frameSidebar.className = "frame-sidebar";
+  const frameSideBar = document.createElement("div");
+  frameSideBar.className = "section-bar";
+  const frameSideTitle = document.createElement("h3");
+  frameSideTitle.textContent = "保留帧";
+  const frameCountEl = document.createElement("span");
+  frameCountEl.className = "muted-note";
+  frameCountEl.textContent = "0 帧";
+  frameSideBar.appendChild(frameSideTitle);
+  frameSideBar.appendChild(frameCountEl);
+  frameSidebar.appendChild(frameSideBar);
+
+  const frameListEl = document.createElement("ul");
+  frameListEl.className = "frame-list";
+  frameSidebar.appendChild(frameListEl);
+
+  const frameDetailPane = document.createElement("div");
+  frameDetailPane.className = "frame-preview-pane";
+  const detailBar = document.createElement("div");
+  detailBar.className = "section-bar";
+  const frameTitleEl = document.createElement("h3");
+  frameTitleEl.textContent = "未选择帧";
+  const showFilteredLabel = document.createElement("label");
+  showFilteredLabel.className = "checkbox-label";
+  const showFilteredCheckbox = document.createElement("input");
+  showFilteredCheckbox.type = "checkbox";
+  const showFilteredSpan = document.createElement("span");
+  showFilteredSpan.textContent = "显示被护栏过滤框";
+  showFilteredLabel.appendChild(showFilteredCheckbox);
+  showFilteredLabel.appendChild(showFilteredSpan);
+  detailBar.appendChild(frameTitleEl);
+  detailBar.appendChild(showFilteredLabel);
+  frameDetailPane.appendChild(detailBar);
+
+  const frameMetaEl = document.createElement("p");
+  frameMetaEl.className = "muted-note frame-meta-line";
+  frameDetailPane.appendChild(frameMetaEl);
+
+  const bboxHost = document.createElement("div");
+  frameDetailPane.appendChild(bboxHost);
+
+  const targetWrap = document.createElement("div");
+  targetWrap.className = "target-table-wrap";
+  const targetWrapTitle = document.createElement("h3");
+  targetWrapTitle.textContent = "逐目标三态结论（1 / 0 / 空）";
+  targetWrap.appendChild(targetWrapTitle);
+  const targetTable = document.createElement("table");
+  targetTable.className = "data-table";
+  const targetThead = document.createElement("thead");
+  const tHeadRow = document.createElement("tr");
+  for (const col of ["目标名称", "分组", "帧级标签", "视图覆盖", "说明 / 原因"]) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    tHeadRow.appendChild(th);
+  }
+  targetThead.appendChild(tHeadRow);
+  targetTable.appendChild(targetThead);
+  const targetTbody = document.createElement("tbody");
+  targetTable.appendChild(targetTbody);
+  targetWrap.appendChild(targetTable);
+  frameDetailPane.appendChild(targetWrap);
+
+  previewGrid.appendChild(frameSidebar);
+  previewGrid.appendChild(frameDetailPane);
+  previewPane.appendChild(previewGrid);
+
+  function setStreamState(text, tone) {
+    streamBadge.textContent = text;
+    if (tone === "default") {
+      delete streamBadge.dataset.tone;
+    } else {
+      streamBadge.dataset.tone = tone;
+    }
+  }
+
+  function stopFallbackPolling() {
+    if (fallbackPollTimer !== null) {
+      window.clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
+    }
+  }
+
+  function stopStream() {
+    if (closeSse) {
+      closeSse();
+      closeSse = null;
+    }
+    stopFallbackPolling();
+  }
+
+  function startFallbackPolling(taskId) {
+    if (fallbackPollTimer !== null || destroyed) {
+      return;
+    }
+    setStreamState("轮询回退中", "warn");
+    fallbackPollTimer = window.setInterval(async () => {
+      if (destroyed || selectedTaskId !== taskId) {
+        stopFallbackPolling();
+        return;
+      }
+      try {
+        const payload = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/monitor`);
+        if (!destroyed && selectedTaskId === taskId) {
+          applyMonitorPayload(payload);
+        }
+      } catch {
+        setStreamState("连接中断", "danger");
+      }
+    }, 2500);
+  }
+
+  function connectStream(taskId) {
+    stopStream();
+    if (!taskId || destroyed) {
+      setStreamState("未连接", "default");
+      return;
+    }
+
+    try {
+      closeSse = subscribeEvents(`/api/tasks/${encodeURIComponent(taskId)}/events`, {
+        monitor(event) {
+          if (destroyed || selectedTaskId !== taskId) {
+            return;
+          }
+          stopFallbackPolling();
+          setStreamState("SSE 实时推送", "ok");
+          try {
+            const payload = JSON.parse(event.data);
+            applyMonitorPayload(payload);
+          } catch {
+            // Ignore malformed SSE payload
+          }
+        },
+        deleted() {
+          if (destroyed || selectedTaskId !== taskId) {
+            return;
+          }
+          stopStream();
+          showToast("当前任务已被删除", "warning");
+          loadTasks();
+        },
+        error() {
+          if (destroyed || selectedTaskId !== taskId) {
+            return;
+          }
+          startFallbackPolling(taskId);
+        },
+      });
+    } catch {
+      startFallbackPolling(taskId);
+    }
+  }
+
+  function switchTab(tabId) {
+    activeTab = tabId;
+    for (const btn of tabStrip.querySelectorAll(".fl-tab-btn")) {
+      const selected = btn.dataset.workspaceTab === tabId;
+      btn.setAttribute("aria-selected", String(selected));
+    }
+    monitorPane.hidden = tabId !== "monitor";
+    previewPane.hidden = tabId !== "preview";
+    for (const [id, entry] of customTabs.entries()) {
+      entry.pane.hidden = id !== tabId;
+      if (id === tabId && typeof entry.onActivate === "function") {
+        entry.onActivate(selectedTaskId, currentMonitor);
+      }
+    }
+    if (tabId === "preview" && selectedTaskId) {
+      loadTaskFrames(selectedTaskId);
+    }
+  }
+
+  function renderBanners(monitor) {
+    bannersHost.replaceChildren();
+    if (!monitor) {
+      return;
+    }
+
+    const addBanner = (text, tone = "warn", actionButton = null) => {
+      const box = document.createElement("div");
+      box.className = "notice fl-banner-row";
+      if (tone === "danger") {
+        box.dataset.tone = "danger";
+      } else if (tone === "info") {
+        box.dataset.tone = "info";
+      }
+      const span = document.createElement("span");
+      span.textContent = text;
+      box.appendChild(span);
+      if (actionButton) {
+        box.appendChild(actionButton);
+      }
+      bannersHost.appendChild(box);
+    };
+
+    if (monitor.status === "PAUSED" && monitor.pause_reason === "SERVER_RESTARTED") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-primary";
+      btn.textContent = "确认并继续任务";
+      btn.addEventListener("click", () => runTaskAction("resume"));
+      addBanner(
+        "服务重启对账已将该任务安全置为暂停，已提交批次不会重复推理，滞留租约已回池。",
+        "warn",
+        btn
+      );
+    }
+
+    if (
+      monitor.pause_reason === "LOW_DISK_SPACE" ||
+      monitor.pause_reason === "ENOSPC" ||
+      monitor.system?.disk_warning
+    ) {
+      const isFull =
+        monitor.pause_reason === "ENOSPC" || monitor.system?.disk_warning === "ENOSPC";
+      addBanner(
+        isFull
+          ? "检测到磁盘已满（ENOSPC），已自动清理暂存并中止派发，请释放空间后再继续。"
+          : `磁盘可用空间不足（当前 ${monitor.system?.disk_free_gb ?? "—"} GB，阈值 ${monitor.system?.min_free_disk_gb ?? "—"} GB），任务已自动暂停。`,
+        "danger"
+      );
+    }
+
+    if (monitor.status === "PAUSED" && monitor.pause_reason === "ALL_ENDPOINTS_UNAVAILABLE") {
+      addBanner(
+        "任务内所有模型节点均进入冷却或配置漂移不可用，任务已自动暂停。修复节点后点击“继续”可重置冷却并恢复。",
+        "danger"
+      );
+    }
+
+    const drifted = (monitor.endpoints || []).filter((ep) => ep.config_drift);
+    if (drifted.length) {
+      const names = drifted.map((ep) => ep.name || ep.endpoint_id).join("、");
+      addBanner(
+        `检测到节点配置漂移或停用（${names}）：与任务冻结快照不一致，调度器已拒绝向其派发新批次。`,
+        "danger"
+      );
+    }
+
+    const missingCount = monitor.funnel?.frames_missing_file ?? 0;
+    if (missingCount > 0) {
+      addBanner(
+        `该任务有 ${missingCount} 张保留帧物理文件缺失或损坏（MISSING_FILE），已自动排除派发与导出。`,
+        "warn"
+      );
+    }
+
+    if (monitor.error_message) {
+      addBanner(`任务错误：${monitor.error_message}`, "danger");
+    }
+  }
+
+  function updateControlsState(monitor) {
+    const status = monitor?.status ?? "";
+    const isActive = ACTIVE_STATUSES.has(status);
+    const isQuiescent = QUIESCENT_STATUSES.has(status);
+    const isTerminal = TERMINAL_STATUSES.has(status);
+    const failedCount = monitor?.counts?.batches?.FAILED ?? 0;
+
+    startBtn.disabled = status !== "QUEUED";
+    pauseBtn.disabled = !isActive;
+    resumeBtn.disabled = status !== "PAUSED";
+    cancelBtn.disabled = !monitor || isTerminal;
+
+    retryFailedBtn.disabled = !(isQuiescent && failedCount > 0);
+    appendToggleBtn.disabled = !isQuiescent;
+
+    const endpoints = Array.isArray(monitor?.endpoints) ? monitor.endpoints : [];
+    const prevRerunVal = rerunSelect.value;
+    rerunSelect.replaceChildren();
+    if (!endpoints.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "无可重跑节点";
+      rerunSelect.appendChild(opt);
+      rerunSelect.disabled = true;
+      rerunBtn.disabled = true;
+    } else {
+      for (const ep of endpoints) {
+        const opt = document.createElement("option");
+        opt.value = ep.endpoint_id;
+        opt.textContent = `${ep.name || ep.endpoint_id} (${ep.endpoint_id})`;
+        if (ep.endpoint_id === prevRerunVal) {
+          opt.selected = true;
+        }
+        rerunSelect.appendChild(opt);
+      }
+      rerunSelect.disabled = !isQuiescent;
+      rerunBtn.disabled = !isQuiescent;
+    }
+
+    if (!monitor) {
+      steadyHint.textContent = "";
+      appendDrawer.hidden = true;
+      appendDrawerOpen = false;
+    } else if (isActive) {
+      steadyHint.textContent = "任务运行中，需先暂停后才可执行重试、按节点重跑或追加目标。";
+      appendDrawer.hidden = true;
+      appendDrawerOpen = false;
+    } else if (isQuiescent) {
+      steadyHint.textContent = "当前处于停稳态，可执行幂等追加目标与定向重跑。";
+    } else {
+      steadyHint.textContent = `当前状态 ${status} 不支持停稳态变更。`;
+    }
+  }
+
+  function renderMonitorTab(monitor) {
+    if (!monitor) {
+      statusCard.value.textContent = "暂无任务";
+      statusCard.sub.textContent = "请在“任务与试测”页创建新任务";
+      videoCard.value.textContent = "—";
+      videoCard.sub.textContent = "";
+      frameCard.value.textContent = "—";
+      frameCard.sub.textContent = "";
+      batchCard.value.textContent = "—";
+      batchCard.sub.textContent = "";
+      progressFill.style.width = "0%";
+      epMonitorGrid.replaceChildren();
+      videoTbody.replaceChildren();
+      return;
+    }
+
+    const [stLabel] = TASK_STATUS_META[monitor.status] || [monitor.status, "default"];
+    statusCard.value.textContent = stLabel;
+    statusCard.sub.textContent =
+      `epoch ${monitor.run_epoch} · 方案 v${monitor.plan_version ?? 1} · ` +
+      `${monitor.mode ?? "DETECTION"} / ${monitor.tile_mode ?? "FULL"} · ` +
+      `${monitor.target_count ?? 0} 目标`;
+
+    const f = monitor.funnel || {};
+    videoCard.value.textContent = `${f.videos_done ?? 0} / ${f.videos_total ?? 0}`;
+    videoCard.sub.textContent =
+      `处理中 ${f.videos_active ?? 0} · 重复跳过 ${f.videos_duplicate ?? 0} · 异常 ${f.videos_failed ?? 0}`;
+
+    frameCard.value.textContent = `保留 ${f.frames_retained ?? 0} / ${f.frames_total ?? 0}`;
+    frameCard.sub.textContent =
+      `坏帧 ${f.frames_skipped_blank ?? 0} · 去重 ${f.frames_duplicate ?? 0} · ` +
+      `完工 ${f.frames_complete ?? 0} · 缺文件 ${f.frames_missing_file ?? 0}`;
+
+    const totalBatches = f.batches_total ?? 0;
+    const doneBatches = (f.batches_succeeded ?? 0) + (f.batches_failed ?? 0);
+    const pct = totalBatches > 0 ? Math.min(100, Math.round((doneBatches / totalBatches) * 100)) : 0;
+    batchCard.value.textContent = `${f.batches_succeeded ?? 0} / ${totalBatches} (${pct}%)`;
+    batchCard.sub.textContent =
+      `运行 ${f.batches_running ?? 0} · 待派 ${f.batches_pending ?? 0} · 终败 ${f.batches_failed ?? 0} · 预估 ${monitor.estimated_requests ?? 0}`;
+    progressFill.style.width = `${pct}%`;
+
+    // Endpoints live telemetry cards
+    epMonitorGrid.replaceChildren();
+    const endpoints = Array.isArray(monitor.endpoints) ? monitor.endpoints : [];
+    if (!endpoints.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted-note";
+      empty.textContent = "该任务无绑定模型节点。";
+      epMonitorGrid.appendChild(empty);
+    } else {
+      for (const ep of endpoints) {
+        const card = document.createElement("article");
+        card.className = "fl-endpoint-monitor-card";
+        card.dataset.health = ep.status || "HEALTHY";
+
+        const head = document.createElement("div");
+        head.className = "fl-section-head";
+        head.style.marginBottom = "0";
+        const nameEl = document.createElement("strong");
+        nameEl.textContent = ep.name || ep.endpoint_id;
+        head.appendChild(nameEl);
+        const [epLabel, epTone] = EP_STATUS_META[ep.status] || [ep.status, "default"];
+        head.appendChild(makeBadge(epLabel, epTone));
+        card.appendChild(head);
+
+        const specLine = document.createElement("div");
+        specLine.className = "fl-ep-meta";
+        specLine.textContent =
+          `${ep.model || "—"} · ${ep.parser_profile || "—"} · ` +
+          `快照 v${ep.snapshot_config_version ?? "?"} / 当前 v${ep.current_config_version ?? "?"}`;
+        card.appendChild(specLine);
+
+        const metricLine = document.createElement("div");
+        metricLine.style.fontSize = "0.86rem";
+        metricLine.textContent =
+          `并发 ${ep.in_flight ?? 0}/${ep.max_concurrency ?? "?"} · ` +
+          `速率 ${ep.batches_per_min ?? 0} 批/分 · ` +
+          `均耗 ${ep.avg_latency_ms !== null && ep.avg_latency_ms !== undefined ? `${ep.avg_latency_ms} ms` : "—"}`;
+        card.appendChild(metricLine);
+
+        const countLine = document.createElement("div");
+        countLine.className = "fl-ep-meta";
+        const cdText =
+          ep.cooldown_remaining_sec > 0 ? ` · 冷却剩余 ${ep.cooldown_remaining_sec}s` : "";
+        countLine.textContent =
+          `成功 ${ep.succeeded_count ?? 0} · 失败 ${ep.failed_count ?? 0} · ` +
+          `健康代次 #${ep.health_epoch ?? 1}${cdText}`;
+        card.appendChild(countLine);
+
+        if (ep.last_error) {
+          const errLine = document.createElement("div");
+          errLine.className = "fl-ep-meta";
+          errLine.style.color = "var(--danger)";
+          errLine.textContent = `最近异常：${ep.last_error}`;
+          card.appendChild(errLine);
+        }
+
+        epMonitorGrid.appendChild(card);
+      }
+    }
+
+    // Videos table
+    videoTbody.replaceChildren();
+    const videos = Array.isArray(monitor.videos) ? monitor.videos : [];
+    if (!videos.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "muted-note";
+      td.textContent = "暂无视频记录。";
+      tr.appendChild(td);
+      videoTbody.appendChild(tr);
+      return;
+    }
+
+    for (const video of videos) {
+      const tr = document.createElement("tr");
+      const idxTd = document.createElement("td");
+      idxTd.textContent = String(Number(video.sort_order ?? 0) + 1);
+      tr.appendChild(idxTd);
+
+      const pathTd = document.createElement("td");
+      pathTd.textContent = video.source_path;
+      pathTd.style.overflowWrap = "anywhere";
+      tr.appendChild(pathTd);
+
+      const stTd = document.createElement("td");
+      const [vLabel, vTone] = VIDEO_STATUS_META[video.status] || [video.status, "default"];
+      stTd.appendChild(makeBadge(vLabel, vTone));
+      tr.appendChild(stTd);
+
+      const dimTd = document.createElement("td");
+      const resStr =
+        video.raw_width && video.raw_height ? `${video.raw_width}x${video.raw_height}` : "—";
+      dimTd.textContent = `${formatDurationMs(video.duration_ms)} / ${resStr}`;
+      tr.appendChild(dimTd);
+
+      const failTd = document.createElement("td");
+      failTd.textContent = String(video.failed_frame_count ?? 0);
+      tr.appendChild(failTd);
+
+      const errTd = document.createElement("td");
+      errTd.textContent = video.error_message || "—";
+      tr.appendChild(errTd);
+
+      videoTbody.appendChild(tr);
+    }
+  }
+
+  function applyMonitorPayload(monitor) {
+    currentMonitor = monitor;
+    renderBanners(monitor);
+    updateControlsState(monitor);
+    renderMonitorTab(monitor);
+
+    // Sync select option label for current task.
+    const opt = [...taskSelect.options].find((o) => o.value === monitor.task_id);
+    if (opt) {
+      opt.textContent = `${monitor.name} [${monitor.status}]`;
+    }
+
+    const syncKey = `${monitor.task_id}:${monitor.funnel?.frames_retained ?? 0}:${monitor.funnel?.batches_succeeded ?? 0}:${monitor.funnel?.batches_failed ?? 0}:${monitor.plan_version ?? 1}`;
+    if (activeTab === "preview" && syncKey !== lastFrameSyncKey) {
+      lastFrameSyncKey = syncKey;
+      loadTaskFrames(monitor.task_id);
+    }
+  }
+
+  function renderTargetTable(frameDetail) {
+    targetTbody.replaceChildren();
+    const targets = Array.isArray(frameDetail?.targets) ? frameDetail.targets : [];
+    if (!targets.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 5;
+      cell.className = "muted-note";
+      cell.textContent = "暂无目标判定数据。";
+      row.appendChild(cell);
+      targetTbody.appendChild(row);
+      return;
+    }
+
+    for (const target of targets) {
+      const row = document.createElement("tr");
+      const nameCell = document.createElement("td");
+      nameCell.textContent = target.name;
+      row.appendChild(nameCell);
+
+      const groupCell = document.createElement("td");
+      groupCell.textContent = target.group_name || "—";
+      row.appendChild(groupCell);
+
+      const labelCell = document.createElement("td");
+      const pill = document.createElement("span");
+      pill.className = "label-pill";
+      pill.dataset.state = target.status;
+      pill.textContent = formatTargetLabel(target);
+      labelCell.appendChild(pill);
+      row.appendChild(labelCell);
+
+      const covCell = document.createElement("td");
+      const judged = Number(target.positive_views) + Number(target.negative_views);
+      covCell.textContent = `${judged}/${target.total_views}${target.partial_coverage ? "（不完整）" : ""}`;
+      row.appendChild(covCell);
+
+      const reasonCell = document.createElement("td");
+      reasonCell.textContent = target.reasons?.length ? target.reasons.join("; ") : "—";
+      row.appendChild(reasonCell);
+      targetTbody.appendChild(row);
+    }
+  }
+
+  function renderFrameDetail(detail) {
+    currentFrameDetail = detail;
+    if (!detail) {
+      frameTitleEl.textContent = "未选择帧";
+      frameMetaEl.textContent = "";
+      renderBboxViewer(bboxHost, null);
+      renderTargetTable(null);
+      return;
+    }
+    frameTitleEl.textContent = `帧 #${detail.frame_id} · ${detail.file_name}`;
+    frameMetaEl.textContent =
+      `落盘尺寸: ${detail.width}x${detail.height} | 目标时刻: ${detail.target_t_ms} ms | ` +
+      `实测 PTS: ${formatPtsMs(detail.actual_pts_ms)} | 推理状态: ${detail.inference_status} | ` +
+      `修订: v${detail.result_revision}`;
+    renderBboxViewer(bboxHost, detail, { showFiltered: showFilteredCheckbox.checked });
+    renderTargetTable(detail);
+  }
+
+  async function loadFrameDetail(taskId, frameId) {
+    selectedFrameId = frameId;
+    for (const btn of frameListEl.querySelectorAll(".frame-item-btn")) {
+      if (Number(btn.dataset.frameId) === Number(frameId)) {
+        btn.setAttribute("aria-current", "true");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    }
+    try {
+      const detail = await apiFetch(
+        `/api/tasks/${encodeURIComponent(taskId)}/frames/${encodeURIComponent(frameId)}`
+      );
+      if (!destroyed && selectedTaskId === taskId) {
+        renderFrameDetail(detail);
+      }
+    } catch (error) {
+      if (!destroyed) {
+        showToast(error.message || "加载帧详情失败", "error");
+      }
+    }
+  }
+
+  async function loadTaskFrames(taskId) {
+    if (!taskId) {
+      frameListEl.replaceChildren();
+      frameCountEl.textContent = "0 帧";
+      renderFrameDetail(null);
+      return;
+    }
+    try {
+      const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/frames`);
+      if (destroyed || selectedTaskId !== taskId) {
+        return;
+      }
+      const frames = Array.isArray(data.items) ? data.items : [];
+      frameListEl.replaceChildren();
+      frameCountEl.textContent = `${frames.length} 帧`;
+      if (!frames.length) {
+        const li = document.createElement("li");
+        li.className = "muted-note";
+        li.textContent = "该任务暂无保留帧。";
+        frameListEl.appendChild(li);
+        renderFrameDetail(null);
+        return;
+      }
+
+      const stillExists = frames.some((f) => f.frame_id === selectedFrameId);
+      const nextFrameId = stillExists ? selectedFrameId : frames[0].frame_id;
+      for (const frame of frames) {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "frame-item-btn";
+        btn.dataset.frameId = String(frame.frame_id);
+        if (frame.frame_id === nextFrameId) {
+          btn.setAttribute("aria-current", "true");
+        }
+        const t = document.createElement("span");
+        t.textContent = `#${frame.frame_id} · ${frame.file_name}`;
+        btn.appendChild(t);
+        const sub = document.createElement("span");
+        sub.className = "frame-item-sub";
+        sub.textContent =
+          `${frame.inference_status} · 命中 ${frame.hit_target_count} · ${formatPtsMs(frame.actual_pts_ms)}`;
+        btn.appendChild(sub);
+        btn.addEventListener("click", () => loadFrameDetail(taskId, frame.frame_id));
+        li.appendChild(btn);
+        frameListEl.appendChild(li);
+      }
+      await loadFrameDetail(taskId, nextFrameId);
+    } catch (error) {
+      if (!destroyed) {
+        showToast(error.message || "加载保留帧列表失败", "error");
+      }
+    }
+  }
+
+  async function renderAppendDrawer() {
+    appendDrawer.replaceChildren();
+    if (!appendDrawerOpen || !selectedTaskId) {
+      appendDrawer.hidden = true;
+      return;
+    }
+    appendDrawer.hidden = false;
+
+    const head = document.createElement("div");
+    head.className = "fl-section-head";
+    head.style.marginBottom = "0";
+    const title = document.createElement("strong");
+    title.textContent = "向停稳态任务追加新目标（不重切已有批次，仅补建新批次）";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "关闭";
+    closeBtn.addEventListener("click", () => {
+      appendDrawerOpen = false;
+      renderAppendDrawer();
+    });
+    head.appendChild(title);
+    head.appendChild(closeBtn);
+    appendDrawer.appendChild(head);
+
+    if (!appendCandidates.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted-note";
+      empty.textContent = "对象库中所有未归档目标均已包含在当前任务快照中。";
+      appendDrawer.appendChild(empty);
+      return;
+    }
+
+    const listBox = document.createElement("div");
+    listBox.className = "fl-group-members";
+    listBox.style.maxHeight = "12rem";
+    listBox.style.overflowY = "auto";
+    for (const target of appendCandidates) {
+      const lbl = document.createElement("label");
+      lbl.className = "checkbox-label";
+      lbl.style.color = "inherit";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = appendSelectedIds.has(target.target_id);
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          appendSelectedIds.add(target.target_id);
+        } else {
+          appendSelectedIds.delete(target.target_id);
+        }
+        submitAppendBtn.disabled = appendSelectedIds.size === 0;
+      });
+      const txt = document.createElement("span");
+      txt.textContent = `${target.name}（${target.group_name || "默认分组"}）`;
+      lbl.appendChild(cb);
+      lbl.appendChild(txt);
+      listBox.appendChild(lbl);
+    }
+    appendDrawer.appendChild(listBox);
+
+    const actions = document.createElement("div");
+    actions.className = "fl-action-row";
+    const submitAppendBtn = document.createElement("button");
+    submitAppendBtn.type = "button";
+    submitAppendBtn.className = "btn-primary";
+    submitAppendBtn.textContent = "确认追加所选目标";
+    submitAppendBtn.disabled = appendSelectedIds.size === 0;
+    submitAppendBtn.addEventListener("click", async () => {
+      if (!selectedTaskId || !appendSelectedIds.size) {
+        return;
+      }
+      submitAppendBtn.disabled = true;
+      try {
+        const res = await apiFetch(
+          `/api/tasks/${encodeURIComponent(selectedTaskId)}/append-targets`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ target_ids: [...appendSelectedIds] }),
+          }
+        );
+        showToast(
+          `已追加 ${res.added_targets} 个目标，新增 ${res.added_batches} 个待执行批次`,
+          "success"
+        );
+        appendDrawerOpen = false;
+        appendSelectedIds.clear();
+        renderAppendDrawer();
+        await selectAndMonitorTask(selectedTaskId);
+      } catch (err) {
+        showToast(err.message || "追加目标失败", "error");
+        submitAppendBtn.disabled = false;
+      }
+    });
+    actions.appendChild(submitAppendBtn);
+    appendDrawer.appendChild(actions);
+  }
+
+  async function openAppendTargetsDrawer() {
+    if (!selectedTaskId) {
+      return;
+    }
+    try {
+      const [taskDetail, targetsResp] = await Promise.all([
+        apiFetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}`),
+        apiFetch("/api/targets?include_archived=false"),
+      ]);
+      const existingIds = new Set(
+        (taskDetail.snapshot?.targets || []).map((t) => t.target_id)
+      );
+      const allTargets = Array.isArray(targetsResp.items) ? targetsResp.items : [];
+      appendCandidates = allTargets.filter((t) => !t.archived && !existingIds.has(t.target_id));
+      appendSelectedIds.clear();
+      appendDrawerOpen = true;
+      renderAppendDrawer();
+    } catch (error) {
+      showToast(error.message || "加载可追加目标失败", "error");
+    }
+  }
+
+  async function runTaskAction(action, body = null) {
+    if (!selectedTaskId) {
+      return;
+    }
+    try {
+      const opts = { method: "POST" };
+      if (body !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(body);
+      }
+      const res = await apiFetch(
+        `/api/tasks/${encodeURIComponent(selectedTaskId)}/${action}`,
+        opts
+      );
+      if (action === "retry-failed") {
+        showToast(`已重置 ${res.retried_batches ?? 0} 个失败批次`, "success");
+      } else if (action === "rerun-endpoint") {
+        showToast(`已作废并重建 ${res.rerun_batches ?? 0} 个节点批次，已同步重算 NMS`, "success");
+      } else {
+        showToast("任务操作已执行", "success");
+      }
+      await loadTasks(selectedTaskId);
+    } catch (error) {
+      showToast(error.message || "任务操作失败", "error");
+    }
+  }
+
+  async function selectAndMonitorTask(taskId) {
+    selectedTaskId = taskId || null;
+    selectedFrameId = null;
+    lastFrameSyncKey = "";
+    appendDrawerOpen = false;
+    renderAppendDrawer();
+
+    if (!selectedTaskId) {
+      stopStream();
+      currentMonitor = null;
+      renderBanners(null);
+      updateControlsState(null);
+      renderMonitorTab(null);
+      renderFrameDetail(null);
+      frameListEl.replaceChildren();
+      frameCountEl.textContent = "0 帧";
+      return;
+    }
+
+    try {
+      const monitor = await apiFetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/monitor`);
+      if (destroyed || selectedTaskId !== taskId) {
+        return;
+      }
+      applyMonitorPayload(monitor);
+      if (activeTab === "preview") {
+        await loadTaskFrames(selectedTaskId);
+      }
+      connectStream(selectedTaskId);
+    } catch (error) {
+      if (!destroyed) {
+        showToast(error.message || "加载任务监控数据失败", "error");
+      }
+    }
+  }
+
+  async function loadTasks(requestedTaskId = null) {
+    try {
+      const data = await apiFetch("/api/tasks");
+      if (destroyed) {
+        return;
+      }
+      tasksList = Array.isArray(data.items) ? data.items : [];
+      taskSelect.replaceChildren();
+
+      if (!tasksList.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "暂无任务";
+        taskSelect.appendChild(opt);
+        await selectAndMonitorTask(null);
+        return;
+      }
+
+      let nextId = requestedTaskId || selectedTaskId;
+      if (!nextId || !tasksList.some((item) => item.task_id === nextId)) {
+        const active = tasksList.find((item) => ACTIVE_STATUSES.has(item.status));
+        nextId = active ? active.task_id : tasksList[0].task_id;
+      }
+
+      for (const item of tasksList) {
+        const opt = document.createElement("option");
+        opt.value = item.task_id;
+        opt.textContent = `${item.name} [${item.status}]`;
+        if (item.task_id === nextId) {
+          opt.selected = true;
+        }
+        taskSelect.appendChild(opt);
+      }
+
+      await selectAndMonitorTask(nextId);
+    } catch (error) {
+      if (!destroyed) {
+        showToast(error.message || "加载任务列表失败", "error");
+      }
+    }
+  }
+
+  taskSelect.addEventListener("change", () => {
+    selectAndMonitorTask(taskSelect.value || null);
+  });
+  refreshBtn.addEventListener("click", () => loadTasks(selectedTaskId));
+  startBtn.addEventListener("click", () => runTaskAction("start"));
+  pauseBtn.addEventListener("click", () => runTaskAction("pause"));
+  resumeBtn.addEventListener("click", () => runTaskAction("resume"));
+  cancelBtn.addEventListener("click", async () => {
+    const ok = await confirmDialog(
+      "取消任务",
+      "确定取消当前任务？已提交结果保留，未完成批次将停止执行。",
+      "确认取消",
+      { danger: true }
+    );
+    if (ok) {
+      await runTaskAction("cancel");
+    }
+  });
+  retryFailedBtn.addEventListener("click", () => runTaskAction("retry-failed"));
+  rerunBtn.addEventListener("click", async () => {
+    const eid = rerunSelect.value;
+    if (!eid) {
+      return;
+    }
+    const ok = await confirmDialog(
+      "按节点重跑",
+      `确定将节点 ${eid} 在当前任务下产出的活跃批次标为作废并重新排队？受影响帧的跨块 NMS 将在同事务中立即重算。`,
+      "确认重跑"
+    );
+    if (ok) {
+      await runTaskAction("rerun-endpoint", { endpoint_id: eid });
+    }
+  });
+  appendToggleBtn.addEventListener("click", () => {
+    if (appendDrawerOpen) {
+      appendDrawerOpen = false;
+      renderAppendDrawer();
+    } else {
+      openAppendTargetsDrawer();
+    }
+  });
+  monitorTabBtn.addEventListener("click", () => switchTab("monitor"));
+  previewTabBtn.addEventListener("click", () => switchTab("preview"));
+  showFilteredCheckbox.addEventListener("change", () => {
+    if (currentFrameDetail) {
+      renderBboxViewer(bboxHost, currentFrameDetail, {
+        showFiltered: showFilteredCheckbox.checked,
+      });
+    }
+  });
+
+  function registerTab(tabId, label, mountFn) {
+    if (customTabs.has(tabId)) {
+      return;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fl-tab-btn";
+    btn.dataset.workspaceTab = tabId;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", "false");
+    btn.textContent = label;
+    btn.addEventListener("click", () => switchTab(tabId));
+    tabStrip.appendChild(btn);
+
+    const pane = document.createElement("div");
+    pane.dataset.workspacePane = tabId;
+    pane.hidden = true;
+    tabBodiesHost.appendChild(pane);
+
+    const hooks = typeof mountFn === "function" ? mountFn(pane, ctx) : null;
+    customTabs.set(tabId, {
+      btn,
+      pane,
+      onActivate: hooks?.onActivate,
+      destroy: hooks?.destroy,
+    });
+  }
+
+  loadTasks();
+
+  return {
+    refresh: (taskId = null) => loadTasks(taskId),
+    pauseStream: stopStream,
+    resumeStream: () => {
+      if (selectedTaskId) {
+        connectStream(selectedTaskId);
+      }
+    },
+    registerTab,
+    destroy() {
+      destroyed = true;
+      stopStream();
+      for (const entry of customTabs.values()) {
+        if (typeof entry.destroy === "function") {
+          entry.destroy();
+        }
+      }
+    },
+  };
+}
