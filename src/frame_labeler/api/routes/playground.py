@@ -49,8 +49,8 @@ class PlaygroundRunRequest(BaseModel):
     system_prompt: str | None = None
     targets: list[str | PlaygroundTargetInput] | None = None
     target_ids: list[str] | None = None
-    tile_mode: Literal["FULL", "GRID_2X2", "GRID_3X3"] = "FULL"
-    tile_overlap: float = Field(default=0.15, ge=0.0, le=0.4)
+    tile_mode: Literal["FULL", "GRID_2X2", "GRID_3X3"] | None = None
+    tile_overlap: float | None = Field(default=None, ge=0.0, le=0.4)
     coord_space: Literal["normalized", "pixels"] = "normalized"
     batch_size: int | None = Field(default=None, ge=1, le=200)
     guardrails: PlaygroundGuardrails | None = None

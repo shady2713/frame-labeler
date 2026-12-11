@@ -695,7 +695,8 @@ def test_item5_csrf_default_ports_case_ipv6_and_patch(
         return {"ok": True}
 
     monkeypatch.setattr(app_module, "router", test_router)
-    app = create_app(Config(data_dir=tmp_path))
+    bind_host = "::" if "[2001:DB8::1]" in base_url else "127.0.0.1"
+    app = create_app(Config(data_dir=tmp_path, host=bind_host))
     with TestClient(app, base_url=base_url) as client:
         resp = client.request(method, "/api/check", headers=headers)
     assert resp.status_code == expected

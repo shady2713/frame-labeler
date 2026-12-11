@@ -266,19 +266,32 @@ async def estimate_task(payload: TaskEstimateRequest, request: Request) -> dict[
         missing = [tid for tid in target_ids if tid not in found]
         raise HTTPException(status_code=400, detail=f"存在未找到的目标 ID: {missing}")
 
+    archived_targets = [
+        str(t.get("name") or t["target_id"])
+        for t in targets
+        if int(t.get("archived", 0)) == 1
+    ]
+    if archived_targets:
+        raise HTTPException(
+            status_code=400, detail=f"已归档目标无法用于任务估算: {archived_targets}"
+        )
+
     try:
-        video_paths = collect_video_paths(payload.video_paths, allowed_roots)
+        video_paths = await asyncio.to_thread(
+            collect_video_paths, payload.video_paths, allowed_roots
+        )
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
 
     if not video_paths:
         raise HTTPException(status_code=400, detail="未扫描到任何支持的视频文件")
 
+    ffmpeg_sem = getattr(getattr(request.app.state, "task_engine", None), "_ffmpeg_sem", None)
     durations_ms: list[int] = []
     failed_probe_paths: list[str] = []
     for path in video_paths:
         try:
-            probe = await probe_video(path)
+            probe = await probe_video(path, semaphore=ffmpeg_sem)
             durations_ms.append(probe.duration_ms)
         except VideoProbeError:
             failed_probe_paths.append(str(path))
@@ -352,6 +365,16 @@ async def create_task(payload: TaskCreateRequest, request: Request) -> dict[str,
         missing = [tid for tid in target_ids if tid not in found]
         raise HTTPException(status_code=400, detail=f"存在未找到的目标 ID: {missing}")
 
+    archived_targets = [
+        str(t.get("name") or t["target_id"])
+        for t in targets
+        if int(t.get("archived", 0)) == 1
+    ]
+    if archived_targets:
+        raise HTTPException(
+            status_code=400, detail=f"已归档目标无法用于新建任务: {archived_targets}"
+        )
+
     if len(endpoints) != len(endpoint_ids):
         found = {ep["endpoint_id"] for ep in endpoints}
         missing = [eid for eid in endpoint_ids if eid not in found]
@@ -361,17 +384,20 @@ async def create_task(payload: TaskCreateRequest, request: Request) -> dict[str,
         mode, warnings = validate_task_endpoints(
             endpoints, allow_mixed_endpoints=payload.allow_mixed_endpoints
         )
-        video_paths = collect_video_paths(payload.video_paths, allowed_roots)
+        video_paths = await asyncio.to_thread(
+            collect_video_paths, payload.video_paths, allowed_roots
+        )
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
 
     if not video_paths:
         raise HTTPException(status_code=400, detail="未扫描到任何支持的视频文件")
 
+    ffmpeg_sem = getattr(engine, "_ffmpeg_sem", None)
     durations_ms: list[int] = []
     for path in video_paths:
         try:
-            probe = await probe_video(path)
+            probe = await probe_video(path, semaphore=ffmpeg_sem)
             durations_ms.append(probe.duration_ms)
         except VideoProbeError:
             # Allow creation to proceed; preprocessing marks invalid videos as PROBE_FAILED.
@@ -631,6 +657,16 @@ async def task_events(
     max_events: int | None = Query(default=None, ge=1, le=1000),
 ) -> StreamingResponse:
     app = request.app
+
+    def _is_shutting_down() -> bool:
+        return bool(
+            getattr(app.state, "shutdown_requested", False)
+            or getattr(app.state, "shutdown_in_progress", False)
+        )
+
+    if _is_shutting_down():
+        raise HTTPException(status_code=503, detail="服务正在停服，拒绝新建监控连接")
+
     initial = await asyncio.to_thread(_build_monitor_payload, app, task_id)
     if initial is None:
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
@@ -656,7 +692,7 @@ async def task_events(
     async def _sleep_or_stop() -> bool:
         deadline = time.monotonic() + interval_sec
         while True:
-            if getattr(app.state, "shutdown_requested", False):
+            if _is_shutting_down():
                 return False
             if await request.is_disconnected():
                 return False
@@ -675,11 +711,13 @@ async def task_events(
             )
             sent += 1
             while max_events is None or sent < max_events:
-                if getattr(app.state, "shutdown_requested", False):
+                if _is_shutting_down():
                     break
                 if await request.is_disconnected():
                     break
                 if not await _sleep_or_stop():
+                    break
+                if _is_shutting_down():
                     break
                 try:
                     current = await asyncio.to_thread(_build_monitor_payload, app, task_id)

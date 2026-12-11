@@ -75,6 +75,7 @@ ENV
     )
 fi
 
+chmod +x -- "$project_dir/scripts/launch_frame_labeler.sh"
 launch_path="$project_dir/scripts/launch_frame_labeler.sh"
 launch_path=${launch_path//%/%%}
 launch_path=${launch_path//\\/\\\\}

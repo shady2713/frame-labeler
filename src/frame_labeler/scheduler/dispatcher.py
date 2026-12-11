@@ -149,8 +149,8 @@ class BatchDispatcher:
                     return False, state.health_epoch, False
                 if state.half_open_in_flight:
                     return False, state.health_epoch, False
-                # Cooldown expired: advance health_epoch and admit exactly 1 half-open probe.
-                state.health_epoch += 1
+                # Cooldown expired: reserve the single half-open probe slot; health_epoch
+                # advances only once a real PENDING batch lease is actually acquired.
                 state.half_open_in_flight = True
                 return True, state.health_epoch, True
             return True, state.health_epoch, False
@@ -248,6 +248,25 @@ class BatchDispatcher:
             return None
 
         try:
+            if is_probe:
+                with self.database.read_snapshot() as rconn:
+                    has_pending = rconn.execute(
+                        """
+                        SELECT 1
+                        FROM frame_batches fb
+                        JOIN frames f ON f.frame_id = fb.frame_id
+                        WHERE fb.task_id = ?
+                          AND fb.is_active = 1
+                          AND fb.status = 'PENDING'
+                          AND f.preprocess_status = 'RETAINED'
+                        LIMIT 1
+                        """,
+                        (task_id,),
+                    ).fetchone()
+                if has_pending is None:
+                    self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
+                    return None
+
             frozen_config_ver = int(endpoint_snapshot["config_version"])
             frozen_spec = (
                 str(endpoint_snapshot["model"]),
@@ -396,6 +415,16 @@ class BatchDispatcher:
                 self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
                 return None
 
+            with self._lock:
+                state = self.get_health_state(endpoint_id)
+                if is_probe:
+                    state.health_epoch += 1
+                lease_health_epoch = state.health_epoch
+                state.in_flight_attempts.add(attempt_id)
+                state.owned_views.add(
+                    (int(selected_row["frame_id"]), int(selected_row["tile_index"]))
+                )
+
             lease = BatchLease(
                 batch_id=int(selected_row["batch_id"]),
                 task_id=task_id,
@@ -408,13 +437,9 @@ class BatchDispatcher:
                 attempt_id=attempt_id,
                 endpoint_id=endpoint_id,
                 endpoint_config_ver=frozen_config_ver,
-                health_epoch=health_epoch,
+                health_epoch=lease_health_epoch,
                 is_half_open_probe=is_probe,
             )
-            with self._lock:
-                state = self.get_health_state(endpoint_id)
-                state.in_flight_attempts.add(lease.attempt_id)
-                state.owned_views.add((lease.frame_id, lease.tile_index))
             return lease
         except BaseException:
             self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
@@ -627,6 +652,7 @@ class BatchDispatcher:
         raw_response_excerpt: str | None = None,
         record_endpoint_failure: bool = True,
         cooldown_sec: float | None = None,
+        reenter_cooldown_on_probe: bool = True,
     ) -> LeaseCommitResult:
         """All-path CAS failure/retry commit: discards completely if lease is stale."""
         now = utc_now()
@@ -774,7 +800,7 @@ class BatchDispatcher:
 
         triggered_cooldown = False
         reclaimed_others = 0
-        if record_endpoint_failure or lease.is_half_open_probe:
+        if record_endpoint_failure or (lease.is_half_open_probe and reenter_cooldown_on_probe):
             try:
                 with self._lock:
                     state = self.get_health_state(lease.endpoint_id)
@@ -807,6 +833,8 @@ class BatchDispatcher:
                     lease.endpoint_id,
                     enter_cooldown=False,
                 )
+        elif lease.is_half_open_probe:
+            self._clear_half_open_if_matching(lease)
 
         return LeaseCommitResult(
             applied=True,

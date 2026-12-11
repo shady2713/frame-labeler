@@ -358,6 +358,7 @@ export function mount(container, ctx = {}) {
   let currentDetail = null;
   let highlightTargetId = null;
   let conflictNoticeText = "";
+  let conflictNoticeFrameId = null;
   let isMutating = false;
   let mutationSeq = 0;
   let loadSeq = 0;
@@ -1337,16 +1338,26 @@ export function mount(container, ctx = {}) {
 
   async function loadFrameDetail(frameId, { preserveConflictNotice = false } = {}) {
     if (!currentTaskId || frameId === null || frameId === undefined) {
+      detailSeq += 1;
       currentFrameId = null;
       currentDetail = null;
+      conflictNoticeText = "";
+      conflictNoticeFrameId = null;
       renderDetailView();
       return;
     }
     const seq = ++detailSeq;
     const taskId = currentTaskId;
-    currentFrameId = Number(frameId);
-    if (!preserveConflictNotice) {
+    const numericFrameId = Number(frameId);
+    const isFrameSwitch = Number(currentDetail?.frame_id) !== numericFrameId;
+    currentFrameId = numericFrameId;
+    if (!preserveConflictNotice || Number(conflictNoticeFrameId) !== numericFrameId) {
       conflictNoticeText = "";
+      conflictNoticeFrameId = null;
+    }
+    if (isFrameSwitch) {
+      currentDetail = null;
+      renderDetailView();
     }
     try {
       const detail = await apiFetch(
@@ -1368,6 +1379,7 @@ export function mount(container, ctx = {}) {
     viewMode = "detail";
     highlightTargetId = null;
     conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     updateViewVisibility();
     await loadFrameDetail(frameId);
   }
@@ -1467,12 +1479,23 @@ export function mount(container, ctx = {}) {
         ) {
           targetFid = framesList[0].frame_id;
         }
+        const shouldPreserveConflict =
+          Boolean(conflictNoticeText) &&
+          conflictNoticeFrameId !== null &&
+          Number(targetFid) === Number(conflictNoticeFrameId);
+        if (!shouldPreserveConflict) {
+          conflictNoticeText = "";
+          conflictNoticeFrameId = null;
+        }
         await loadFrameDetail(targetFid, {
-          preserveConflictNotice: Boolean(conflictNoticeText),
+          preserveConflictNotice: shouldPreserveConflict,
         });
       } else if (!framesList.length) {
+        detailSeq += 1;
         currentFrameId = null;
         currentDetail = null;
+        conflictNoticeText = "";
+        conflictNoticeFrameId = null;
         renderDetailView();
       }
       return true;
@@ -1522,7 +1545,7 @@ export function mount(container, ctx = {}) {
           body: JSON.stringify({ frame_ids: cleanIds }),
         }
       );
-      if (destroyed || currentTaskId !== taskId) {
+      if (destroyed || mSeq !== mutationSeq || currentTaskId !== taskId) {
         return false;
       }
       succeeded = true;
@@ -1562,7 +1585,7 @@ export function mount(container, ctx = {}) {
             : nextPreferred,
       });
     } catch (error) {
-      if (!destroyed && currentTaskId === taskId) {
+      if (!destroyed && mSeq === mutationSeq && currentTaskId === taskId) {
         showToast(error.message || (deleted ? "删除帧失败" : "恢复帧失败"), "error");
       }
     } finally {
@@ -1607,6 +1630,7 @@ export function mount(container, ctx = {}) {
     const mSeq = ++mutationSeq;
     isMutating = true;
     conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     updateToolbarButtons();
     markReviewedBtn.disabled = true;
 
@@ -1619,13 +1643,13 @@ export function mount(container, ctx = {}) {
           body: JSON.stringify({ expected_revision: expectedRevision }),
         }
       );
-      if (destroyed || currentTaskId !== taskId) {
+      if (destroyed || mSeq !== mutationSeq || currentTaskId !== taskId) {
         return;
       }
       showToast(`已确认复核帧 #${frameId}（修订 v${res.reviewed_revision}）`, "success");
       await loadFrames({ preferredFrameId: frameId });
     } catch (error) {
-      if (destroyed || currentTaskId !== taskId) {
+      if (destroyed || mSeq !== mutationSeq || currentTaskId !== taskId) {
         return;
       }
       if (error.status === 409) {
@@ -1634,6 +1658,7 @@ export function mount(container, ctx = {}) {
           error.message ||
           `该帧结果已更新至修订 v${curRev ?? "新版本"}，请查看最新结果后再标记已复核。`;
         conflictNoticeText = `${msg} 系统已自动为您刷新当前帧最新结果。`;
+        conflictNoticeFrameId = frameId;
         showToast(msg, "warning", { durationMs: 6000 });
         await loadFrames({ preferredFrameId: frameId });
       } else {
@@ -1713,7 +1738,12 @@ export function mount(container, ctx = {}) {
       event.preventDefault();
       navigateFrame(1);
     } else if (key === "Delete" || key === "x" || key === "X") {
-      if (viewMode === "detail" && currentDetail && !currentDetail.deleted_by_user) {
+      if (
+        viewMode === "detail" &&
+        !detailPane.hidden &&
+        currentDetail &&
+        !currentDetail.deleted_by_user
+      ) {
         event.preventDefault();
         mutateDeleteState([currentDetail.frame_id], true);
       } else if (viewMode === "grid" && selectedIds.size > 0) {
@@ -1732,6 +1762,8 @@ export function mount(container, ctx = {}) {
 
   // --- Wire UI Events ---
   function onFilterChanged() {
+    conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     filters.target_id = targetSelect.value;
     filters.video_id = videoSelect.value;
     filters.endpoint_id = endpointSelect.value;
@@ -1751,6 +1783,8 @@ export function mount(container, ctx = {}) {
   readyCheck.addEventListener("change", onFilterChanged);
 
   resetFiltersBtn.addEventListener("click", () => {
+    conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     filters.target_id = "";
     filters.video_id = "";
     filters.endpoint_id = "";
@@ -1769,11 +1803,16 @@ export function mount(container, ctx = {}) {
   });
 
   refreshBtn.addEventListener("click", () => {
+    conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     loadFrames();
   });
 
   gridModeBtn.addEventListener("click", () => {
+    detailSeq += 1;
     viewMode = "grid";
+    conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     updateViewVisibility();
   });
 
@@ -1840,8 +1879,10 @@ export function mount(container, ctx = {}) {
   });
 
   backToGridBtn.addEventListener("click", () => {
+    detailSeq += 1;
     viewMode = "grid";
     conflictNoticeText = "";
+    conflictNoticeFrameId = null;
     updateViewVisibility();
   });
 
@@ -1875,15 +1916,21 @@ export function mount(container, ctx = {}) {
     const normalized = taskId || null;
     if (normalized !== currentTaskId) {
       currentTaskId = normalized;
+      loadSeq += 1;
       mutationSeq += 1;
       detailSeq += 1;
       isMutating = false;
       page = 1;
+      totalFrames = 0;
+      totalPages = 0;
+      framesList = [];
+      filterOptions = { targets: [], videos: [], endpoints: [] };
       viewMode = "grid";
       currentFrameId = null;
       currentDetail = null;
       highlightTargetId = null;
       conflictNoticeText = "";
+      conflictNoticeFrameId = null;
       selectedIds.clear();
       undoStack.length = 0;
       filters.target_id = "";
@@ -1900,6 +1947,10 @@ export function mount(container, ctx = {}) {
       hitSelect.value = "ALL";
       reReviewCheck.checked = false;
       readyCheck.checked = false;
+      renderFilterOptions();
+      renderGrid();
+      renderDetailView();
+      updateViewVisibility();
     }
     loadFrames();
   }

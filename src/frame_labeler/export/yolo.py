@@ -28,13 +28,21 @@ from frame_labeler.export.writers import (
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"})
 
 
-def _yaml_quote(value: str) -> str:
-    """Encode a single-line YAML double-quoted scalar escaping Unicode line separators."""
+def _is_yaml_illegal_char(ch: str) -> bool:
+    code = ord(ch)
     return (
-        json_compact(value)
-        .replace("\u0085", "\\u0085")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
+        code == 0x7F
+        or 0x80 <= code <= 0x9F
+        or code in (0x2028, 0x2029, 0xFFFE, 0xFFFF)
+    )
+
+
+def _yaml_quote(value: str) -> str:
+    """Encode a YAML double-quoted scalar escaping all YAML 1.1/1.2 illegal characters."""
+    encoded = json_compact(value)
+    return "".join(
+        f"\\u{ord(ch):04x}" if _is_yaml_illegal_char(ch) else ch
+        for ch in encoded
     )
 
 
@@ -84,12 +92,17 @@ def write_yolo(yolo_dir: Path, plan: ExportPlan, images_dir: Path) -> None:
         for box in frame.boxes:
             if box.target_id in class_ids:
                 x, y, w, h = box.xywh
-                coords = (
-                    (x + w / 2) / frame.width,
-                    (y + h / 2) / frame.height,
-                    w / frame.width,
-                    h / frame.height,
-                )
+                fw = float(frame.width)
+                fh = float(frame.height)
+                x1 = min(max(float(x), 0.0), fw)
+                y1 = min(max(float(y), 0.0), fh)
+                x2 = min(max(float(x) + float(w), x1), fw)
+                y2 = min(max(float(y) + float(h), y1), fh)
+                bw = min(1.0, max(0.0, (x2 - x1) / fw))
+                bh = min(1.0, max(0.0, (y2 - y1) / fh))
+                cx = min(1.0 - bw / 2.0, max(bw / 2.0, (x1 + x2) / (2.0 * fw)))
+                cy = min(1.0 - bh / 2.0, max(bh / 2.0, (y1 + y2) / (2.0 * fh)))
+                coords = (cx, cy, bw, bh)
                 rows.append(
                     f"{class_ids[box.target_id]} "
                     + " ".join(f"{val:.17g}" for val in coords)
@@ -143,6 +156,10 @@ def _yaml_scalar(value: str) -> str:
 
 
 def _read_yolo_yaml(text: str) -> tuple[dict[str, str], dict[int, str]]:
+    require_contract(
+        not any(_is_yaml_illegal_char(ch) for ch in text),
+        "YOLO data.yaml contains unescaped YAML-illegal control or line-separator characters",
+    )
     options: dict[str, str] = {}
     names: dict[int, str] = {}
     reading_names = False

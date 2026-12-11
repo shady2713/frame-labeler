@@ -101,7 +101,7 @@ export function mount(container, ctx = {}) {
   let currentMonitor = null;
   let historyItems = [];
   let selectedExport = null;
-  let exporting = false;
+  const exportingTaskIds = new Set();
   let loadSeq = 0;
 
   let selectedMode = "CVAT_PREANNOTATION";
@@ -377,10 +377,11 @@ export function mount(container, ctx = {}) {
   historyBlock.appendChild(historyScroll);
 
   function updateExportButtonState() {
+    const isCurrentExporting = Boolean(currentTaskId) && exportingTaskIds.has(currentTaskId);
     const subsetEmpty = useTargetSubset && selectedTargetIds.size === 0;
-    exportBtn.disabled = !currentTaskId || exporting || subsetEmpty;
-    exportBtn.textContent = exporting ? "正在构建并自检导出快照..." : "开始联合快照导出";
-    refreshHistoryBtn.disabled = !currentTaskId || exporting;
+    exportBtn.disabled = !currentTaskId || !currentTaskSummary || isCurrentExporting || subsetEmpty;
+    exportBtn.textContent = isCurrentExporting ? "正在构建并自检导出快照..." : "开始联合快照导出";
+    refreshHistoryBtn.disabled = !currentTaskId || isCurrentExporting;
   }
 
   function renderTargetSubsetSelector() {
@@ -651,6 +652,7 @@ export function mount(container, ctx = {}) {
       currentMonitor = monitor || null;
       currentTaskSummary = null;
       selectedExport = null;
+      historyItems = [];
       resetTargetSubsetState();
     } else if (monitor) {
       currentMonitor = monitor;
@@ -664,12 +666,19 @@ export function mount(container, ctx = {}) {
       historyItems = [];
       renderSelectedExport(null);
       renderHistoryTable();
+      renderTargetSubsetSelector();
       updateExportButtonState();
       return;
     }
 
     emptyNotice.hidden = true;
     workspaceBody.hidden = false;
+    if (isTaskSwitch) {
+      renderTaskHeader();
+      renderSelectedExport(null);
+      renderHistoryTable();
+      renderTargetSubsetSelector();
+    }
     updateExportButtonState();
 
     try {
@@ -722,7 +731,7 @@ export function mount(container, ctx = {}) {
   }
 
   async function triggerExport() {
-    if (!currentTaskId || exporting) {
+    if (!currentTaskId || !currentTaskSummary || exportingTaskIds.has(currentTaskId)) {
       return;
     }
     const taskId = currentTaskId;
@@ -735,7 +744,7 @@ export function mount(container, ctx = {}) {
       payload.target_ids = [...selectedTargetIds];
     }
 
-    exporting = true;
+    exportingTaskIds.add(taskId);
     updateExportButtonState();
     try {
       const created = await apiFetch(
@@ -749,13 +758,23 @@ export function mount(container, ctx = {}) {
       if (destroyed) {
         return;
       }
-      showToast(
-        `导出成功：共导出 ${created.frame_count ?? 0} 帧（${EXPORT_MODE_LABELS[created.mode] || created.mode}）`,
-        "success"
-      );
+      const taskPrefix = currentTaskId !== taskId ? `任务 ${taskId} ` : "";
+      if (created.durability_confirmed === false || created.durability_warning) {
+        showToast(
+          `${taskPrefix}${created.durability_warning || "导出目录已发布，但父目录持久化同步未确认。"}`,
+          "warning",
+          { durationMs: 8000 }
+        );
+      } else {
+        showToast(
+          `${taskPrefix}导出成功：共导出 ${created.frame_count ?? 0} 帧（${EXPORT_MODE_LABELS[created.mode] || created.mode}）`,
+          "success"
+        );
+      }
       if (currentTaskId !== taskId) {
         return;
       }
+      loadSeq += 1;
       selectedExport = created;
       historyItems = [
         created,
@@ -765,11 +784,12 @@ export function mount(container, ctx = {}) {
       renderHistoryTable();
     } catch (error) {
       if (!destroyed) {
-        showToast(error.message || "导出失败", "error");
+        const taskPrefix = currentTaskId !== taskId ? `任务 ${taskId} ` : "";
+        showToast(`${taskPrefix}${error.message || "导出失败"}`, "error");
       }
     } finally {
+      exportingTaskIds.delete(taskId);
       if (!destroyed) {
-        exporting = false;
         updateExportButtonState();
       }
     }

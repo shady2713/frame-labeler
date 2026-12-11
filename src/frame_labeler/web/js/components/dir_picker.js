@@ -145,6 +145,7 @@ export function createDirPicker(options = {}) {
   let rootItems = [];
   let loadError = "";
   let destroyed = false;
+  let reloadSeq = 0;
 
   const element = document.createElement("div");
   element.className = "fl-dir-picker";
@@ -177,9 +178,26 @@ export function createDirPicker(options = {}) {
   body.className = "fl-dir-picker-body";
   element.appendChild(body);
 
+  function isViaParentChain(candidate, ancestorDir) {
+    let cursor = parentMap.get(candidate);
+    const visited = new Set([candidate]);
+    while (cursor && !visited.has(cursor)) {
+      if (cursor === ancestorDir) {
+        return true;
+      }
+      visited.add(cursor);
+      cursor = parentMap.get(cursor);
+    }
+    return false;
+  }
+
+  function isPathUnder(candidate, ancestorDir) {
+    return isDescendantPath(candidate, ancestorDir) || isViaParentChain(candidate, ancestorDir);
+  }
+
   function isCoveredBySelectedAncestor(targetPath) {
     for (const dirPath of selectedDirs) {
-      if (isDescendantPath(targetPath, dirPath)) {
+      if (isPathUnder(targetPath, dirPath)) {
         return true;
       }
     }
@@ -188,7 +206,7 @@ export function createDirPicker(options = {}) {
 
   function findSelectedAncestor(targetPath) {
     for (const dirPath of selectedDirs) {
-      if (isDescendantPath(targetPath, dirPath)) {
+      if (isPathUnder(targetPath, dirPath)) {
         return dirPath;
       }
     }
@@ -197,12 +215,12 @@ export function createDirPicker(options = {}) {
 
   function hasSelectedDescendant(dirPath) {
     for (const item of selectedDirs) {
-      if (isDescendantPath(item, dirPath)) {
+      if (isPathUnder(item, dirPath)) {
         return true;
       }
     }
     for (const item of selectedFiles) {
-      if (isDescendantPath(item, dirPath)) {
+      if (isPathUnder(item, dirPath)) {
         return true;
       }
     }
@@ -223,34 +241,47 @@ export function createDirPicker(options = {}) {
 
   function removeDescendantsOf(dirPath) {
     for (const item of [...selectedDirs]) {
-      if (isDescendantPath(item, dirPath)) {
+      if (isPathUnder(item, dirPath)) {
         selectedDirs.delete(item);
       }
     }
     for (const item of [...selectedFiles]) {
-      if (isDescendantPath(item, dirPath)) {
+      if (isPathUnder(item, dirPath)) {
         selectedFiles.delete(item);
       }
     }
   }
 
-  function splitAncestorExcluding(ancestorDir, excludedPath) {
-    selectedDirs.delete(ancestorDir);
+  function buildLoadedChain(ancestorDir, excludedPath) {
     const chain = [];
     let cursor = excludedPath;
-    while (cursor && cursor !== ancestorDir) {
+    const visited = new Set();
+    while (cursor && cursor !== ancestorDir && !visited.has(cursor)) {
+      visited.add(cursor);
       chain.push(cursor);
       cursor = parentMap.get(cursor);
     }
     if (cursor !== ancestorDir) {
-      return;
+      return null;
     }
     chain.reverse();
-
     let currentDir = ancestorDir;
     for (const nextStep of chain) {
       const cached = nodeCache.get(currentDir);
-      if (!cached) {
+      if (!cached || cached.error) {
+        return null;
+      }
+      currentDir = nextStep;
+    }
+    return chain;
+  }
+
+  function applySplitWithChain(ancestorDir, chain) {
+    selectedDirs.delete(ancestorDir);
+    let currentDir = ancestorDir;
+    for (const nextStep of chain) {
+      const cached = nodeCache.get(currentDir);
+      if (!cached || cached.error) {
         break;
       }
       for (const sub of cached.directories) {
@@ -267,7 +298,48 @@ export function createDirPicker(options = {}) {
     }
   }
 
-  function toggleDirectory(dirPath, checked) {
+  async function splitAncestorExcludingAsync(ancestorDir, excludedPath) {
+    const existingChain = buildLoadedChain(ancestorDir, excludedPath);
+    if (existingChain) {
+      applySplitWithChain(ancestorDir, existingChain);
+      return true;
+    }
+    if (!isDescendantPath(excludedPath, ancestorDir)) {
+      return false;
+    }
+    const rel =
+      ancestorDir === "/"
+        ? excludedPath.slice(1)
+        : excludedPath.slice(ancestorDir.length + 1);
+    const parts = rel.split("/").filter(Boolean);
+    const seq = reloadSeq;
+    let currentDir = ancestorDir;
+    for (let idx = 0; idx < parts.length; idx += 1) {
+      const cached = nodeCache.get(currentDir);
+      if (!cached || cached.error) {
+        await loadDirectory(currentDir);
+        if (destroyed || seq !== reloadSeq) {
+          return false;
+        }
+      }
+      const nextStep = currentDir === "/" ? `/${parts[idx]}` : `${currentDir}/${parts[idx]}`;
+      const refreshed = nodeCache.get(currentDir);
+      if (!refreshed || refreshed.error) {
+        return false;
+      }
+      if (idx < parts.length - 1) {
+        currentDir = nextStep;
+      }
+    }
+    const loadedChain = buildLoadedChain(ancestorDir, excludedPath);
+    if (!loadedChain || !selectedDirs.has(ancestorDir)) {
+      return false;
+    }
+    applySplitWithChain(ancestorDir, loadedChain);
+    return true;
+  }
+
+  async function toggleDirectory(dirPath, checked) {
     if (checked) {
       if (!isCoveredBySelectedAncestor(dirPath)) {
         selectedDirs.add(dirPath);
@@ -279,7 +351,11 @@ export function createDirPicker(options = {}) {
     } else {
       const ancestor = findSelectedAncestor(dirPath);
       if (ancestor) {
-        splitAncestorExcluding(ancestor, dirPath);
+        const splitOk = await splitAncestorExcludingAsync(ancestor, dirPath);
+        if (!splitOk) {
+          renderTree();
+          return;
+        }
       }
       removeDescendantsOf(dirPath);
     }
@@ -287,7 +363,7 @@ export function createDirPicker(options = {}) {
     emitSelection();
   }
 
-  function toggleFile(filePath, checked) {
+  async function toggleFile(filePath, checked) {
     if (checked) {
       if (!isCoveredBySelectedAncestor(filePath)) {
         selectedFiles.add(filePath);
@@ -297,7 +373,11 @@ export function createDirPicker(options = {}) {
     } else {
       const ancestor = findSelectedAncestor(filePath);
       if (ancestor) {
-        splitAncestorExcluding(ancestor, filePath);
+        const splitOk = await splitAncestorExcludingAsync(ancestor, filePath);
+        if (!splitOk) {
+          renderTree();
+          return;
+        }
       }
     }
     renderTree();
@@ -308,11 +388,12 @@ export function createDirPicker(options = {}) {
     if (loadingDirs.has(dirPath)) {
       return;
     }
+    const seq = reloadSeq;
     loadingDirs.add(dirPath);
     renderTree();
     try {
       const data = await fetchFn(`/api/fs/browse?path=${encodeURIComponent(dirPath)}`);
-      if (destroyed) {
+      if (destroyed || seq !== reloadSeq) {
         return;
       }
       const directories = Array.isArray(data.directories) ? data.directories : [];
@@ -325,7 +406,7 @@ export function createDirPicker(options = {}) {
       }
       nodeCache.set(dirPath, { directories, videos, error: "" });
     } catch (error) {
-      if (destroyed) {
+      if (destroyed || seq !== reloadSeq) {
         return;
       }
       nodeCache.set(dirPath, {
@@ -334,9 +415,11 @@ export function createDirPicker(options = {}) {
         error: error.message || "目录读取失败",
       });
     } finally {
-      loadingDirs.delete(dirPath);
-      if (!destroyed) {
-        renderTree();
+      if (seq === reloadSeq) {
+        loadingDirs.delete(dirPath);
+        if (!destroyed) {
+          renderTree();
+        }
       }
     }
   }
@@ -365,7 +448,8 @@ export function createDirPicker(options = {}) {
           renderTree();
         } else {
           expanded.add(dirInfo.path);
-          if (!nodeCache.has(dirInfo.path)) {
+          const cached = nodeCache.get(dirInfo.path);
+          if (!cached || cached.error) {
             await loadDirectory(dirInfo.path);
           } else {
             renderTree();
@@ -525,7 +609,30 @@ export function createDirPicker(options = {}) {
     body.appendChild(list);
   }
 
+  function pruneSelectionsOutsideValidRoots() {
+    const validRoots = rootItems
+      .filter((r) => r && r.exists !== false && r.is_dir !== false && typeof r.path === "string")
+      .map((r) => r.path);
+    let changed = false;
+    const isUnderAnyValidRoot = (itemPath) =>
+      validRoots.some((rootPath) => itemPath === rootPath || isDescendantPath(itemPath, rootPath));
+    for (const dirPath of [...selectedDirs]) {
+      if (!isUnderAnyValidRoot(dirPath)) {
+        selectedDirs.delete(dirPath);
+        changed = true;
+      }
+    }
+    for (const filePath of [...selectedFiles]) {
+      if (!isUnderAnyValidRoot(filePath)) {
+        selectedFiles.delete(filePath);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async function reload() {
+    const seq = ++reloadSeq;
     loadError = "";
     nodeCache.clear();
     parentMap.clear();
@@ -540,18 +647,26 @@ export function createDirPicker(options = {}) {
 
     try {
       const data = await fetchFn("/api/fs/browse");
-      if (destroyed) {
+      if (destroyed || seq !== reloadSeq) {
         return;
       }
       rootItems = Array.isArray(data.roots) ? data.roots : [];
+      const pruned = pruneSelectionsOutsideValidRoots();
       renderTree();
+      if (pruned) {
+        emitSelection();
+      }
     } catch (error) {
-      if (destroyed) {
+      if (destroyed || seq !== reloadSeq) {
         return;
       }
       rootItems = [];
       loadError = error.message || "无法读取允许的视频根目录";
+      const pruned = pruneSelectionsOutsideValidRoots();
       renderTree();
+      if (pruned) {
+        emitSelection();
+      }
     }
   }
 

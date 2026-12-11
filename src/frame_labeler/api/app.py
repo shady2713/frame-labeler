@@ -34,7 +34,7 @@ from frame_labeler.playground.service import PlaygroundService
 from frame_labeler.scheduler.engine import TaskEngine
 from frame_labeler.scheduler.recovery import recover_startup
 from frame_labeler.security.csrf import CSRFMiddleware
-from frame_labeler.security.secrets import SecretScrubFilter, SecretStore
+from frame_labeler.security.secrets import SecretBindingError, SecretScrubFilter, SecretStore
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 LOCK_FILE_NAME = "frame-labeler.lock"
@@ -75,10 +75,13 @@ class DataDirLock:
         try:
             path_stat = os.lstat(lock_path)
         except OSError:
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
             return None
         if stat.S_ISLNK(path_stat.st_mode):
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
             raise DataDirLockError(f"数据目录锁文件不能为符号链接: {lock_path}")
         if not stat.S_ISREG(path_stat.st_mode):
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
             return None
 
         try:
@@ -90,12 +93,21 @@ class DataDirLock:
         if not stat.S_ISREG(fd_stat.st_mode) or (
             (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
         ):
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
+            try:
+                os.set_inheritable(inherited_fd, False)
+            except OSError:
+                pass
             return None
 
         os.environ.pop(LOCK_FD_ENV_VAR, None)
         try:
             fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
+            try:
+                os.set_inheritable(inherited_fd, False)
+            except OSError:
+                pass
             if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
                 raise DataDirLockError(
                     f"数据目录 {lock_path.parent} 已有运行中的 frame-labeler 服务实例"
@@ -294,16 +306,22 @@ def create_app(
             try:
                 if playground_service is not None:
                     await playground_service.aclose()
-                if task_engine is not None:
-                    await task_engine.shutdown()
-                if scrub_filter is not None:
-                    for target in attached_filter_targets:
-                        target.removeFilter(scrub_filter)
-                if database is not None:
-                    database.close()
             finally:
-                if owned_lock is not None:
-                    owned_lock.release()
+                try:
+                    if task_engine is not None:
+                        await task_engine.shutdown()
+                finally:
+                    try:
+                        if scrub_filter is not None:
+                            for target in attached_filter_targets:
+                                target.removeFilter(scrub_filter)
+                    finally:
+                        try:
+                            if database is not None:
+                                database.close()
+                        finally:
+                            if owned_lock is not None:
+                                owned_lock.release()
 
     app = FastAPI(title=SERVICE_NAME, version=__version__, lifespan=lifespan)
     app.state.config = config
@@ -312,7 +330,15 @@ def create_app(
     app.state.active_exports = {}
     app.state.active_exports_lock = Lock()
     app.state.endpoint_mutation_lock = Lock()
-    app.add_middleware(CSRFMiddleware)
+    app.add_middleware(
+        CSRFMiddleware,
+        bind_host=config.host,
+        extra_allowed_hosts=config.allowed_hosts,
+    )
+
+    @app.exception_handler(SecretBindingError)
+    async def secret_binding_error(request: Request, error: SecretBindingError) -> JSONResponse:
+        return error_response(409, SecretBindingError.error_code, str(error))
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, error: HTTPException) -> JSONResponse:

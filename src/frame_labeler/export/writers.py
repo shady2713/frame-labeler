@@ -117,6 +117,11 @@ def link_or_copy_image(source: Path, destination: Path, prefer_hardlinks: bool) 
             if exc.errno not in HARDLINK_FALLBACK_ERRNOS:
                 raise
     shutil.copy2(source, destination)
+    fd = os.open(destination, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def write_images(images_dir: Path, plan: ExportPlan) -> None:

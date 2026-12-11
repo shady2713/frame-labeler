@@ -249,8 +249,8 @@ def validate_box(xywh: Sequence[float], size: tuple[int, int] | None, context: s
     img_w, img_h = size
     eps = 1e-9
     require_contract(
-        0 <= x <= img_w
-        and 0 <= y <= img_h
+        0 <= x < img_w
+        and 0 <= y < img_h
         and x + width <= img_w + eps
         and y + height <= img_h + eps,
         f"{context} has out-of-bounds box {xywh!r} for {size}",

@@ -742,12 +742,23 @@ class TaskEngine:
             summary, reset_cooldowns = self.state_machine.start_or_resume_task(
                 task_id, action="start", enospc_active=self._is_enospc_flagged()
             )
-            await self.stop_active_runner()
-            self.dispatcher.clear_config_mismatch(summary["endpoint_ids"])
-            self.dispatcher.clear_task_affinity(summary["endpoint_ids"])
-            if reset_cooldowns:
-                self.dispatcher.reset_endpoint_health(summary["endpoint_ids"])
-            self._launch_runner(task_id, int(summary["run_epoch"]))
+            try:
+                await self.stop_active_runner()
+                self.dispatcher.clear_config_mismatch(summary["endpoint_ids"])
+                self.dispatcher.clear_task_affinity(summary["endpoint_ids"])
+                if reset_cooldowns:
+                    self.dispatcher.reset_endpoint_health(summary["endpoint_ids"])
+                self._launch_runner(task_id, int(summary["run_epoch"]))
+            except BaseException:
+                try:
+                    self.state_machine.pause_task(
+                        task_id,
+                        reason="RUNNER_LAUNCH_ABORTED",
+                        expected_run_epoch=int(summary["run_epoch"]),
+                    )
+                except Exception:
+                    pass
+                raise
             return summary
 
     async def resume_task(self, task_id: str) -> dict[str, Any]:
@@ -756,12 +767,23 @@ class TaskEngine:
             summary, reset_cooldowns = self.state_machine.start_or_resume_task(
                 task_id, action="resume", enospc_active=self._is_enospc_flagged()
             )
-            await self.stop_active_runner()
-            self.dispatcher.clear_config_mismatch(summary["endpoint_ids"])
-            self.dispatcher.clear_task_affinity(summary["endpoint_ids"])
-            if reset_cooldowns:
-                self.dispatcher.reset_endpoint_health(summary["endpoint_ids"])
-            self._launch_runner(task_id, int(summary["run_epoch"]))
+            try:
+                await self.stop_active_runner()
+                self.dispatcher.clear_config_mismatch(summary["endpoint_ids"])
+                self.dispatcher.clear_task_affinity(summary["endpoint_ids"])
+                if reset_cooldowns:
+                    self.dispatcher.reset_endpoint_health(summary["endpoint_ids"])
+                self._launch_runner(task_id, int(summary["run_epoch"]))
+            except BaseException:
+                try:
+                    self.state_machine.pause_task(
+                        task_id,
+                        reason="RUNNER_LAUNCH_ABORTED",
+                        expected_run_epoch=int(summary["run_epoch"]),
+                    )
+                except Exception:
+                    pass
+                raise
             return summary
 
     async def pause_task(self, task_id: str, *, reason: str = "USER_PAUSED") -> dict[str, Any]:
@@ -790,6 +812,10 @@ class TaskEngine:
             self._runners_by_task.setdefault(task_id, set()).add(runner)
 
         def _cleanup_runner_ref(done_runner: asyncio.Task[None], tid: str = task_id) -> None:
+            if not done_runner.cancelled():
+                exc = done_runner.exception()
+                if exc is not None:
+                    logger.error("Task runner %s exited with uncaught error: %s", tid, exc)
             with self._runner_state_lock:
                 group = self._runners_by_task.get(tid)
                 if group is not None:
@@ -814,16 +840,20 @@ class TaskEngine:
         pending.extend(extra_runners)
         for task in pending:
             task.cancel()
-        for task in pending:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        with self._runner_state_lock:
-            if self._runner_task is runner:
-                self._runner_task = None
-                self._active_task_id = None
-                self._active_run_epoch = None
+        try:
+            for task in pending:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.error("Drained task runner exited with error: %s", exc)
+        finally:
+            with self._runner_state_lock:
+                if self._runner_task is runner:
+                    self._runner_task = None
+                    self._active_task_id = None
+                    self._active_run_epoch = None
 
     async def wait_until_idle(self, timeout: float | None = None) -> None:
         runner = self._runner_task
@@ -912,17 +942,27 @@ class TaskEngine:
                 self._handle_enospc(task_id, run_epoch)
             else:
                 logger.exception("Task %s failed with storage error", task_id)
-                self.state_machine.fail_task(
-                    task_id, expected_run_epoch=run_epoch, error_message=str(exc)
-                )
+                try:
+                    self.state_machine.fail_task(
+                        task_id, expected_run_epoch=run_epoch, error_message=str(exc)
+                    )
+                except Exception as fail_exc:
+                    logger.error(
+                        "Failed to persist FAILED status for task %s: %s", task_id, fail_exc
+                    )
         except Exception as exc:
             if _is_disk_full_error(exc):
                 self._handle_enospc(task_id, run_epoch)
             else:
                 logger.exception("Task %s failed unexpectedly", task_id)
-                self.state_machine.fail_task(
-                    task_id, expected_run_epoch=run_epoch, error_message=str(exc)
-                )
+                try:
+                    self.state_machine.fail_task(
+                        task_id, expected_run_epoch=run_epoch, error_message=str(exc)
+                    )
+                except Exception as fail_exc:
+                    logger.error(
+                        "Failed to persist FAILED status for task %s: %s", task_id, fail_exc
+                    )
         finally:
             with self._runner_state_lock:
                 if self._active_task_id == task_id and self._active_run_epoch == run_epoch:
@@ -1029,7 +1069,9 @@ class TaskEngine:
             val_io_error: str | None = None
             for attempt_idx in range(len(self.source_io_retry_delays) + 1):
                 try:
-                    real_video_path = validate_video_file(source_path, allowed_roots)
+                    real_video_path = await asyncio.to_thread(
+                        validate_video_file, source_path, allowed_roots
+                    )
                     val_io_error = None
                     break
                 except (PathAccessDenied, FileNotFoundError, NotADirectoryError, ValueError) as exc:
@@ -1176,6 +1218,35 @@ class TaskEngine:
                         resume_check.error or "源视频文件已变更",
                     )
                     continue
+                if resume_check.snapshot is not None:
+                    snap = resume_check.snapshot
+                    if (
+                        video["file_dev"] != snap.file_dev
+                        or video["file_ino"] != snap.file_ino
+                        or video["file_size_bytes"] != snap.file_size_bytes
+                        or video["mtime_ns"] != snap.mtime_ns
+                    ):
+                        video["file_dev"] = snap.file_dev
+                        video["file_ino"] = snap.file_ino
+                        video["file_size_bytes"] = snap.file_size_bytes
+                        video["mtime_ns"] = snap.mtime_ns
+                        with self.database.write_tx() as conn:
+                            conn.execute(
+                                """
+                                UPDATE videos
+                                SET file_dev = ?, file_ino = ?, file_size_bytes = ?,
+                                    mtime_ns = ?, updated_at = ?
+                                WHERE video_id = ?
+                                """,
+                                (
+                                    snap.file_dev,
+                                    snap.file_ino,
+                                    snap.file_size_bytes,
+                                    snap.mtime_ns,
+                                    utc_now(),
+                                    video_id,
+                                ),
+                            )
 
             timestamps_ms = compute_sample_timestamps_ms(
                 int(video["duration_ms"]), frame_interval_sec
@@ -1713,9 +1784,12 @@ class TaskEngine:
         per_endpoint_in_flight: dict[str, int] = {eid: 0 for eid in endpoint_ids}
         wake_event = asyncio.Event()
 
-        def _on_attempt_done(done_task: asyncio.Task[None], eid: str) -> None:
+        def _on_attempt_done(
+            done_task: asyncio.Task[None], eid: str, lease: BatchLease
+        ) -> None:
             in_flight.discard(done_task)
             per_endpoint_in_flight[eid] = max(0, per_endpoint_in_flight[eid] - 1)
+            self.dispatcher.release_lease_tracking(lease)
             wake_event.set()
 
         enospc_hit = False
@@ -1768,12 +1842,14 @@ class TaskEngine:
                     safe_msg,
                 )
                 try:
-                    self.dispatcher.commit_failure_or_retry(
+                    await asyncio.to_thread(
+                        self.dispatcher.commit_failure_or_retry,
                         lease,
                         error_code="INTERNAL_ERROR",
                         error_message=safe_msg[:500],
                         max_retries=max_retries,
                         record_endpoint_failure=False,
+                        cooldown_sec=cooldown_sec,
                     )
                 except Exception as commit_exc:
                     if _is_disk_full_error(commit_exc):
@@ -1893,11 +1969,20 @@ class TaskEngine:
                             break
                         dispatched_any = True
                         per_endpoint_in_flight[eid] += 1
-                        attempt_task = asyncio.create_task(_execute_attempt(lease, ep))
-                        in_flight.add(attempt_task)
-                        attempt_task.add_done_callback(
-                            lambda t, ep_id=eid: _on_attempt_done(t, ep_id)
-                        )
+                        try:
+                            attempt_task = asyncio.create_task(_execute_attempt(lease, ep))
+                            in_flight.add(attempt_task)
+                            attempt_task.add_done_callback(
+                                lambda t, ep_id=eid, b_lease=lease: _on_attempt_done(
+                                    t, ep_id, b_lease
+                                )
+                            )
+                        except BaseException:
+                            per_endpoint_in_flight[eid] = max(
+                                0, per_endpoint_in_flight[eid] - 1
+                            )
+                            self.dispatcher.release_lease_tracking(lease)
+                            raise
                         if lease.is_half_open_probe:
                             break
 
@@ -1972,19 +2057,35 @@ class TaskEngine:
                 except asyncio.TimeoutError:
                     pass
         finally:
-            if in_flight:
-                for task in list(in_flight):
-                    task.cancel()
-                await asyncio.gather(*in_flight, return_exceptions=True)
-            if self.limiter_pool is not None and active_limiter_eids:
-                with self._runner_state_lock:
-                    still_owner = (self._active_task_id, self._active_run_epoch) in (
-                        (task_id, run_epoch),
-                        (None, None),
-                    )
-                if self._limiter_accepts_owner() or still_owner:
-                    for eid in active_limiter_eids:
-                        self._set_limiter_main_active(False, endpoint_id=eid, owner=owner_token)
+            try:
+                if in_flight:
+                    pending_tasks = list(in_flight)
+                    for task in pending_tasks:
+                        task.cancel()
+                    cancelled_exc: asyncio.CancelledError | None = None
+                    while pending_tasks:
+                        try:
+                            await asyncio.gather(*pending_tasks, return_exceptions=True)
+                            pending_tasks = [t for t in pending_tasks if not t.done()]
+                        except asyncio.CancelledError as exc:
+                            cancelled_exc = exc
+                            for task in pending_tasks:
+                                if not task.done():
+                                    task.cancel()
+                    if cancelled_exc is not None:
+                        raise cancelled_exc
+            finally:
+                if self.limiter_pool is not None and active_limiter_eids:
+                    with self._runner_state_lock:
+                        still_owner = (self._active_task_id, self._active_run_epoch) in (
+                            (task_id, run_epoch),
+                            (None, None),
+                        )
+                    if self._limiter_accepts_owner() or still_owner:
+                        for eid in active_limiter_eids:
+                            self._set_limiter_main_active(
+                                False, endpoint_id=eid, owner=owner_token
+                            )
 
     async def _execute_single_lease(
         self,
@@ -2006,12 +2107,15 @@ class TaskEngine:
                 (lease.frame_id,),
             ).fetchone()
         if frame_row is None or not frame_row["width"] or not frame_row["height"]:
-            self.dispatcher.commit_failure_or_retry(
+            await asyncio.to_thread(
+                self.dispatcher.commit_failure_or_retry,
                 lease,
                 error_code="MISSING_FRAME",
                 error_message="帧记录或尺寸缺失",
                 max_retries=0,
                 record_endpoint_failure=False,
+                cooldown_sec=cooldown_sec,
+                reenter_cooldown_on_probe=False,
             )
             return
 
@@ -2031,9 +2135,10 @@ class TaskEngine:
         timeout_sec = float(endpoint.get("timeout_sec", 60))
 
         try:
-            api_key = self._api_key_provider(endpoint)
+            api_key = await asyncio.to_thread(self._api_key_provider, endpoint)
         except Exception as exc:
-            self.dispatcher.handle_endpoint_fault(
+            await asyncio.to_thread(
+                self.dispatcher.handle_endpoint_fault,
                 lease,
                 error_code="CREDENTIAL_MISMATCH",
                 error_message=_scrub_secret_text(str(exc), None) or "凭据校验失败",
@@ -2054,13 +2159,16 @@ class TaskEngine:
         except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 raise
-            self.dispatcher.commit_failure_or_retry(
+            await asyncio.to_thread(
+                self.dispatcher.commit_failure_or_retry,
                 lease,
                 error_code="MISSING_FILE",
                 error_message=_scrub_secret_text(f"读取保留帧失败: {exc}", api_key)
                 or "读取保留帧失败",
                 max_retries=0,
                 record_endpoint_failure=False,
+                cooldown_sec=cooldown_sec,
+                reenter_cooldown_on_probe=False,
             )
             return
 
@@ -2105,21 +2213,24 @@ class TaskEngine:
             err_msg = _scrub_secret_text(call_result.error_message, api_key) or "请求失败"
             raw_excerpt = _scrub_secret_text(call_result.raw_response_excerpt, api_key)
             if err_code in ("CONNECTION_ERROR", "HTTP_429"):
-                self.dispatcher.handle_endpoint_fault(
+                await asyncio.to_thread(
+                    self.dispatcher.handle_endpoint_fault,
                     lease,
                     error_code=err_code,
                     error_message=err_msg,
                     cooldown_sec=cooldown_sec,
                 )
             elif err_code == "TIMEOUT":
-                self.dispatcher.reclaim_single_attempt_timeout(
+                await asyncio.to_thread(
+                    self.dispatcher.reclaim_single_attempt_timeout,
                     lease,
                     max_retries=max_retries,
                     error_message=err_msg,
                     cooldown_sec=cooldown_sec,
                 )
             else:
-                self.dispatcher.commit_failure_or_retry(
+                await asyncio.to_thread(
+                    self.dispatcher.commit_failure_or_retry,
                     lease,
                     error_code=err_code,
                     error_message=err_msg,
@@ -2137,13 +2248,15 @@ class TaskEngine:
             parser = get_parser(parser_profile, mode=mode)
             parsed = parser.parse(call_result.content or "", target_names)
         except ParserError as exc:
-            self.dispatcher.commit_failure_or_retry(
+            await asyncio.to_thread(
+                self.dispatcher.commit_failure_or_retry,
                 lease,
                 error_code="PARSE_ERROR",
                 error_message=_scrub_secret_text(str(exc), api_key) or "响应解析失败",
                 max_retries=max_retries,
                 raw_response_excerpt=_scrub_secret_text(call_result.raw_response_excerpt, api_key),
                 record_endpoint_failure=False,
+                cooldown_sec=cooldown_sec,
             )
             return
 
@@ -2168,7 +2281,8 @@ class TaskEngine:
                 config=guardrail_config,
             )
 
-        self.dispatcher.commit_success(
+        await asyncio.to_thread(
+            self.dispatcher.commit_success,
             lease,
             actual_model=str(endpoint["model"]),
             actual_parser_profile=parser_profile,
@@ -2219,6 +2333,14 @@ class TaskEngine:
             missing = [tid for tid in unique_target_ids if tid not in found]
             raise InvalidTaskConfigError(f"存在未找到的目标 ID: {missing}")
 
+        archived_targets = [
+            str(t.get("name") or t["target_id"])
+            for t in targets
+            if int(t.get("archived", 0)) == 1
+        ]
+        if archived_targets:
+            raise InvalidTaskConfigError(f"已归档目标无法用于任务或试测: {archived_targets}")
+
         if len(endpoints) != len(unique_endpoint_ids):
             found = {str(ep["endpoint_id"]) for ep in endpoints}
             missing = [eid for eid in unique_endpoint_ids if eid not in found]
@@ -2227,7 +2349,9 @@ class TaskEngine:
         mode, warnings = validate_task_endpoints(
             endpoints, allow_mixed_endpoints=allow_mixed_endpoints
         )
-        resolved_videos = collect_video_paths(video_paths, allowed_roots)
+        resolved_videos = await asyncio.to_thread(
+            collect_video_paths, video_paths, allowed_roots
+        )
         if not resolved_videos:
             raise InvalidTaskConfigError("未扫描到任何支持的视频文件")
 
@@ -2743,7 +2867,7 @@ class TaskEngine:
                     }
                 )
         finally:
-            shutil.rmtree(sample_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, sample_dir, True)
 
         return {
             "sample_count": len(chosen_samples),

@@ -677,7 +677,7 @@ def _toggle_frames_deleted(
         placeholders = ",".join("?" for _ in frame_ids)
         existing_rows = conn.execute(
             f"""
-            SELECT frame_id, deleted_by_user
+            SELECT frame_id, deleted_by_user, preprocess_status
             FROM frames
             WHERE task_id = ? AND frame_id IN ({placeholders})
             ORDER BY frame_id ASC
@@ -690,6 +690,16 @@ def _toggle_frames_deleted(
             raise HTTPException(
                 status_code=404,
                 detail=f"存在不属于当前任务或不存在的帧 ID: {missing}",
+            )
+        non_retained = [
+            int(r["frame_id"])
+            for r in existing_rows
+            if str(r["preprocess_status"]) != "RETAINED"
+        ]
+        if non_retained:
+            raise HTTPException(
+                status_code=409,
+                detail=f"仅支持对保留帧（RETAINED）执行删除或恢复操作，非保留帧 ID: {non_retained}",
             )
 
         deleted_val = 1 if deleted else 0

@@ -357,50 +357,57 @@ def create_endpoint(payload: EndpointCreateRequest, request: Request) -> dict[st
     now = utc_now()
     parser_profile = payload.parser_profile or _default_parser_for_mode(payload.mode)
 
-    try:
-        with db.write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO endpoints (
-                    endpoint_id, name, base_url, model, mode, parser_profile,
-                    max_concurrency, timeout_sec, max_image_edge, config_version,
-                    enabled, archived, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?)
-                """,
-                (
-                    endpoint_id,
-                    payload.name,
-                    payload.base_url,
-                    payload.model,
-                    payload.mode,
-                    parser_profile,
-                    payload.max_concurrency,
-                    payload.timeout_sec,
-                    payload.max_image_edge,
-                    1 if payload.enabled else 0,
-                    now,
-                    now,
-                ),
-            )
-            created_row = _fetch_endpoint_row(conn, endpoint_id)
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(status_code=409, detail=f"模型节点名称已存在: {payload.name}") from exc
-
-    if payload.api_key is not None:
+    with _get_endpoint_mutation_lock(request):
+        if payload.api_key is not None:
+            secret_store.validate_store()
         try:
-            secret_store.set_api_key(endpoint_id, payload.api_key, payload.base_url, 1)
-        except BaseException:
-            # Roll back DB insert cleanly so we never leave an endpoint without its requested key.
-            try:
-                with db.write_tx() as conn:
-                    conn.execute("DELETE FROM endpoints WHERE endpoint_id = ?", (endpoint_id,))
-            except Exception:
-                pass
-            raise
+            with db.write_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO endpoints (
+                        endpoint_id, name, base_url, model, mode, parser_profile,
+                        max_concurrency, timeout_sec, max_image_edge, config_version,
+                        enabled, archived, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?)
+                    """,
+                    (
+                        endpoint_id,
+                        payload.name,
+                        payload.base_url,
+                        payload.model,
+                        payload.mode,
+                        parser_profile,
+                        payload.max_concurrency,
+                        payload.timeout_sec,
+                        payload.max_image_edge,
+                        1 if payload.enabled else 0,
+                        now,
+                        now,
+                    ),
+                )
+                created_row = _fetch_endpoint_row(conn, endpoint_id)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409, detail=f"模型节点名称已存在: {payload.name}"
+            ) from exc
 
-    assert created_row is not None
-    return _serialize_endpoint(created_row, secret_store)
+        if payload.api_key is not None:
+            try:
+                secret_store.set_api_key(endpoint_id, payload.api_key, payload.base_url, 1)
+            except BaseException:
+                # Roll back DB insert so we never leave an endpoint without its requested key.
+                try:
+                    with db.write_tx() as conn:
+                        conn.execute(
+                            "DELETE FROM endpoints WHERE endpoint_id = ?", (endpoint_id,)
+                        )
+                except Exception:
+                    pass
+                raise
+
+        assert created_row is not None
+        return _serialize_endpoint(created_row, secret_store)
 
 
 def _compensate_deleted_secret(
@@ -577,15 +584,19 @@ def update_endpoint(
             assert updated_row is not None
             return _serialize_endpoint(updated_row, secret_store)
 
-        had_key = secret_store.has_api_key(endpoint_id)
-
-        # Pre-validate preserved secret binding BEFORE mutating DB config_version so a
-        # pre-existing binding mismatch fails closed with 409 without advancing DB version.
-        if not url_changed and payload.api_key is None and not payload.clear_api_key and had_key:
+        # Pre-validate secret store integrity and preserved secret binding BEFORE mutating DB
+        # config_version so any corrupt/symlinked store or binding mismatch fails closed with 409.
+        had_key = False
+        if not url_changed and payload.api_key is None and not payload.clear_api_key:
             try:
-                secret_store.get_bound_api_key(endpoint_id, old_url, old_ver)
+                preserved_key = secret_store.get_bound_api_key(endpoint_id, old_url, old_ver)
             except SecretBindingError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            had_key = preserved_key is not None
+        else:
+            if payload.api_key is not None:
+                secret_store.validate_store()
+            had_key = secret_store.has_api_key(endpoint_id)
 
         saved_old_key: str | None = None
         if (url_changed or payload.clear_api_key) and had_key:
@@ -741,6 +752,8 @@ def delete_endpoint(endpoint_id: str, request: Request) -> Response:
     secret_store = get_secret_store(request)
 
     with _get_endpoint_mutation_lock(request):
+        if secret_store.path.is_symlink() or secret_store.path.exists():
+            secret_store.validate_store()
         try:
             with db.write_tx() as conn:
                 row = _fetch_endpoint_row(conn, endpoint_id)
@@ -882,6 +895,8 @@ async def _probe_chat_completions(
     }
     try:
         resp = await client.post(url, json=payload, headers=headers, timeout=timeout_sec)
+    except (httpx.InvalidURL, UnicodeEncodeError):
+        return False, "INVALID_URL", None, "base_url 地址格式非法，请检查配置"
     except httpx.RequestError as exc:
         code, msg = _classify_request_error(exc, timeout_sec)
         return False, code, None, msg
@@ -963,6 +978,9 @@ async def test_endpoint_connectivity(endpoint_id: str, request: Request) -> dict
                     headers=headers,
                     timeout=timeout_sec,
                 )
+            except (httpx.InvalidURL, UnicodeEncodeError):
+                error_code = "INVALID_URL"
+                message = "base_url 地址格式非法，请检查配置"
             except httpx.RequestError as exc:
                 error_code, message = _classify_request_error(exc, timeout_sec)
             else:

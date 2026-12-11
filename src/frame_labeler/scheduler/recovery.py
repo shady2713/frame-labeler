@@ -1,4 +1,6 @@
+import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,8 +35,10 @@ def _readable_frame(task_dir: Path, file_name: str) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
     try:
-        # Decoding detects truncated JPEG data which can pass a header-only check.
+        # Draft downscale still reads the full JPEG bitstream (catching truncated data)
+        # while avoiding uncompressed 4K RGB allocation during startup reconciliation.
         with Image.open(path) as image:
+            image.draft("L", (1, 1))
             image.load()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return False
@@ -105,13 +109,30 @@ def recover_startup(config: Config, database: Database) -> RecoveryReport:
         else:
             _remove(task_dir)
 
-    missing = [
-        row["frame_id"]
+    candidates = [
+        (int(row["frame_id"]), str(row["task_id"]), str(row["file_name"]))
         for row in retained
         if row["status"] != "CANCELLED"
-        and (
-            not _is_path_component(row["task_id"])
-            or not _readable_frame(config.frames_dir / row["task_id"], row["file_name"])
-        )
     ]
+    missing: list[int] = []
+    if candidates:
+        def _is_missing(item: tuple[int, str, str]) -> int | None:
+            frame_id, task_id, file_name = item
+            if not _is_path_component(task_id) or not _readable_frame(
+                config.frames_dir / task_id, file_name
+            ):
+                return frame_id
+            return None
+
+        if len(candidates) <= 4:
+            for item in candidates:
+                bad_id = _is_missing(item)
+                if bad_id is not None:
+                    missing.append(bad_id)
+        else:
+            max_workers = min(8, os.cpu_count() or 1, len(candidates))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for bad_id in pool.map(_is_missing, candidates):
+                    if bad_id is not None:
+                        missing.append(bad_id)
     return pause_and_reclaim(database, "SERVER_RESTARTED", missing_frame_ids=missing)

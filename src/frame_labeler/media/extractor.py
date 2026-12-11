@@ -8,6 +8,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 from PIL import Image
@@ -43,7 +44,8 @@ def compute_sample_timestamps_ms(duration_ms: int, frame_interval_sec: float) ->
     ):
         raise ValueError("frame_interval_sec must be positive and finite")
     duration_sec = duration_ms / 1000.0
-    count = max(1, math.floor(duration_sec / frame_interval_sec))
+    interval_ms = Decimal(str(frame_interval_sec)) * Decimal(1000)
+    count = max(1, int(Decimal(duration_ms) // interval_ms))
     return [round(duration_sec * (index + 0.5) / count * 1000.0) for index in range(count)]
 
 
@@ -124,10 +126,12 @@ async def extract_frame_to_tmp(
         "-hide_banner",
         "-loglevel",
         "info",
+        "-protocol_whitelist",
+        "file",
         "-ss",
         f"{target_t_sec:.6f}",
         "-i",
-        str(video_path),
+        f"file:{os.fspath(video_path)}",
         "-map",
         f"0:{stream_index}",
         "-frames:v",
@@ -139,6 +143,8 @@ async def extract_frame_to_tmp(
         "showinfo",
         "-map_metadata",
         "-1",
+        "-update",
+        "1",
         "-y",
         str(tmp_jpg_path),
     ]
