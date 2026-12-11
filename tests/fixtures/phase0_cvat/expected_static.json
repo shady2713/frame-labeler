@@ -1,0 +1,14 @@
+{
+  "complete_multi": "56fa009a_101_t120.jpg",
+  "filtered_only": "56fa009a_102_t270.jpg",
+  "unknown_pts": "c82d5e05_103_t120.jpg",
+  "partial_present": "c82d5e05_104_t270.jpg",
+  "exported_categories": {"1": "挖掘机", "2": "塔吊"},
+  "boxes_per_frame": {
+    "56fa009a_101_t120.jpg": 3,
+    "56fa009a_102_t270.jpg": 1,
+    "c82d5e05_103_t120.jpg": 1,
+    "c82d5e05_104_t270.jpg": 1
+  },
+  "split_by_video": {"site_a": "train", "site_b": "val"}
+}

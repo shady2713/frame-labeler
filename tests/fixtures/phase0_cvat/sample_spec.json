@@ -1,0 +1,92 @@
+{
+  "targets": [
+    {"target_id": "excavator", "name": "挖掘机"},
+    {"target_id": "never_hit", "name": "未命中目标"},
+    {"target_id": "tower_crane", "name": "塔吊"}
+  ],
+  "videos": [
+    {
+      "video_id": "site_a",
+      "source_path": "site_a/flight.mp4",
+      "sha256": "56fa009af667b3191840d9e959899c6bb0a7a2674b82793ada88b52d916edf2e"
+    },
+    {
+      "video_id": "site_b",
+      "source_path": "site_b/flight.mp4",
+      "sha256": "c82d5e05a037acfe9f1cfaed715c675da85d393b036e635418381316ff1e3d5e"
+    }
+  ],
+  "frames": [
+    {
+      "frame_id": 101,
+      "video_id": "site_a",
+      "target_t_ms": 120,
+      "actual_pts_ms": 121,
+      "width": 128,
+      "height": 96,
+      "model_nodes": ["synthetic-a"],
+      "parser_versions": ["json_bbox:v1"],
+      "judgments": [
+        {"target_id": "excavator", "view_index": 0, "status": "PRESENT"},
+        {"target_id": "never_hit", "view_index": 0, "status": "ABSENT"},
+        {"target_id": "tower_crane", "view_index": 0, "status": "PRESENT"}
+      ],
+      "boxes": [
+        {"target_id": "excavator", "xywh": [12, 10, 28, 24]},
+        {"target_id": "excavator", "xywh": [0, 65, 23, 31]},
+        {"target_id": "tower_crane", "xywh": [101, 0, 27, 42]}
+      ]
+    },
+    {
+      "frame_id": 102,
+      "video_id": "site_a",
+      "target_t_ms": 270,
+      "actual_pts_ms": 261,
+      "width": 128,
+      "height": 96,
+      "model_nodes": ["synthetic-a"],
+      "parser_versions": ["json_bbox:v1"],
+      "judgments": [
+        {"target_id": "excavator", "view_index": 0, "status": "PRESENT"},
+        {"target_id": "never_hit", "view_index": 0, "status": "ABSENT"},
+        {"target_id": "tower_crane", "view_index": 0, "status": "FILTERED_ONLY", "reason": "TOO_SMALL"}
+      ],
+      "boxes": [{"target_id": "excavator", "xywh": [44.25, 24.5, 33.5, 29.25]}]
+    },
+    {
+      "frame_id": 103,
+      "video_id": "site_b",
+      "target_t_ms": 120,
+      "actual_pts_ms": null,
+      "width": 96,
+      "height": 128,
+      "model_nodes": ["synthetic-b"],
+      "parser_versions": ["wevisone_token:v1"],
+      "judgments": [
+        {"target_id": "excavator", "view_index": 0, "status": "ABSENT"},
+        {"target_id": "never_hit", "view_index": 0, "status": "ABSENT"},
+        {"target_id": "tower_crane", "view_index": 0, "status": "PRESENT"}
+      ],
+      "boxes": [{"target_id": "tower_crane", "xywh": [0, 0, 49, 32]}]
+    },
+    {
+      "frame_id": 104,
+      "video_id": "site_b",
+      "target_t_ms": 270,
+      "actual_pts_ms": 280,
+      "width": 96,
+      "height": 128,
+      "planned_views": 2,
+      "model_nodes": ["synthetic-a", "synthetic-b"],
+      "parser_versions": ["json_bbox:v1", "wevisone_token:v1"],
+      "judgments": [
+        {"target_id": "excavator", "view_index": 0, "status": "PRESENT"},
+        {"target_id": "excavator", "view_index": 1, "status": "UNJUDGED", "reason": "TIMEOUT"},
+        {"target_id": "never_hit", "view_index": 0, "status": "ABSENT"},
+        {"target_id": "tower_crane", "view_index": 0, "status": "ABSENT"},
+        {"target_id": "tower_crane", "view_index": 1, "status": "ABSENT"}
+      ],
+      "boxes": [{"target_id": "excavator", "xywh": [15, 46, 20, 21]}]
+    }
+  ]
+}
