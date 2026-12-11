@@ -164,7 +164,11 @@ async def run_playground(
             tile_overlap=payload.tile_overlap,
             coord_space=payload.coord_space,
             batch_size=payload.batch_size,
-            guardrails=payload.guardrails.model_dump() if payload.guardrails else None,
+            guardrails=(
+                payload.guardrails.model_dump(exclude_unset=True)
+                if payload.guardrails is not None
+                else None
+            ),
             frame_names=payload.frame_names,
         )
     except Exception as exc:

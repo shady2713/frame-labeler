@@ -599,10 +599,15 @@ class BatchDispatcher:
                 self._prune_rate_window(state, now_mono)
                 state.completed_timestamps.append(now_mono)
                 if state.health_epoch == lease.health_epoch:
-                    state.consecutive_failures = 0
-                    state.cooldown_until = None
-                    state.half_open_in_flight = False
-                    state.last_error = None
+                    if state.cooldown_until is not None:
+                        if lease.is_half_open_probe:
+                            state.consecutive_failures = 0
+                            state.cooldown_until = None
+                            state.half_open_in_flight = False
+                            state.last_error = None
+                    else:
+                        state.consecutive_failures = 0
+                        state.last_error = None
                 if view_completed:
                     view_key = (lease.frame_id, lease.tile_index)
                     for other_state in self._health.values():
@@ -787,6 +792,7 @@ class BatchDispatcher:
                                 if cooldown_sec is None
                                 else float(cooldown_sec)
                             )
+                            state.health_epoch += 1
                             state.cooldown_until = self._monotonic() + cd
                             state.half_open_in_flight = False
                             state.owned_views.clear()
@@ -808,6 +814,44 @@ class BatchDispatcher:
             reclaimed_other_count=reclaimed_others,
             triggered_cooldown=triggered_cooldown,
         )
+
+    def reclaim_single_lease(self, lease: BatchLease) -> bool:
+        """CAS-reclaim one RUNNING batch back to PENDING without consuming retry_count."""
+        now = utc_now()
+        try:
+            try:
+                with self.database.write_tx() as conn:
+                    updated = conn.execute(
+                        """
+                        UPDATE frame_batches
+                        SET status = 'PENDING',
+                            lease_version = lease_version + 1,
+                            attempt_id = NULL,
+                            endpoint_id = NULL,
+                            leased_at = NULL,
+                            reclaim_count = reclaim_count + 1,
+                            updated_at = ?
+                        WHERE batch_id = ?
+                          AND lease_version = ?
+                          AND attempt_id = ?
+                          AND status = 'RUNNING'
+                          AND is_active = 1
+                        """,
+                        (now, lease.batch_id, lease.lease_version, lease.attempt_id),
+                    ).rowcount
+                    if updated != 1:
+                        raise _StaleLeaseRollback()
+            except _StaleLeaseRollback:
+                self._clear_half_open_if_matching(lease)
+                return False
+            except BaseException:
+                self._clear_half_open_if_matching(lease)
+                raise
+        finally:
+            self._finish_in_flight(lease)
+
+        self._clear_half_open_if_matching(lease)
+        return True
 
     def reclaim_single_attempt_timeout(
         self,
@@ -882,6 +926,7 @@ class BatchDispatcher:
                 state = self.get_health_state(lease.endpoint_id)
                 if state.health_epoch == lease.health_epoch:
                     cd = self.default_cooldown_sec if cooldown_sec is None else float(cooldown_sec)
+                    state.health_epoch += 1
                     state.failed_count += 1
                     state.consecutive_failures += 1
                     state.cooldown_until = self._monotonic() + cd
@@ -927,6 +972,7 @@ class BatchDispatcher:
                 ):
                     return 0
                 cd = self.default_cooldown_sec if cooldown_sec is None else float(cooldown_sec)
+                state.health_epoch += 1
                 state.cooldown_until = self._monotonic() + cd
                 state.half_open_in_flight = False
                 state.owned_views.clear()

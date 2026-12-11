@@ -11,7 +11,7 @@ import re
 import shutil
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 from zipfile import BadZipFile
@@ -300,6 +300,40 @@ def write_metadata(pack_dir: Path, plan: ExportPlan) -> str:
             sorted({ver for item in plan.frames for ver in item.frame.parser_versions})
         )
     )
+
+    if plan.frozen_params:
+        fp = plan.frozen_params
+        lines.append("冻结推理与过滤参数:")
+        if "frame_interval_sec" in fp:
+            lines.append(f"  抽帧间隔(frame_interval_sec): {fp['frame_interval_sec']}s")
+        if "tile_mode" in fp:
+            overlap_str = (
+                f", tile_overlap={fp['tile_overlap']}" if "tile_overlap" in fp else ""
+            )
+            lines.append(f"  切片模式(tile_mode): {fp['tile_mode']}{overlap_str}")
+        if "batch_size" in fp:
+            lines.append(f"  单批目标数(batch_size): {fp['batch_size']}")
+        if "coord_space" in fp:
+            lines.append(f"  坐标空间(coord_space): {fp['coord_space']}")
+        if "max_retries" in fp or "endpoint_cooldown_sec" in fp:
+            retry_parts: list[str] = []
+            if "max_retries" in fp:
+                retry_parts.append(f"max_retries={fp['max_retries']}")
+            if "endpoint_cooldown_sec" in fp:
+                retry_parts.append(f"endpoint_cooldown_sec={fp['endpoint_cooldown_sec']}s")
+            lines.append("  调度重试与冷却: " + ", ".join(retry_parts))
+        raw_blank = fp.get("blank_filter")
+        if isinstance(raw_blank, Mapping) and raw_blank:
+            blank_parts = [f"{k}={v}" for k, v in raw_blank.items()]
+            lines.append("  坏帧过滤(blank_filter): " + ", ".join(blank_parts))
+        raw_dedup = fp.get("dedup")
+        if isinstance(raw_dedup, Mapping) and raw_dedup:
+            dedup_parts = [f"{k}={v}" for k, v in raw_dedup.items()]
+            lines.append("  帧去重(dedup): " + ", ".join(dedup_parts))
+        raw_gr = fp.get("guardrails")
+        if isinstance(raw_gr, Mapping) and raw_gr:
+            gr_parts = [f"{k}={v}" for k, v in raw_gr.items()]
+            lines.append("  检测框护栏与 NMS(guardrails): " + ", ".join(gr_parts))
 
     readme_text = "\n".join(lines) + "\n"
     write_text_fsync(pack_dir / "README.txt", readme_text)

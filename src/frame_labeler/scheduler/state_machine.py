@@ -10,6 +10,7 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,18 @@ class LowDiskSpaceError(RuntimeError):
 
 class InvalidTaskConfigError(ValueError):
     error_code = "BAD_REQUEST"
+
+
+class ServiceShuttingDownError(RuntimeError):
+    error_code = "SERVICE_UNAVAILABLE"
+
+
+@dataclass(frozen=True)
+class FrameCleanupResult:
+    task_id: str
+    cleanup_status: str
+    remaining_path: str | None = None
+    error: str | None = None
 
 
 class TaskStateMachine:
@@ -842,6 +855,71 @@ class TaskStateMachine:
         assert summary is not None
         return summary, rerun_count
 
+    def cleanup_task_frames_dir(self, task_id: str) -> FrameCleanupResult:
+        """Remove frames/<task_id> safely while reporting any residual path or I/O failure."""
+        if not _safe_path_component(task_id):
+            return FrameCleanupResult(
+                task_id=task_id,
+                cleanup_status="FAILED",
+                remaining_path=None,
+                error="非法的任务目录名称",
+            )
+
+        frames_root = self.config.frames_dir
+        if frames_root.is_symlink():
+            return FrameCleanupResult(
+                task_id=task_id,
+                cleanup_status="FAILED",
+                remaining_path=str(frames_root / task_id),
+                error="帧根目录为符号链接，拒绝执行清理",
+            )
+
+        task_frames_dir = frames_root / task_id
+        if task_frames_dir.is_symlink():
+            return FrameCleanupResult(
+                task_id=task_id,
+                cleanup_status="FAILED",
+                remaining_path=str(task_frames_dir),
+                error="任务帧目录为符号链接，已跳过删除以保护外部目标",
+            )
+        if not task_frames_dir.exists():
+            return FrameCleanupResult(task_id=task_id, cleanup_status="CLEANED")
+
+        resolved_root = frames_root.resolve()
+        resolved_dir = task_frames_dir.resolve()
+        if (
+            os.path.commonpath([str(resolved_dir), str(resolved_root)]) != str(resolved_root)
+            or resolved_dir == resolved_root
+        ):
+            return FrameCleanupResult(
+                task_id=task_id,
+                cleanup_status="FAILED",
+                remaining_path=str(task_frames_dir),
+                error="任务帧目录超出允许边界，拒绝执行清理",
+            )
+
+        errors: list[str] = []
+
+        def _record_error(_func: Any, path: str, exc_info: Any) -> None:
+            exc = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else exc_info
+            errors.append(f"{path}: {exc}")
+
+        try:
+            shutil.rmtree(task_frames_dir, onerror=_record_error)
+        except OSError as exc:
+            errors.append(f"{task_frames_dir}: {exc}")
+
+        if task_frames_dir.exists() or errors:
+            err_msg = "; ".join(errors[:5]) if errors else "物理帧目录清理后仍有残留"
+            return FrameCleanupResult(
+                task_id=task_id,
+                cleanup_status="FAILED",
+                remaining_path=str(task_frames_dir),
+                error=err_msg,
+            )
+
+        return FrameCleanupResult(task_id=task_id, cleanup_status="CLEANED")
+
     def delete_task(
         self,
         task_id: str,
@@ -849,7 +927,7 @@ class TaskStateMachine:
         active_exports: Mapping[str, int] | None = None,
         active_exports_lock: threading.Lock | None = None,
         has_active_runner: Callable[[str], bool] | None = None,
-    ) -> None:
+    ) -> FrameCleanupResult:
         if not _safe_path_component(task_id):
             raise TaskNotFoundError(f"任务不存在: {task_id}")
 
@@ -875,15 +953,4 @@ class TaskStateMachine:
                     raise TaskConflictError("运行中的任务无法删除，请先暂停或取消")
                 conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
 
-        frames_root = self.config.frames_dir
-        if _safe_path_component(task_id) and not frames_root.is_symlink():
-            task_frames_dir = frames_root / task_id
-            if task_frames_dir.exists() and not task_frames_dir.is_symlink():
-                resolved_root = frames_root.resolve()
-                resolved_dir = task_frames_dir.resolve()
-                if (
-                    os.path.commonpath([str(resolved_dir), str(resolved_root)])
-                    == str(resolved_root)
-                    and resolved_dir != resolved_root
-                ):
-                    shutil.rmtree(task_frames_dir, ignore_errors=True)
+        return self.cleanup_task_frames_dir(task_id)

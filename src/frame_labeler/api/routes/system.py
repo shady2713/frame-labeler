@@ -1,21 +1,93 @@
+import asyncio
 import errno
 import json
 import os
 import shutil
 import sqlite3
+import threading
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from frame_labeler import SERVICE_NAME, __version__
-from frame_labeler.config import BYTES_PER_GB, DEFAULT_MIN_FREE_DISK_GB
+from frame_labeler.config import BYTES_PER_GB, DEFAULT_MIN_FREE_DISK_GB, utc_now
 from frame_labeler.db.connection import Database
 from frame_labeler.scheduler.recovery import pause_and_reclaim
 
 router = APIRouter(prefix="/api")
+_STATE_INIT_LOCK = threading.Lock()
+
+
+def get_pending_frame_cleanups(state: Any) -> tuple[dict[str, dict[str, Any]], threading.Lock]:
+    with _STATE_INIT_LOCK:
+        pending = getattr(state, "pending_frame_cleanups", None)
+        if pending is None:
+            pending = {}
+            state.pending_frame_cleanups = pending
+        lock = getattr(state, "pending_frame_cleanups_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            state.pending_frame_cleanups_lock = lock
+    return pending, lock
+
+
+def record_pending_frame_cleanup(
+    state: Any,
+    *,
+    task_id: str,
+    remaining_path: str | None,
+    error: str | None,
+) -> dict[str, Any]:
+    pending, lock = get_pending_frame_cleanups(state)
+    entry = {
+        "task_id": task_id,
+        "cleanup_status": "FAILED",
+        "remaining_path": remaining_path,
+        "error": error,
+        "failed_at": utc_now(),
+    }
+    with lock:
+        pending[task_id] = entry
+    return dict(entry)
+
+
+def clear_pending_frame_cleanup(state: Any, task_id: str) -> None:
+    pending, lock = get_pending_frame_cleanups(state)
+    with lock:
+        pending.pop(task_id, None)
+
+
+def list_pending_frame_cleanups(state: Any) -> list[dict[str, Any]]:
+    pending, lock = get_pending_frame_cleanups(state)
+    with lock:
+        return [dict(pending[tid]) for tid in sorted(pending)]
+
+
+def _get_shutdown_async_lock(state: Any) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _STATE_INIT_LOCK:
+        lock = getattr(state, "_shutdown_async_lock", None)
+        lock_loop = getattr(state, "_shutdown_async_lock_loop", None)
+        if lock is None or lock_loop is not loop:
+            lock = asyncio.Lock()
+            state._shutdown_async_lock = lock
+            state._shutdown_async_lock_loop = loop
+        return lock
+
+
+def _health_payload() -> dict[str, Any]:
+    return {"service": SERVICE_NAME, "version": __version__, "pid": os.getpid()}
+
+
+def _is_shutting_down(state: Any) -> bool:
+    return bool(
+        getattr(state, "shutdown_requested", False)
+        or getattr(state, "shutdown_in_progress", False)
+    )
 
 
 def is_disk_full(error: Exception) -> bool:
@@ -29,9 +101,12 @@ def is_disk_full(error: Exception) -> bool:
     return False
 
 
-@router.get("/health")
-def health() -> dict:
-    return {"service": SERVICE_NAME, "version": __version__, "pid": os.getpid()}
+@router.get("/health", response_model=None)
+def health(request: Request) -> dict[str, Any] | JSONResponse:
+    payload = _health_payload()
+    if _is_shutting_down(request.app.state):
+        return JSONResponse({**payload, "status": "shutting_down"}, status_code=503)
+    return payload
 
 
 def _database_status(database: Database) -> dict:
@@ -145,15 +220,79 @@ def system_status(request: Request) -> dict:
     full = state.enospc or free_bytes == 0
     low = threshold_gb is not None and free_bytes < threshold_gb * BYTES_PER_GB
     return {
-        **health(),
-        "status": "shutting_down" if state.shutdown_requested else "running",
+        **_health_payload(),
+        "status": "shutting_down" if _is_shutting_down(state) else "running",
         "host": config.host,
         "port": config.port,
         "data_dir": str(config.data_dir),
         "disk_free_bytes": free_bytes,
         "disk_free_gb": free_bytes / BYTES_PER_GB,
         "disk_warning": "ENOSPC" if full else "LOW_DISK_SPACE" if low else None,
+        "pending_frame_cleanups": list_pending_frame_cleanups(state),
         **details,
+    }
+
+
+@router.post("/system/cleanup-pending")
+def cleanup_pending_frames(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    engine = getattr(state, "task_engine", None)
+    if engine is None:
+        raise HTTPException(503, "任务引擎未初始化")
+
+    pending, lock = get_pending_frame_cleanups(state)
+    with lock:
+        task_ids = sorted(pending)
+
+    active_exports = getattr(state, "active_exports", None) or {}
+    active_exports_lock = getattr(state, "active_exports_lock", None)
+
+    cleaned: list[str] = []
+    failed: list[dict[str, Any]] = []
+    for task_id in task_ids:
+        if active_exports_lock is not None:
+            with active_exports_lock:
+                export_busy = int(active_exports.get(task_id, 0)) > 0
+        else:
+            export_busy = int(active_exports.get(task_id, 0)) > 0
+        if export_busy:
+            failed.append(
+                record_pending_frame_cleanup(
+                    state,
+                    task_id=task_id,
+                    remaining_path=str(state.config.frames_dir / task_id),
+                    error="该任务正在导出快照中，暂无法清理物理帧目录",
+                )
+            )
+            continue
+
+        with state.database.read_snapshot() as conn:
+            still_exists = (
+                conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+                is not None
+            )
+        if still_exists:
+            clear_pending_frame_cleanup(state, task_id)
+            continue
+
+        result = engine.state_machine.cleanup_task_frames_dir(task_id)
+        if result.cleanup_status == "CLEANED":
+            clear_pending_frame_cleanup(state, task_id)
+            cleaned.append(task_id)
+        else:
+            failed.append(
+                record_pending_frame_cleanup(
+                    state,
+                    task_id=task_id,
+                    remaining_path=result.remaining_path,
+                    error=result.error,
+                )
+            )
+
+    return {
+        "cleaned": cleaned,
+        "failed": failed,
+        "pending_frame_cleanups": list_pending_frame_cleanups(state),
     }
 
 
@@ -166,24 +305,39 @@ async def shutdown(request: Request, background: BackgroundTasks) -> dict:
     if state.shutdown_requested:
         return {"status": "shutting_down"}
 
-    with state.shutdown_lock:
+    async with _get_shutdown_async_lock(state):
         if state.shutdown_requested:
             return {"status": "shutting_down"}
-        report = pause_and_reclaim(state.database, "SERVER_SHUTDOWN")
 
-    engine = getattr(state, "task_engine", None)
-    if engine is not None:
-        await engine.stop_active_runner()
+        state.shutdown_in_progress = True
 
-    with state.shutdown_lock:
-        if state.shutdown_requested:
-            return {"status": "shutting_down"}
-        try:
-            state.database.checkpoint()
-        except sqlite3.OperationalError as error:
-            if is_disk_full(error):
-                raise
-            raise HTTPException(503, "WAL 检查点未完成，请稍后重试") from error
-        state.shutdown_requested = True
-        background.add_task(state.request_shutdown)
-    return {"status": "shutting_down", **asdict(report)}
+        def _pause_under_lock():
+            with state.shutdown_lock:
+                return pause_and_reclaim(state.database, "SERVER_SHUTDOWN")
+
+        engine = getattr(state, "task_engine", None)
+        if engine is not None and hasattr(engine, "begin_shutdown"):
+            report = await engine.begin_shutdown(pause_fn=_pause_under_lock)
+        else:
+            report = _pause_under_lock()
+            if engine is not None:
+                await engine.stop_active_runner()
+
+        with state.shutdown_lock:
+            if state.shutdown_requested:
+                return {"status": "shutting_down"}
+            try:
+                state.database.checkpoint()
+            except sqlite3.OperationalError as error:
+                if is_disk_full(error):
+                    raise
+                raise HTTPException(
+                    503,
+                    "WAL 检查点未完成，请稍后重试"
+                    f"（活动任务已暂停 {report.paused_tasks} 个，"
+                    f"已回收租约 {report.reclaimed_batches} 个；"
+                    "停服保护已生效，禁止启动或继续任务）",
+                ) from error
+            state.shutdown_requested = True
+            background.add_task(state.request_shutdown)
+        return {"status": "shutting_down", **asdict(report)}

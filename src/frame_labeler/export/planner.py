@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import math
 import os
 import re
@@ -14,7 +15,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -47,6 +48,7 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 XYWH = tuple[float, float, float, float]
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 
 class ExportMode(str, Enum):
@@ -110,8 +112,8 @@ class ExportFrameInput:
     width: int
     height: int
     image_path: Path
-    judgments: tuple[ExportJudgment, ...]
-    boxes: tuple[ExportBox, ...]
+    judgments: tuple[ExportJudgment, ...] = ()
+    boxes: tuple[ExportBox, ...] = ()
     planned_views: int = 1
     deleted_by_user: bool = False
     model_nodes: tuple[str, ...] = ()
@@ -165,6 +167,7 @@ class ExportPlan:
     omitted_targets: tuple[ExportTarget, ...]
     frames: tuple[ExportFrame, ...]
     deleted_frame_count: int
+    frozen_params: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def subsets(self) -> tuple[str, ...]:
@@ -185,6 +188,8 @@ class ExportResult:
     export_dir: Path
     manifest: dict[str, Any]
     readme_text: str
+    durability_confirmed: bool = True
+    durability_warning: str | None = None
 
 
 def require_contract(condition: bool, message: str) -> None:
@@ -426,6 +431,62 @@ def _resolve_selected_targets(
     return selected
 
 
+def _extract_frozen_task_params(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract non-secret frozen task processing parameters via strict allowlist."""
+    params: dict[str, Any] = {}
+    for key in (
+        "frame_interval_sec",
+        "tile_mode",
+        "tile_overlap",
+        "batch_size",
+        "coord_space",
+        "max_retries",
+        "endpoint_cooldown_sec",
+    ):
+        if key in snapshot and snapshot[key] is not None:
+            params[key] = snapshot[key]
+
+    raw_blank = snapshot.get("blank_filter")
+    if isinstance(raw_blank, Mapping):
+        blank_allow = (
+            "enabled",
+            "preset",
+            "solid_std_max",
+            "solid_range_max",
+            "solid_block_std_max",
+            "black_mean_max",
+            "black_std_max",
+            "white_mean_min",
+            "white_std_max",
+            "version",
+        )
+        blank_out = {k: raw_blank[k] for k in blank_allow if k in raw_blank}
+        if blank_out:
+            params["blank_filter"] = blank_out
+
+    raw_dedup = snapshot.get("dedup")
+    if isinstance(raw_dedup, Mapping):
+        dedup_allow = ("enabled", "scope", "preset", "max_hamming", "version")
+        dedup_out = {k: raw_dedup[k] for k in dedup_allow if k in raw_dedup}
+        if dedup_out:
+            params["dedup"] = dedup_out
+
+    raw_guardrails = snapshot.get("guardrails")
+    if isinstance(raw_guardrails, Mapping):
+        gr_allow = (
+            "min_box_px",
+            "max_box_coverage",
+            "full_frame_coverage",
+            "full_tile_coverage",
+            "nms_iou",
+        )
+        gr_out = {k: raw_guardrails[k] for k in gr_allow if k in raw_guardrails}
+        if gr_out:
+            params["guardrails"] = gr_out
+
+    return params
+
+
 def _build_endpoint_lookup(
     conn: sqlite3.Connection, snapshot: Mapping[str, Any]
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -556,8 +617,10 @@ def build_export_plan_from_snapshot(
 
         placeholders = ",".join("?" for _ in page_frame_ids)
 
-        # Fetch active batches strictly via is_active = 1 for provenance (nodes/parsers).
-        batch_rows = conn.execute(
+        # Stream active batches strictly via is_active = 1 for provenance (nodes/parsers).
+        nodes_by_frame: dict[int, set[str]] = {}
+        parsers_by_frame: dict[int, set[str]] = {}
+        batch_cursor = conn.execute(
             f"""
             SELECT frame_id, endpoint_id, actual_model, actual_parser_profile, status
             FROM frame_batches
@@ -567,53 +630,34 @@ def build_export_plan_from_snapshot(
             ORDER BY frame_id ASC, tile_index ASC, batch_index ASC
             """,
             (task_id, *page_frame_ids),
-        ).fetchall()
-        nodes_by_frame: dict[int, set[str]] = {}
-        parsers_by_frame: dict[int, set[str]] = {}
-        for brow in batch_rows:
-            fid = int(brow["frame_id"])
-            ep_id = str(brow["endpoint_id"]) if brow["endpoint_id"] is not None else None
-            actual_model = str(brow["actual_model"]) if brow["actual_model"] else None
-            actual_parser = (
-                str(brow["actual_parser_profile"]) if brow["actual_parser_profile"] else None
-            )
-            if ep_id is not None:
-                nodes_by_frame.setdefault(fid, set()).add(endpoint_names.get(ep_id, ep_id))
-            elif actual_model is not None:
-                nodes_by_frame.setdefault(fid, set()).add(actual_model)
-            if actual_parser is not None:
-                parsers_by_frame.setdefault(fid, set()).add(actual_parser)
-            elif ep_id is not None and brow["status"] == "SUCCEEDED" and ep_id in endpoint_parsers:
-                parsers_by_frame.setdefault(fid, set()).add(endpoint_parsers[ep_id])
-
-        # Fetch judgments STRICTLY joined with active frame_batches (fb.is_active = 1).
-        judgment_rows = conn.execute(
-            f"""
-            SELECT j.frame_id, j.tile_index, j.target_id, j.status, j.reason
-            FROM target_view_judgments j
-            JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
-            WHERE j.task_id = ?
-              AND j.frame_id IN ({placeholders})
-            ORDER BY j.frame_id ASC, j.target_id ASC, j.tile_index ASC
-            """,
-            (task_id, *page_frame_ids),
-        ).fetchall()
-        judgments_by_frame: dict[int, list[ExportJudgment]] = {}
-        for jrow in judgment_rows:
-            fid = int(jrow["frame_id"])
-            tid = str(jrow["target_id"])
-            if tid not in selected_id_set:
-                continue
-            judgments_by_frame.setdefault(fid, []).append(
-                _adapt_db_judgment(
-                    tid, int(jrow["tile_index"]), str(jrow["status"]), jrow["reason"]
+        )
+        try:
+            for brow in batch_cursor:
+                fid = int(brow["frame_id"])
+                ep_id = str(brow["endpoint_id"]) if brow["endpoint_id"] is not None else None
+                actual_model = str(brow["actual_model"]) if brow["actual_model"] else None
+                actual_parser = (
+                    str(brow["actual_parser_profile"]) if brow["actual_parser_profile"] else None
                 )
-            )
+                if ep_id is not None:
+                    nodes_by_frame.setdefault(fid, set()).add(endpoint_names.get(ep_id, ep_id))
+                elif actual_model is not None:
+                    nodes_by_frame.setdefault(fid, set()).add(actual_model)
+                if actual_parser is not None:
+                    parsers_by_frame.setdefault(fid, set()).add(actual_parser)
+                elif (
+                    ep_id is not None
+                    and brow["status"] == "SUCCEEDED"
+                    and ep_id in endpoint_parsers
+                ):
+                    parsers_by_frame.setdefault(fid, set()).add(endpoint_parsers[ep_id])
+        finally:
+            batch_cursor.close()
 
-        # Fetch valid non-suppressed detections STRICTLY joined with active batches.
+        # Stream valid non-suppressed detections STRICTLY joined with active batches.
         boxes_by_frame: dict[int, list[ExportBox]] = {}
         if task_mode == "DETECTION":
-            det_rows = conn.execute(
+            det_cursor = conn.execute(
                 f"""
                 SELECT d.frame_id, d.target_id, d.x, d.y, d.w, d.h
                 FROM detections d
@@ -625,99 +669,141 @@ def build_export_plan_from_snapshot(
                 ORDER BY d.frame_id ASC, d.detection_id ASC
                 """,
                 (task_id, *page_frame_ids),
-            ).fetchall()
-            for drow in det_rows:
-                tid = str(drow["target_id"])
-                if tid not in selected_id_set:
-                    continue
-                boxes_by_frame.setdefault(int(drow["frame_id"]), []).append(
-                    ExportBox(
-                        target_id=tid,
-                        xywh=(
-                            float(drow["x"]),
-                            float(drow["y"]),
-                            float(drow["w"]),
-                            float(drow["h"]),
-                        ),
+            )
+            try:
+                for drow in det_cursor:
+                    tid = str(drow["target_id"])
+                    if tid not in selected_id_set:
+                        continue
+                    boxes_by_frame.setdefault(int(drow["frame_id"]), []).append(
+                        ExportBox(
+                            target_id=tid,
+                            xywh=(
+                                float(drow["x"]),
+                                float(drow["y"]),
+                                float(drow["w"]),
+                                float(drow["h"]),
+                            ),
+                        )
                     )
+            finally:
+                det_cursor.close()
+
+        # Stream judgments in lockstep by frame_id and aggregate per frame without retaining
+        # raw per-view ExportJudgment grids across frames/pages.
+        judgment_cursor = conn.execute(
+            f"""
+            SELECT j.frame_id, j.tile_index, j.target_id, j.status, j.reason
+            FROM target_view_judgments j
+            JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+            WHERE j.task_id = ?
+              AND j.frame_id IN ({placeholders})
+            ORDER BY j.frame_id ASC, j.target_id ASC, j.tile_index ASC
+            """,
+            (task_id, *page_frame_ids),
+        )
+        try:
+            next_jrow = judgment_cursor.fetchone()
+            for frow in frame_rows:
+                fid = int(frow["frame_id"])
+                frame_judgments: list[ExportJudgment] = []
+                while next_jrow is not None and int(next_jrow["frame_id"]) < fid:
+                    next_jrow = judgment_cursor.fetchone()
+                while next_jrow is not None and int(next_jrow["frame_id"]) == fid:
+                    tid = str(next_jrow["target_id"])
+                    if tid in selected_id_set:
+                        frame_judgments.append(
+                            _adapt_db_judgment(
+                                tid,
+                                int(next_jrow["tile_index"]),
+                                str(next_jrow["status"]),
+                                next_jrow["reason"],
+                            )
+                        )
+                    next_jrow = judgment_cursor.fetchone()
+
+                labels, gaps = resolve_frame_judgments(
+                    frame_judgments,
+                    planned_views,
+                    selected_ids,
+                    context=f"frame {fid}",
                 )
+                frame_judgments.clear()
 
-        for frow in frame_rows:
-            fid = int(frow["frame_id"])
-            frame_judgments = tuple(judgments_by_frame.get(fid, ()))
-            labels, gaps = resolve_frame_judgments(
-                frame_judgments,
-                planned_views,
-                selected_ids,
-                context=f"frame {fid}",
-            )
-            hits = {tid for tid, value in labels.items() if value == "1"}
-            if not hits:
-                continue
-            if options.mode == ExportMode.STRICT_COMPLETE and gaps:
-                continue
+                frame_boxes_raw = boxes_by_frame.pop(fid, ())
+                frame_nodes = nodes_by_frame.pop(fid, ())
+                frame_parsers = parsers_by_frame.pop(fid, ())
 
-            video_id = str(frow["video_id"])
-            video = videos_by_id.get(video_id)
-            require_contract(
-                video is not None and bool(video.source_path) and bool(video.video_id),
-                f"frame {fid} has missing video metadata for {video_id!r}",
-            )
-            assert video is not None
+                hits = {tid for tid, value in labels.items() if value == "1"}
+                if not hits:
+                    continue
+                if options.mode == ExportMode.STRICT_COMPLETE and gaps:
+                    continue
 
-            target_t_ms = int(frow["target_t_ms"])
-            canonical_name = frame_file_name(video.sha256, fid, target_t_ms)
-            db_file_name = str(frow["file_name"])
-            require_contract(
-                safe_path_component(db_file_name) and db_file_name == canonical_name,
-                f"frame {fid} file_name {db_file_name!r} differs from canonical {canonical_name!r}",
-            )
-
-            width = frow["width"]
-            height = frow["height"]
-            actual_pts_ms = frow["actual_pts_ms"]
-            require_contract(
-                is_valid_int(width, 1)
-                and is_valid_int(height, 1)
-                and (actual_pts_ms is None or type(actual_pts_ms) is int),
-                f"{canonical_name} has invalid dimensions or PTS",
-            )
-
-            image_path = task_frames_dir / canonical_name
-            require_contract(
-                not image_path.is_symlink()
-                and image_path.is_file()
-                and os.path.commonpath([str(image_path.resolve()), str(task_frames_dir)])
-                == str(task_frames_dir),
-                f"保留帧物理文件缺失或不可读: {canonical_name}",
-            )
-
-            frame_boxes = tuple(boxes_by_frame.get(fid, ()))
-            if task_mode == "DETECTION":
-                for box in frame_boxes:
-                    validate_box(box.xywh, (width, height), canonical_name)
+                video_id = str(frow["video_id"])
+                video = videos_by_id.get(video_id)
                 require_contract(
-                    {box.target_id for box in frame_boxes} == hits,
-                    f"{canonical_name} must have legal active boxes for its PRESENT targets",
+                    video is not None and bool(video.source_path) and bool(video.video_id),
+                    f"frame {fid} has missing video metadata for {video_id!r}",
+                )
+                assert video is not None
+
+                target_t_ms = int(frow["target_t_ms"])
+                canonical_name = frame_file_name(video.sha256, fid, target_t_ms)
+                db_file_name = str(frow["file_name"])
+                require_contract(
+                    safe_path_component(db_file_name) and db_file_name == canonical_name,
+                    f"frame {fid} file_name {db_file_name!r} differs from canonical "
+                    f"{canonical_name!r}",
                 )
 
-            frame_input = ExportFrameInput(
-                frame_id=fid,
-                video_id=video_id,
-                target_t_ms=target_t_ms,
-                actual_pts_ms=actual_pts_ms,
-                width=width,
-                height=height,
-                image_path=image_path,
-                judgments=frame_judgments,
-                boxes=frame_boxes,
-                planned_views=planned_views,
-                deleted_by_user=False,
-                model_nodes=tuple(sorted(nodes_by_frame.get(fid, ()))),
-                parser_versions=tuple(sorted(parsers_by_frame.get(fid, ()))),
-            )
-            hit_ids.update(hits)
-            eligible.append((frame_input, video, canonical_name, labels, gaps))
+                width = frow["width"]
+                height = frow["height"]
+                actual_pts_ms = frow["actual_pts_ms"]
+                require_contract(
+                    is_valid_int(width, 1)
+                    and is_valid_int(height, 1)
+                    and (actual_pts_ms is None or type(actual_pts_ms) is int),
+                    f"{canonical_name} has invalid dimensions or PTS",
+                )
+
+                image_path = task_frames_dir / canonical_name
+                require_contract(
+                    not image_path.is_symlink()
+                    and image_path.is_file()
+                    and os.path.commonpath([str(image_path.resolve()), str(task_frames_dir)])
+                    == str(task_frames_dir),
+                    f"保留帧物理文件缺失或不可读: {canonical_name}",
+                )
+
+                frame_boxes = tuple(frame_boxes_raw)
+                if task_mode == "DETECTION":
+                    for box in frame_boxes:
+                        validate_box(box.xywh, (width, height), canonical_name)
+                    require_contract(
+                        {box.target_id for box in frame_boxes} == hits,
+                        f"{canonical_name} must have legal active boxes for its PRESENT targets",
+                    )
+
+                frame_input = ExportFrameInput(
+                    frame_id=fid,
+                    video_id=video_id,
+                    target_t_ms=target_t_ms,
+                    actual_pts_ms=actual_pts_ms,
+                    width=width,
+                    height=height,
+                    image_path=image_path,
+                    judgments=(),
+                    boxes=frame_boxes,
+                    planned_views=planned_views,
+                    deleted_by_user=False,
+                    model_nodes=tuple(sorted(frame_nodes)),
+                    parser_versions=tuple(sorted(frame_parsers)),
+                )
+                hit_ids.update(hits)
+                eligible.append((frame_input, video, canonical_name, labels, gaps))
+        finally:
+            judgment_cursor.close()
 
     exported_targets = tuple(
         target
@@ -749,6 +835,7 @@ def build_export_plan_from_snapshot(
         omitted_targets=omitted_targets,
         frames=export_frames,
         deleted_frame_count=deleted_frame_count,
+        frozen_params=_extract_frozen_task_params(snapshot),
     )
 
 
@@ -876,6 +963,8 @@ def run_task_export(
         final_dir = exports_dir / export_id
 
         published = False
+        durability_confirmed = True
+        durability_warning: str | None = None
         try:
             staging_dir.mkdir(mode=0o755, parents=False, exist_ok=False)
 
@@ -913,7 +1002,19 @@ def run_task_export(
 
             os.replace(staging_dir, final_dir)
             published = True
-            _fsync_directory(exports_dir)
+            try:
+                _fsync_directory(exports_dir)
+            except OSError as exc:
+                durability_confirmed = False
+                durability_warning = (
+                    f"导出目录已发布，但父目录持久化同步失败（durability 未确认）: {exc}"
+                )
+                logger.warning(
+                    "Export %s published at %s but parent directory fsync failed: %s",
+                    export_id,
+                    final_dir,
+                    exc,
+                )
         finally:
             if not published:
                 _cleanup_staging_dir(staging_dir)
@@ -925,6 +1026,8 @@ def run_task_export(
         export_dir=final_dir,
         manifest=manifest,
         readme_text=readme_text,
+        durability_confirmed=durability_confirmed,
+        durability_warning=durability_warning,
     )
 
 

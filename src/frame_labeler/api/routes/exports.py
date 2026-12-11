@@ -104,7 +104,17 @@ async def create_task_export(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return {**result.manifest, "readme_text": result.readme_text}
+    return {
+        **result.manifest,
+        "readme_text": result.readme_text,
+        "publish_status": (
+            "PUBLISHED"
+            if result.durability_confirmed
+            else "PUBLISHED_UNCONFIRMED_DURABILITY"
+        ),
+        "durability_confirmed": result.durability_confirmed,
+        "durability_warning": result.durability_warning,
+    }
 
 
 @router.get("/{task_id}/exports")
