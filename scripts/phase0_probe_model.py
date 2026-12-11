@@ -21,9 +21,7 @@ from urllib.parse import quote, quote_plus
 import httpx
 from PIL import Image, ImageStat
 
-FIXTURE_MANIFEST = (
-    Path(__file__).resolve().parents[1] / "tests/fixtures/phase0_model/manifest.json"
-)
+FIXTURE_MANIFEST = Path(__file__).resolve().parents[1] / "tests/fixtures/phase0_model/manifest.json"
 GRID_SIZES = {"FULL": 1, "GRID_2X2": 2, "GRID_3X3": 3}
 PROFILES = ("wevisone_token", "json_bbox", "json_cls")
 TOKEN_TARGET = "<|object_ref_start|>{target}<|object_ref_end|>"
@@ -109,9 +107,17 @@ def load_manifest(path: Path) -> tuple[str, tuple[str, ...], list[Frame]]:
         if not isinstance(entry, dict):
             raise TypeError("invalid manifest frame")
         frame_id, filename = entry.get("id"), entry.get("file")
-        expected_blank, expected_targets = entry.get("expected_blank"), entry.get("expected_targets")
+        expected_blank, expected_targets = (
+            entry.get("expected_blank"),
+            entry.get("expected_targets"),
+        )
         tags = entry.get("tags", [])
-        if not isinstance(frame_id, str) or not frame_id or not isinstance(filename, str) or not filename:
+        if (
+            not isinstance(frame_id, str)
+            or not frame_id
+            or not isinstance(filename, str)
+            or not filename
+        ):
             raise ValueError("invalid manifest frame id or file")
         if expected_blank is not None and type(expected_blank) is not bool:
             raise ValueError("invalid manifest expected_blank")
@@ -124,7 +130,9 @@ def load_manifest(path: Path) -> tuple[str, tuple[str, ...], list[Frame]]:
             raise ValueError("invalid manifest tags")
         frames.append(
             Frame(
-                frame_id, path.parent / filename, expected_blank,
+                frame_id,
+                path.parent / filename,
+                expected_blank,
                 None if expected_targets is None else tuple(dict.fromkeys(expected_targets)),
                 tuple(tags),
             )
@@ -161,10 +169,14 @@ def blank_metrics(image: Image.Image) -> dict:
     max_block_std = 0.0
     for row in range(rows):
         for column in range(columns):
-            block = gray.crop((
-                column * gray.width // columns, row * gray.height // rows,
-                (column + 1) * gray.width // columns, (row + 1) * gray.height // rows,
-            ))
+            block = gray.crop(
+                (
+                    column * gray.width // columns,
+                    row * gray.height // rows,
+                    (column + 1) * gray.width // columns,
+                    (row + 1) * gray.height // rows,
+                )
+            )
             max_block_std = max(max_block_std, ImageStat.Stat(block).stddev[0])
     return {
         "size": list(gray.size),
@@ -199,16 +211,18 @@ def prepare_frames(frames: list[Frame], limits: BlankThresholds) -> tuple[list, 
             image = opened.convert("RGB")
         metrics = blank_metrics(image)
         reasons = blank_reasons(metrics, limits)
-        comparison.append({
-            "frame_id": frame.frame_id,
-            "file": frame.path.name,
-            "tags": frame.tags,
-            "expected_blank": frame.expected_blank,
-            "filter_off": "RETAINED",
-            "filter_on": "SKIPPED_BLANK" if reasons else "RETAINED",
-            "reasons": reasons,
-            "metrics": metrics,
-        })
+        comparison.append(
+            {
+                "frame_id": frame.frame_id,
+                "file": frame.path.name,
+                "tags": frame.tags,
+                "expected_blank": frame.expected_blank,
+                "filter_off": "RETAINED",
+                "filter_on": "SKIPPED_BLANK" if reasons else "RETAINED",
+                "reasons": reasons,
+                "metrics": metrics,
+            }
+        )
         prepared.append((frame, image, bool(reasons)))
 
     cohorts = {}
@@ -235,7 +249,8 @@ def make_tiles(width: int, height: int, mode: str, overlap: float = 0.15) -> lis
     stride_x, stride_y = (width - tw) / (count - 1), (height - th) / (count - 1)
     return [
         Tile(row * count + column, round(column * stride_x), round(row * stride_y), tw, th, True)
-        for row in range(count) for column in range(count)
+        for row in range(count)
+        for column in range(count)
     ]
 
 
@@ -270,21 +285,21 @@ def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
     )
 
 
-def make_payload(
-    model: str, image_url: str, prompt: str, max_tokens: int
-) -> dict:
+def make_payload(model: str, image_url: str, prompt: str, max_tokens: int) -> dict:
     return {
         "model": model,
         "temperature": 0,
         "max_tokens": max_tokens,
         "stream": False,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "image_url", "image_url": {"url": image_url}},
-                {"type": "text", "text": prompt},
-            ],
-        }],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ],
     }
 
 
@@ -299,7 +314,9 @@ def parse_content(content: str, profile: str, targets: list[str]) -> list | dict
             match = TOKEN_BOX_PATTERN.match(content, position)
             if match is None:
                 raise ValueError("unrecognized token syntax")
-            records.append((match["target"].strip(), tuple(float(part) for part in match.groups()[1:])))
+            records.append(
+                (match["target"].strip(), tuple(float(part) for part in match.groups()[1:]))
+            )
             position = match.end()
             while position < len(content) and content[position].isspace():
                 position += 1
@@ -325,24 +342,36 @@ def parse_content(content: str, profile: str, targets: list[str]) -> list | dict
         if not isinstance(record, dict) or record.keys() != {"target", "bbox"}:
             raise ValueError("bounding box response requires target and bbox")
         target, bbox = record["target"], record["bbox"]
-        if not isinstance(target, str) or not target or not isinstance(bbox, list) or len(bbox) != 4:
+        if (
+            not isinstance(target, str)
+            or not target
+            or not isinstance(bbox, list)
+            or len(bbox) != 4
+        ):
             raise ValueError("invalid bounding box record")
         records.append((target, bbox))
     return records
 
 
 def map_coordinates(
-    coordinates: list | tuple, tile: Tile, sent_size: tuple[int, int],
-    frame_size: tuple[int, int], coord_space: str,
+    coordinates: list | tuple,
+    tile: Tile,
+    sent_size: tuple[int, int],
+    frame_size: tuple[int, int],
+    coord_space: str,
 ) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
     sent_w, sent_h = (1000, 1000) if coord_space == "normalized" else sent_size
     local = []
     for value, axis_extent, tile_extent in zip(
-        coordinates, (sent_w, sent_h, sent_w, sent_h),
+        coordinates,
+        (sent_w, sent_h, sent_w, sent_h),
         (tile.width, tile.height, tile.width, tile.height),
     ):
         # The pixel-space tolerance is the normalized 5% tolerance on each axis.
-        if type(value) not in (int, float) or not -0.05 * axis_extent <= value <= 1.05 * axis_extent:
+        if (
+            type(value) not in (int, float)
+            or not -0.05 * axis_extent <= value <= 1.05 * axis_extent
+        ):
             return None
         clipped = min(max(value, 0), axis_extent)
         local.append(clipped * tile_extent / axis_extent)
@@ -365,11 +394,21 @@ def at_least(value: float, threshold: float) -> bool:
 
 
 def filter_detection(
-    target: str, coordinates: list | tuple, targets: list[str], tile: Tile,
-    sent_size: tuple[int, int], frame_size: tuple[int, int], coord_space: str,
+    target: str,
+    coordinates: list | tuple,
+    targets: list[str],
+    tile: Tile,
+    sent_size: tuple[int, int],
+    frame_size: tuple[int, int],
+    coord_space: str,
     limits: Guardrails,
 ) -> dict:
-    detection = {"target": target, "bbox": None, "touches_tile_edge": False, "filtered_reason": None}
+    detection = {
+        "target": target,
+        "bbox": None,
+        "touches_tile_edge": False,
+        "filtered_reason": None,
+    }
     if target not in targets:
         detection["filtered_reason"] = "UNKNOWN_TARGET"
         return detection
@@ -388,10 +427,13 @@ def filter_detection(
         or (tile.left + tile.width < width and tile.width - x2 <= 2)
         or (tile.top + tile.height < height and tile.height - y2 <= 2)
     )
-    if at_least(bw, width * limits.max_box_coverage) and at_least(bh, height * limits.max_box_coverage):
+    if at_least(bw, width * limits.max_box_coverage) and at_least(
+        bh, height * limits.max_box_coverage
+    ):
         detection["filtered_reason"] = "FULL_IMAGE_BOX"
     elif (
-        tile.is_grid and limits.full_tile_coverage > 0
+        tile.is_grid
+        and limits.full_tile_coverage > 0
         and at_least(bw, tile.width * limits.full_tile_coverage)
         and at_least(bh, tile.height * limits.full_tile_coverage)
     ):
@@ -484,9 +526,16 @@ def request_once(client: httpx.Client, url: str, body: bytes) -> tuple[dict, str
 
 
 def probe_batch(
-    client: httpx.Client, url: str, image_url: str, targets: list[str], tile: Tile,
-    sent_size: tuple[int, int], frame_size: tuple[int, int], args: argparse.Namespace,
-    limits: Guardrails, exhaustive: bool,
+    client: httpx.Client,
+    url: str,
+    image_url: str,
+    targets: list[str],
+    tile: Tile,
+    sent_size: tuple[int, int],
+    frame_size: tuple[int, int],
+    args: argparse.Namespace,
+    limits: Guardrails,
+    exhaustive: bool,
 ) -> dict:
     prompt = make_prompt(args.profile, targets, args.coord_space)
     payload = make_payload(args.model, image_url, prompt, args.max_tokens)
@@ -517,7 +566,12 @@ def probe_batch(
                 for target, bbox in parsed
             ]
             judgments = detection_judgments(detections, targets, exhaustive)
-        return {"error": None, "attempts": attempts, "judgments": judgments, "detections": detections}
+        return {
+            "error": None,
+            "attempts": attempts,
+            "judgments": judgments,
+            "detections": detections,
+        }
 
     error = attempts[-1]["error"]
     return {
@@ -544,13 +598,24 @@ def aggregate_frame(targets: tuple[str, ...], view_count: int, batches: list[dic
             status, label = "ABSENT", 0
         else:
             status, label = "UNJUDGED", None
-        result[target] = {"status": status, "label": label, "partial_coverage": positive and judged < view_count}
+        result[target] = {
+            "status": status,
+            "label": label,
+            "partial_coverage": positive and judged < view_count,
+        }
     return result
 
 
 def check_frame(
-    client: httpx.Client, url: str, image: Image.Image, targets: tuple[str, ...],
-    mode: str, batch_size: int, args: argparse.Namespace, limits: Guardrails, exhaustive: bool,
+    client: httpx.Client,
+    url: str,
+    image: Image.Image,
+    targets: tuple[str, ...],
+    mode: str,
+    batch_size: int,
+    args: argparse.Namespace,
+    limits: Guardrails,
+    exhaustive: bool,
 ) -> dict:
     batches = []
     tiles = make_tiles(*image.size, mode, args.overlap)
@@ -558,14 +623,25 @@ def check_frame(
         sent = resize_to_edge(image.crop(tile.extent), args.max_image_edge)
         image_url = make_image_url(sent)
         for index, start in enumerate(range(0, len(targets), batch_size)):
-            selected = list(targets[start:start + batch_size])
+            selected = list(targets[start : start + batch_size])
             batch = probe_batch(
-                client, url, image_url, selected, tile, sent.size,
-                image.size, args, limits, exhaustive,
+                client,
+                url,
+                image_url,
+                selected,
+                tile,
+                sent.size,
+                image.size,
+                args,
+                limits,
+                exhaustive,
             )
             batch.update(
-                tile_index=tile.index, tile_extent=tile.extent, sent_size=sent.size,
-                batch_index=index, targets=selected,
+                tile_index=tile.index,
+                tile_extent=tile.extent,
+                sent_size=sent.size,
+                batch_index=index,
+                targets=selected,
             )
             batches.append(batch)
 
@@ -590,8 +666,15 @@ def latency_percentile(sorted_values: list[float], p: float) -> float | None:
 
 
 def run_scenario(
-    client: httpx.Client, url: str, prepared: list, targets: tuple[str, ...],
-    mode: str, batch_size: int, args: argparse.Namespace, limits: Guardrails, exhaustive: bool,
+    client: httpx.Client,
+    url: str,
+    prepared: list,
+    targets: tuple[str, ...],
+    mode: str,
+    batch_size: int,
+    args: argparse.Namespace,
+    limits: Guardrails,
+    exhaustive: bool,
 ) -> dict:
     frames = []
     expected_hits = observed_hits = 0
@@ -599,17 +682,25 @@ def run_scenario(
     for frame, image, is_blank in prepared:
         if args.blank_filter and is_blank:
             result = {
-                "status": "SKIPPED_BLANK", "fully_judged": False, "batches": [],
+                "status": "SKIPPED_BLANK",
+                "fully_judged": False,
+                "batches": [],
                 "judgments": aggregate_frame(targets, GRID_SIZES[mode] ** 2, []),
             }
         else:
-            result = check_frame(client, url, image, targets, mode, batch_size, args, limits, exhaustive)
-        result.update(frame_id=frame.frame_id, frame_size=image.size, expected_targets=frame.expected_targets)
+            result = check_frame(
+                client, url, image, targets, mode, batch_size, args, limits, exhaustive
+            )
+        result.update(
+            frame_id=frame.frame_id, frame_size=image.size, expected_targets=frame.expected_targets
+        )
         frames.append(result)
         if frame.expected_targets is not None:
             selected_truth = set(targets).intersection(frame.expected_targets)
             expected_hits += len(selected_truth)
-            observed_hits += sum(result["judgments"][target]["label"] == 1 for target in selected_truth)
+            observed_hits += sum(
+                result["judgments"][target]["label"] == 1 for target in selected_truth
+            )
     elapsed = time.perf_counter() - start
 
     attempts = [
@@ -633,7 +724,9 @@ def run_scenario(
             "request_latency_p50_seconds": latency_percentile(latencies, 0.50),
             "request_latency_p95_seconds": latency_percentile(latencies, 0.95),
             "upload_bytes": upload_bytes,
-            "attempted_upload_bytes": sum(attempt["attempted_upload_bytes"] for attempt in attempts),
+            "attempted_upload_bytes": sum(
+                attempt["attempted_upload_bytes"] for attempt in attempts
+            ),
             "upload_bandwidth_mb_s": upload_bytes / 1_000_000 / elapsed,
             "annotated_positive_targets": expected_hits,
             "observed_positive_targets": observed_hits,
@@ -661,10 +754,14 @@ def redact_report(report: object, api_key: str | None) -> object:
     pattern = None
     if api_key:
         variants = {
-            api_key, quote(api_key, safe=""), quote_plus(api_key),
+            api_key,
+            quote(api_key, safe=""),
+            quote_plus(api_key),
             json.dumps(api_key, ensure_ascii=True)[1:-1],
         }
-        pattern = re.compile("|".join(re.escape(value) for value in sorted(variants, key=len, reverse=True)))
+        pattern = re.compile(
+            "|".join(re.escape(value) for value in sorted(variants, key=len, reverse=True))
+        )
 
     def scrub(value: object, redact_keys: bool = False) -> object:
         if isinstance(value, dict):
@@ -700,15 +797,15 @@ def markdown_report(report: dict) -> str:
         "",
         f'verification_status: "{report["verification_status"]}"',
         "",
-        f'- Run time (UTC) — {report["generated_at"]}',
-        f'- Endpoint — {md_cell(cfg["endpoint"])}',
-        f'- Model — {md_cell(cfg["model"])}',
-        f'- Model version — {md_cell(cfg["model_version"])}',
-        f'- vLLM version — {md_cell(cfg["server_version"])}',
-        f'- vLLM APC / cache state — {cfg["apc"]} / {cfg["cache_state"]}',
-        f'- Parser / coordinates — {cfg["profile"]} / {cfg["coord_space"]}',
-        f'- Treat detection responses as exhaustive — {cfg["exhaustive_detection"]}',
-        f'- Bad-frame filter during requests — {cfg["blank_filter"]}',
+        f"- Run time (UTC) — {report['generated_at']}",
+        f"- Endpoint — {md_cell(cfg['endpoint'])}",
+        f"- Model — {md_cell(cfg['model'])}",
+        f"- Model version — {md_cell(cfg['model_version'])}",
+        f"- vLLM version — {md_cell(cfg['server_version'])}",
+        f"- vLLM APC / cache state — {cfg['apc']} / {cfg['cache_state']}",
+        f"- Parser / coordinates — {cfg['profile']} / {cfg['coord_space']}",
+        f"- Treat detection responses as exhaustive — {cfg['exhaustive_detection']}",
+        f"- Bad-frame filter during requests — {cfg['blank_filter']}",
         "",
         "## Throughput and target recall",
         "",
@@ -721,12 +818,16 @@ def markdown_report(report: dict) -> str:
     for scenario in report["scenarios"]:
         metrics = scenario["metrics"]
         cells = [
-            scenario["tile_mode"], scenario["batch_size"],
-            f'{metrics["frames_completed"]} / {metrics["frames_fully_judged"]}',
-            metrics["requests_attempted"], md_number(metrics["completed_frames_per_minute"]),
+            scenario["tile_mode"],
+            scenario["batch_size"],
+            f"{metrics['frames_completed']} / {metrics['frames_fully_judged']}",
+            metrics["requests_attempted"],
+            md_number(metrics["completed_frames_per_minute"]),
             md_number(metrics["request_latency_p50_seconds"]),
-            md_number(metrics["request_latency_p95_seconds"]), metrics["upload_bytes"],
-            md_number(metrics["upload_bandwidth_mb_s"]), md_number(metrics["annotated_target_recall"]),
+            md_number(metrics["request_latency_p95_seconds"]),
+            metrics["upload_bytes"],
+            md_number(metrics["upload_bandwidth_mb_s"]),
+            md_number(metrics["annotated_target_recall"]),
         ]
         lines.append("| " + " | ".join(map(str, cells)) + " |")
     lines += [
@@ -741,8 +842,8 @@ def markdown_report(report: dict) -> str:
     comparison = report["blank_filter_comparison"]
     for label, cohort in comparison["cohorts"].items():
         total = cohort["total"]
-        off = f'{cohort["off"]}/{total} ({cohort["off_rate"]:.1%})' if total else "N/A"
-        on = f'{cohort["on"]}/{total} ({cohort["on_rate"]:.1%})' if total else "N/A"
+        off = f"{cohort['off']}/{total} ({cohort['off_rate']:.1%})" if total else "N/A"
+        on = f"{cohort['on']}/{total} ({cohort['on_rate']:.1%})" if total else "N/A"
         lines.append(f"| {label} | {off} | {on} |")
 
     lines += [
@@ -756,10 +857,15 @@ def markdown_report(report: dict) -> str:
     for frame in comparison["frames"]:
         metrics = frame["metrics"]
         cells = [
-            md_cell(frame["frame_id"]), md_cell(frame["expected_blank"]),
-            frame["filter_off"], frame["filter_on"], ", ".join(frame["reasons"]),
-            md_number(metrics["luma_mean"]), md_number(metrics["luma_std"]),
-            metrics["luma_range"], md_number(metrics["max_block_std"]),
+            md_cell(frame["frame_id"]),
+            md_cell(frame["expected_blank"]),
+            frame["filter_off"],
+            frame["filter_on"],
+            ", ".join(frame["reasons"]),
+            md_number(metrics["luma_mean"]),
+            md_number(metrics["luma_std"]),
+            metrics["luma_range"],
+            md_number(metrics["max_block_std"]),
         ]
         lines.append("| " + " | ".join(map(str, cells)) + " |")
     lines += [
@@ -775,7 +881,13 @@ def endpoint_url(base_url: str) -> tuple[str, bool]:
         url = httpx.URL(base_url)
     except (httpx.InvalidURL, ValueError):
         raise ValueError("invalid OpenAI base URL") from None
-    if url.scheme not in ("http", "https") or not url.host or url.userinfo or url.query or url.fragment:
+    if (
+        url.scheme not in ("http", "https")
+        or not url.host
+        or url.userinfo
+        or url.query
+        or url.fragment
+    ):
         raise ValueError("base URL must be HTTP(S) without credentials, query or fragment")
     url = url.copy_with(path=(url.path.rstrip("/") or "/v1") + "/chat/completions")
     host = url.host.rstrip(".").lower()
@@ -788,34 +900,56 @@ def endpoint_url(base_url: str) -> tuple[str, bool]:
 
 def arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Phase 0 OpenAI vision probe. Defaults to an in-process synthetic no-hit model.",
+        description=(
+            "Phase 0 OpenAI vision probe. Defaults to an in-process synthetic no-hit model."
+        ),
     )
-    parser.add_argument("images", nargs="*", type=Path, help="real input images, in measurement order")
     parser.add_argument(
-        "--manifest", type=Path,
+        "images", nargs="*", type=Path, help="real input images, in measurement order"
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
         help="JSON with source (real/synthetic), targets, and frames (id, file, optional truth)",
     )
     parser.add_argument("--target", action="append", help="target name; repeat for each target")
     parser.add_argument("--base-url", help="OpenAI API root, e.g. http://host:8000/v1")
     parser.add_argument("--model", default="tencent/WeVisOne-VL-4B")
     parser.add_argument("--api-key-env", help="environment variable containing the bearer token")
-    parser.add_argument("--synthetic", action="store_true", help="flag a fake endpoint or synthetic inputs")
+    parser.add_argument(
+        "--synthetic", action="store_true", help="flag a fake endpoint or synthetic inputs"
+    )
     parser.add_argument("--profile", choices=PROFILES, default="wevisone_token")
     parser.add_argument("--coord-space", choices=("normalized", "pixels"), default="normalized")
     parser.add_argument(
-        "--assume-exhaustive", action=argparse.BooleanOptionalAction, default=None,
-        help="assume complete detection lists for this experiment (default for loopback and built-in mocks)",
+        "--assume-exhaustive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "assume complete detection lists for this experiment "
+            "(default for loopback and built-in mocks)"
+        ),
     )
-    parser.add_argument("--tile-mode", action="append", choices=GRID_SIZES, help="repeat to compare modes")
-    parser.add_argument("--batch-size", type=int, action="append", help="repeat to compare batch sizes")
+    parser.add_argument(
+        "--tile-mode", action="append", choices=GRID_SIZES, help="repeat to compare modes"
+    )
+    parser.add_argument(
+        "--batch-size", type=int, action="append", help="repeat to compare batch sizes"
+    )
     parser.add_argument("--overlap", type=float, default=0.15)
-    parser.add_argument("--max-image-edge", type=int, default=0, help="0 sends original view dimensions")
+    parser.add_argument(
+        "--max-image-edge", type=int, default=0, help="0 sends original view dimensions"
+    )
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--timeout", type=float, default=60)
-    parser.add_argument("--retries", type=int, default=0, help="additional attempts per failed batch")
+    parser.add_argument(
+        "--retries", type=int, default=0, help="additional attempts per failed batch"
+    )
     parser.add_argument("--model-version")
     parser.add_argument("--server-version", help="deployed vLLM version")
-    parser.add_argument("--apc", choices=("on", "off", "unknown"), default="unknown", help="reported APC setting")
+    parser.add_argument(
+        "--apc", choices=("on", "off", "unknown"), default="unknown", help="reported APC setting"
+    )
     parser.add_argument("--cache-state", choices=("cold", "warm", "unknown"), default="unknown")
     parser.add_argument("--blank-filter", action=argparse.BooleanOptionalAction, default=True)
     for name, default in asdict(BlankThresholds()).items():
@@ -827,11 +961,21 @@ def arguments() -> argparse.ArgumentParser:
 
 
 def validate_settings(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if (args.max_image_edge < 0 or args.max_tokens < 1 or args.retries < 0
-         or not math.isfinite(args.timeout) or args.timeout <= 0 or not 0 <= args.overlap <= 0.4):
+    if (
+        args.max_image_edge < 0
+        or args.max_tokens < 1
+        or args.retries < 0
+        or not math.isfinite(args.timeout)
+        or args.timeout <= 0
+        or not 0 <= args.overlap <= 0.4
+    ):
         parser.error("invalid image edge, token limit, retries, timeout or overlap")
-    if (not 0 < args.max_box_coverage <= 1 or not 0 <= args.full_tile_coverage <= 1
-         or not math.isfinite(args.min_box_px) or args.min_box_px < 0):
+    if (
+        not 0 < args.max_box_coverage <= 1
+        or not 0 <= args.full_tile_coverage <= 1
+        or not math.isfinite(args.min_box_px)
+        or args.min_box_px < 0
+    ):
         parser.error("invalid guardrail thresholds")
     if any(not 0 <= getattr(args, name) <= 255 for name in asdict(BlankThresholds())):
         parser.error("bad-frame thresholds must be in [0, 255]")
@@ -865,15 +1009,22 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("could not read the input manifest or use the specified base URL")
 
     targets = tuple(args.target or manifest_targets)
-    if (not targets or not all(isinstance(target, str) and target and target == target.strip() for target in targets)
-         or len(set(targets)) != len(targets)):
+    if (
+        not targets
+        or not all(
+            isinstance(target, str) and target and target == target.strip() for target in targets
+        )
+        or len(set(targets)) != len(targets)
+    ):
         parser.error("provide unique, nonempty targets with --target or the manifest")
     if len({frame.frame_id for frame in frames}) != len(frames):
         parser.error("manifest frame IDs must be unique")
 
     synthetic = args.synthetic or source == "synthetic" or local
     exhaustive = args.assume_exhaustive if args.assume_exhaustive is not None else local
-    thresholds = BlankThresholds(**{name: getattr(args, name) for name in asdict(BlankThresholds())})
+    thresholds = BlankThresholds(
+        **{name: getattr(args, name) for name in asdict(BlankThresholds())}
+    )
     limits = Guardrails(**{name: getattr(args, name) for name in asdict(Guardrails())})
     try:
         prepared, blank_comparison = prepare_frames(frames, thresholds)
@@ -907,10 +1058,12 @@ def main(argv: list[str] | None = None) -> int:
             "blank_filter_version": "phase0-candidate-v1",
         },
         "measurement_notes": (
-            "Scenarios run sequentially. Elapsed time covers view preparation, request attempts and "
-            "aggregation, after shared image decoding and bad-frame measurement. "
+            "Scenarios run sequentially. Elapsed time covers view preparation, "
+            "request attempts and aggregation, after shared image decoding and "
+            "bad-frame measurement. "
             "A completed frame has successful responses for every planned batch. "
-            "Upload MB/s is JSON body bytes (including base64 PNG) for attempts with an HTTP response per scenario second "
+            "Upload MB/s is JSON body bytes (including base64 PNG) for attempts "
+            "with an HTTP response per scenario second "
             "(1 MB = 1,000,000 bytes). Attempted bytes include transport failures. "
             "Request latencies include response reads and failed attempts."
         ),
@@ -937,10 +1090,14 @@ def main(argv: list[str] | None = None) -> int:
         prefix.parent.mkdir(parents=True, exist_ok=True)
         Path(f"{prefix}.json").write_text(
             json.dumps(sanitized, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8", newline="\n",
+            encoding="utf-8",
+            newline="\n",
         )
         Path(f"{prefix}.md").write_text(
-            markdown, encoding="utf-8", errors="backslashreplace", newline="\n",
+            markdown,
+            encoding="utf-8",
+            errors="backslashreplace",
+            newline="\n",
         )
     except (OSError, ValueError, RecursionError):
         parser.error("could not write probe reports")

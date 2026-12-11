@@ -101,7 +101,9 @@ def test_synthetic_responses_over_http(case, openai_server, tmp_path):
     targets, profile = case["targets"], case["profile"]
     tile_index = case["tile_index"]
     retries = int(case["id"].startswith("c09_"))
-    responses = [empty_for_profile(profile, targets)] * tile_index + [case["response"]] * (retries + 1)
+    responses = [empty_for_profile(profile, targets)] * tile_index + [case["response"]] * (
+        retries + 1
+    )
     tile_count = {"FULL": 1, "GRID_2X2": 4, "GRID_3X3": 9}[case["tile_mode"]]
     responses += [empty_for_profile(profile, targets)] * (tile_count - tile_index - 1)
 
@@ -112,8 +114,17 @@ def test_synthetic_responses_over_http(case, openai_server, tmp_path):
     url, requests = openai_server(respond)
     target_args = [part for target in targets for part in ("--target", target)]
     report, _, _ = run_probe(
-        tmp_path, "--profile", profile, "--tile-mode", case["tile_mode"],
-        "--retries", retries, *target_args, *case["options"], SAMPLE, base_url=url,
+        tmp_path,
+        "--profile",
+        profile,
+        "--tile-mode",
+        case["tile_mode"],
+        "--retries",
+        retries,
+        *target_args,
+        *case["options"],
+        SAMPLE,
+        base_url=url,
     )
     assert report["verification_status"] == "UNVERIFIED_SYNTHETIC"
     assert len(requests) == len(responses)
@@ -123,7 +134,9 @@ def test_synthetic_responses_over_http(case, openai_server, tmp_path):
     expected = case["expected"]
     assert batch["error"] == expected["error"]
     assert batch["judgments"] == expected["judgments"]
-    assert [attempt["error"] for attempt in batch["attempts"]] == [expected["error"]] * (retries + 1)
+    assert [attempt["error"] for attempt in batch["attempts"]] == [expected["error"]] * (
+        retries + 1
+    )
     assert all(attempt["http_status"] == case["http_status"] for attempt in batch["attempts"])
     assert all(attempt["raw_response"] == case["response"] for attempt in batch["attempts"])
     assert [
@@ -139,7 +152,10 @@ def test_synthetic_responses_over_http(case, openai_server, tmp_path):
     if case["id"] == "c08_positive_and_filtered_only":
         assert frame["status"] == "COMPLETED"
         assert frame["fully_judged"] is False
-        assert {name: state["label"] for name, state in frame["judgments"].items()} == {"A": 1, "B": None}
+        assert {name: state["label"] for name, state in frame["judgments"].items()} == {
+            "A": 1,
+            "B": None,
+        }
     if case["id"] == "local_clip_pixels_before_offset":
         assert batch["sent_size"] == [208, 156]
         assert batch["tile_extent"] == [352, 264, 768, 576]
@@ -148,10 +164,31 @@ def test_synthetic_responses_over_http(case, openai_server, tmp_path):
 def test_payload_order_grid_geometry_and_batch_matrix(openai_server, tmp_path):
     url, requests = openai_server(lambda *_: (200, completion()))
     report, _, _ = run_probe(
-        tmp_path, "--profile", "json_bbox", "--model", "probe-model",
-        "--tile-mode", "FULL", "--tile-mode", "GRID_2X2", "--tile-mode", "GRID_3X3",
-        "--batch-size", 2, "--batch-size", 3, "--max-image-edge", 200,
-        "--target", "A", "--target", "B", "--target", "C", SAMPLE, base_url=url,
+        tmp_path,
+        "--profile",
+        "json_bbox",
+        "--model",
+        "probe-model",
+        "--tile-mode",
+        "FULL",
+        "--tile-mode",
+        "GRID_2X2",
+        "--tile-mode",
+        "GRID_3X3",
+        "--batch-size",
+        2,
+        "--batch-size",
+        3,
+        "--max-image-edge",
+        200,
+        "--target",
+        "A",
+        "--target",
+        "B",
+        "--target",
+        "C",
+        SAMPLE,
+        base_url=url,
     )
     extents = {
         "FULL": [(0, 0, 768, 576)],
@@ -182,12 +219,18 @@ def test_payload_order_grid_geometry_and_batch_matrix(openai_server, tmp_path):
                 encoding, image_data = image_content["image_url"]["url"].split(",", 1)
                 assert encoding == "data:image/png;base64"
                 sent_size = (200, 150)
-                expected_image = original.crop(expected_extent).resize(sent_size, Image.Resampling.BILINEAR)
+                expected_image = original.crop(expected_extent).resize(
+                    sent_size, Image.Resampling.BILINEAR
+                )
                 with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
                     assert sent.size == sent_size
                     assert ImageChops.difference(sent, expected_image).getbbox() is None
                 # Targets are batched consecutively, even when the last batch is shorter.
-                targets = ["A", "B", "C"] if size == 3 else (["A", "B"] if batch["batch_index"] == 0 else ["C"])
+                targets = (
+                    ["A", "B", "C"]
+                    if size == 3
+                    else (["A", "B"] if batch["batch_index"] == 0 else ["C"])
+                )
                 assert batch["targets"] == targets
                 assert text_content["text"].splitlines()[0] == "Targets: " + json.dumps(targets)
     assert next(request_iter, None) is None
@@ -205,8 +248,10 @@ def test_blank_filter_comparison_and_requests(openai_server, tmp_path):
         "valid_retained": {"total": 7, "off": 7, "on": 7, "off_rate": 1.0, "on_rate": 1.0},
     }
     for frame_id, mean, reasons in (
-        ("pure_black", 0, ["SOLID", "BLACK"]), ("pure_white", 255, ["SOLID", "WHITE"]),
-        ("solid_gray", 110, ["SOLID"]), ("solid_blue", 63, ["SOLID"]),
+        ("pure_black", 0, ["SOLID", "BLACK"]),
+        ("pure_white", 255, ["SOLID", "WHITE"]),
+        ("solid_gray", 110, ["SOLID"]),
+        ("solid_blue", 63, ["SOLID"]),
     ):
         row = rows[frame_id]
         assert row["expected_blank"] is True
@@ -214,8 +259,13 @@ def test_blank_filter_comparison_and_requests(openai_server, tmp_path):
         assert row["filter_on"] == "SKIPPED_BLANK"
         assert row["reasons"] == reasons
         assert row["metrics"] == {
-            "size": [640, 480], "luma_mean": mean, "luma_std": 0.0, "p01": mean,
-            "p99": mean, "luma_range": 0, "max_block_std": 0.0,
+            "size": [640, 480],
+            "luma_mean": mean,
+            "luma_std": 0.0,
+            "p01": mean,
+            "p99": mean,
+            "luma_range": 0,
+            "max_block_std": 0.0,
         }
     limits = report["configuration"]["blank_filter_thresholds"]
     flat = rows["flat_tiny_target"]["metrics"]
@@ -226,9 +276,13 @@ def test_blank_filter_comparison_and_requests(openai_server, tmp_path):
     assert dark["luma_mean"] <= limits["black_mean_max"]
     assert dark["luma_std"] <= limits["black_std_max"]
     assert dark["max_block_std"] > limits["solid_block_std_max"]
-    assert rows["flat_tiny_target"]["filter_on"] == rows["low_light_target"]["filter_on"] == "RETAINED"
+    assert (
+        rows["flat_tiny_target"]["filter_on"] == rows["low_light_target"]["filter_on"] == "RETAINED"
+    )
 
-    off, _, _ = run_probe(tmp_path, "--profile", "json_bbox", "--no-blank-filter", base_url=url, prefix="off")
+    off, _, _ = run_probe(
+        tmp_path, "--profile", "json_bbox", "--no-blank-filter", base_url=url, prefix="off"
+    )
     assert len(requests) == 18
     assert off["scenarios"][0]["metrics"]["frames_skipped_blank"] == 0
     assert off["blank_filter_comparison"] == comparison
@@ -236,10 +290,17 @@ def test_blank_filter_comparison_and_requests(openai_server, tmp_path):
     assert "7/7 (100.0%)" in markdown
 
     sensitive, _, _ = run_probe(
-        tmp_path, "--profile", "json_bbox", "--solid-block-std-max", 255,
-        base_url=url, prefix="threshold",
+        tmp_path,
+        "--profile",
+        "json_bbox",
+        "--solid-block-std-max",
+        255,
+        base_url=url,
+        prefix="threshold",
     )
-    sensitive_rows = {row["frame_id"]: row for row in sensitive["blank_filter_comparison"]["frames"]}
+    sensitive_rows = {
+        row["frame_id"]: row for row in sensitive["blank_filter_comparison"]["frames"]
+    }
     assert sensitive_rows["flat_tiny_target"]["reasons"] == ["SOLID"]
     assert sensitive_rows["low_light_target"]["reasons"] == ["SOLID", "BLACK"]
 
@@ -258,13 +319,31 @@ def test_reports_redact_echoes_and_measure_actual_request_bodies(openai_server, 
 
     url, requests = openai_server(respond)
     report, markdown, result = run_probe(
-        tmp_path, "--profile", "json_bbox", "--model", f"probe-{fake_secret}",
-        "--api-key-env", "PHASE0_TEST_TOKEN", "--retries", 1,
-        "--apc", "on", "--cache-state", "warm", "--server-version", "test-vllm",
-        "--target", "A", SAMPLE, base_url=url, env=env,
+        tmp_path,
+        "--profile",
+        "json_bbox",
+        "--model",
+        f"probe-{fake_secret}",
+        "--api-key-env",
+        "PHASE0_TEST_TOKEN",
+        "--retries",
+        1,
+        "--apc",
+        "on",
+        "--cache-state",
+        "warm",
+        "--server-version",
+        "test-vllm",
+        "--target",
+        "A",
+        SAMPLE,
+        base_url=url,
+        env=env,
     )
     assert len(requests) == 2
-    assert all(request["headers"]["Authorization"] == "Bearer " + fake_secret for request in requests)
+    assert all(
+        request["headers"]["Authorization"] == "Bearer " + fake_secret for request in requests
+    )
     assert result.stdout == result.stderr == ""
     for output in (json.dumps(report), markdown):
         assert fake_secret not in output
@@ -280,7 +359,10 @@ def test_reports_redact_echoes_and_measure_actual_request_bodies(openai_server, 
     frame = scenario["frames"][0]
     attempts = frame["batches"][0]["attempts"]
     assert attempts[0]["error"] == "HTTP_429"
-    assert attempts[0]["raw_response"] == {"message": "Bearer [REDACTED]", "[REDACTED]": "[REDACTED]"}
+    assert attempts[0]["raw_response"] == {
+        "message": "Bearer [REDACTED]",
+        "[REDACTED]": "[REDACTED]",
+    }
     assert attempts[1]["error"] is None
     assert frame["status"] == "COMPLETED"
     metrics = scenario["metrics"]
@@ -289,7 +371,9 @@ def test_reports_redact_echoes_and_measure_actual_request_bodies(openai_server, 
     assert metrics["frames_completed"] == metrics["frames_fully_judged"] == 1
     assert metrics["upload_bytes"] == metrics["attempted_upload_bytes"] == upload_bytes
     assert metrics["completed_frames_per_minute"] == pytest.approx(60 / metrics["elapsed_seconds"])
-    assert metrics["upload_bandwidth_mb_s"] == pytest.approx(upload_bytes / 1e6 / metrics["elapsed_seconds"])
+    assert metrics["upload_bandwidth_mb_s"] == pytest.approx(
+        upload_bytes / 1e6 / metrics["elapsed_seconds"]
+    )
     low, high = sorted(attempt["elapsed_seconds"] for attempt in attempts)
     assert low > 0
     assert metrics["request_latency_p50_seconds"] == pytest.approx(low + (high - low) * 0.5)
@@ -299,10 +383,20 @@ def test_reports_redact_echoes_and_measure_actual_request_bodies(openai_server, 
 
 
 def test_unconfirmed_exhaustiveness_keeps_omitted_targets_unjudged(openai_server, tmp_path):
-    url, _ = openai_server(lambda *_: (200, completion('[{"target":"A","bbox":[100,100,200,200]}]')))
+    url, _ = openai_server(
+        lambda *_: (200, completion('[{"target":"A","bbox":[100,100,200,200]}]'))
+    )
     report, _, _ = run_probe(
-        tmp_path, "--profile", "json_bbox", "--no-assume-exhaustive",
-        "--target", "A", "--target", "B", SAMPLE, base_url=url,
+        tmp_path,
+        "--profile",
+        "json_bbox",
+        "--no-assume-exhaustive",
+        "--target",
+        "A",
+        "--target",
+        "B",
+        SAMPLE,
+        base_url=url,
     )
     entry = report["scenarios"][0]["frames"][0]
     assert entry["batches"][0]["judgments"] == {
@@ -320,8 +414,17 @@ def test_incomplete_grid_coverage_keeps_partial_positive(openai_server, tmp_path
 
     url, _ = openai_server(respond)
     report, _, _ = run_probe(
-        tmp_path, "--profile", "json_bbox", "--tile-mode", "GRID_2X2",
-        "--target", "A", "--target", "B", SAMPLE, base_url=url,
+        tmp_path,
+        "--profile",
+        "json_bbox",
+        "--tile-mode",
+        "GRID_2X2",
+        "--target",
+        "A",
+        "--target",
+        "B",
+        SAMPLE,
+        base_url=url,
     )
     frame = report["scenarios"][0]["frames"][0]
     assert frame["judgments"] == {
@@ -341,14 +444,19 @@ def test_standalone_mock_and_absent_latency_samples(tmp_path):
     assert metrics["request_latency_p95_seconds"] is None
     assert "N/A" in markdown
 
-    live_mock, _, _ = run_probe(tmp_path, SAMPLE, "--target", "A", "--profile", "json_cls", prefix="mock")
+    live_mock, _, _ = run_probe(
+        tmp_path, SAMPLE, "--target", "A", "--profile", "json_cls", prefix="mock"
+    )
     frame = live_mock["scenarios"][0]["frames"][0]
     assert frame["status"] == "COMPLETED"
     assert frame["judgments"]["A"]["label"] == 0
 
 
 def test_similar_frames_are_distinct_with_small_pixel_change():
-    with Image.open(FIXTURES / "similar_a.png") as frame_a, Image.open(FIXTURES / "similar_b.png") as frame_b:
+    with (
+        Image.open(FIXTURES / "similar_a.png") as frame_a,
+        Image.open(FIXTURES / "similar_b.png") as frame_b,
+    ):
         left, top, right, bottom = ImageChops.difference(frame_a, frame_b).getbbox()
         assert 0 < right - left <= 20
         assert 0 < bottom - top <= 15
