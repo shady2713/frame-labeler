@@ -11,11 +11,14 @@ import json
 import math
 import os
 import re
+import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, quote_plus
 
 import httpx
@@ -24,6 +27,9 @@ from PIL import Image, ImageStat
 FIXTURE_MANIFEST = Path(__file__).resolve().parents[1] / "tests/fixtures/phase0_model/manifest.json"
 GRID_SIZES = {"FULL": 1, "GRID_2X2": 2, "GRID_3X3": 3}
 PROFILES = ("wevisone_token", "json_bbox", "json_cls")
+IMAGE_FORMATS = ("jpeg", "png")
+PRODUCTION_IMAGE_FORMAT = "jpeg"
+PRODUCTION_JPEG_QUALITY = 92
 TOKEN_TARGET = "<|object_ref_start|>{target}<|object_ref_end|>"
 TOKEN_BOX = "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|>"
 _FINITE_NUMBER_PATTERN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
@@ -39,7 +45,37 @@ TOKEN_BOX_PATTERN = re.compile(
     r"[ \t]*,[ \t]*"
     r"\([ \t]*(?P<x2>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y2>[^,()<>\s]+)[ \t]*\)[ \t]*<\|box_end\|>"
 )
-JSON_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+JSON_FENCE = re.compile(
+    r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.DOTALL | re.IGNORECASE
+)
+_BBOX_REQUIRED_KEYS = frozenset({"target", "bbox"})
+_BBOX_ALLOWED_KEYS = frozenset({"target", "bbox", "confidence"})
+
+
+def _load_production_helpers() -> tuple[Callable[..., Any] | None, Callable[..., Any] | None]:
+    """Reuse production parsers and view preparation when frame_labeler is importable."""
+    try:
+        from frame_labeler.inference.parsers import get_parser
+        from frame_labeler.media.tiling import prepare_view_image
+
+        return get_parser, prepare_view_image
+    except ImportError:
+        repo_src = Path(__file__).resolve().parents[1] / "src"
+        if (repo_src / "frame_labeler").is_dir():
+            repo_src_str = str(repo_src)
+            if repo_src_str not in sys.path:
+                sys.path.insert(0, repo_src_str)
+            try:
+                from frame_labeler.inference.parsers import get_parser
+                from frame_labeler.media.tiling import prepare_view_image
+
+                return get_parser, prepare_view_image
+            except ImportError:
+                return None, None
+        return None, None
+
+
+_PROD_GET_PARSER, _PROD_PREPARE_VIEW_IMAGE = _load_production_helpers()
 
 
 @dataclass(frozen=True)
@@ -329,16 +365,43 @@ def make_tiles(width: int, height: int, mode: str, overlap: float = 0.15) -> lis
     th = min(height, math.ceil(height / denominator))
     stride_x, stride_y = (width - tw) / (count - 1), (height - th) / (count - 1)
     return [
-        Tile(row * count + column, round(column * stride_x), round(row * stride_y), tw, th, True)
+        Tile(
+            row * count + column,
+            min(width - tw, max(0, round(column * stride_x))),
+            min(height - th, max(0, round(row * stride_y))),
+            tw,
+            th,
+            True,
+        )
         for row in range(count)
         for column in range(count)
     ]
 
 
-def make_image_url(image: Image.Image) -> str:
+def prepare_sent_view(image: Image.Image, tile: Tile, max_image_edge: int) -> Image.Image:
+    """Prepare a cropped and optionally downscaled view matching production tiling."""
+    if _PROD_PREPARE_VIEW_IMAGE is not None:
+        sent_image, _, _ = _PROD_PREPARE_VIEW_IMAGE(image, tile, max_image_edge=max_image_edge)
+        return sent_image
+    return resize_to_edge(image.crop(tile.extent), max_image_edge)
+
+
+def make_image_url(
+    image: Image.Image,
+    *,
+    image_format: str = PRODUCTION_IMAGE_FORMAT,
+    jpeg_quality: int = PRODUCTION_JPEG_QUALITY,
+) -> str:
+    fmt = image_format.lower()
     buffer = io.BytesIO()
-    image.save(buffer, "PNG", compress_level=1)
-    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    if fmt == "jpeg":
+        rgb_image = image if image.mode == "RGB" else image.convert("RGB")
+        rgb_image.save(buffer, format="JPEG", quality=jpeg_quality)
+        return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    if fmt == "png":
+        image.save(buffer, "PNG", compress_level=1)
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    raise ValueError(f"unsupported image format: {image_format!r}")
 
 
 def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
@@ -393,15 +456,21 @@ def _parse_token_coord(raw: str) -> float:
     return value
 
 
-def parse_content(content: str, profile: str, targets: list[str]) -> list | dict:
-    content = content.strip()
+def _parse_response_standalone(
+    content: str, profile: str, targets: list[str]
+) -> list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool]:
+    if not isinstance(content, str):
+        raise ValueError("response content must be a string")
+    stripped = content.strip()
     if profile == "wevisone_token":
-        if content == "None":
+        if not stripped:
+            raise ValueError("empty token response")
+        if stripped == "None":
             return []
-        records = []
+        records: list[tuple[str, tuple[object, object, object, object], float | None]] = []
         position = 0
-        while position < len(content):
-            match = TOKEN_BOX_PATTERN.match(content, position)
+        while position < len(stripped):
+            match = TOKEN_BOX_PATTERN.match(stripped, position)
             if match is None:
                 raise ValueError("unrecognized token syntax")
             raw_target = match["target"]
@@ -416,41 +485,86 @@ def parse_content(content: str, profile: str, targets: list[str]) -> list | dict
                 _parse_token_coord(match["x2"]),
                 _parse_token_coord(match["y2"]),
             )
-            records.append((target_name, coords))
+            records.append((target_name, coords, None))
             position = match.end()
-            while position < len(content) and content[position].isspace():
+            while position < len(stripped) and stripped[position].isspace():
                 position += 1
         if not records:
             raise ValueError("empty token response")
         return records
 
-    fenced = JSON_FENCE.fullmatch(content)
-    result = strict_json(fenced[1] if fenced else content)
+    if profile not in ("json_bbox", "json_cls"):
+        raise ValueError(f"unsupported profile: {profile!r}")
+
+    fenced = JSON_FENCE.fullmatch(stripped)
+    body = fenced[1].strip() if fenced else stripped
+    if not body:
+        raise ValueError("empty JSON response")
+    result = strict_json(body)
     if profile == "json_cls":
+        expected_ordered = list(dict.fromkeys(str(name) for name in targets))
         if (
             not isinstance(result, dict)
-            or result.keys() != set(targets)
+            or set(result.keys()) != set(expected_ordered)
             or not all(type(value) is bool for value in result.values())
         ):
             raise ValueError("classification requires one boolean per target")
-        return result
+        return {name: result[name] for name in expected_ordered}
 
     if not isinstance(result, list):
-        raise TypeError("bounding box response must be a list")
+        raise ValueError("bounding box response must be a list")
     records = []
     for record in result:
-        if not isinstance(record, dict) or record.keys() != {"target", "bbox"}:
-            raise ValueError("bounding box response requires target and bbox")
+        if not isinstance(record, dict):
+            raise ValueError("bounding box record must be an object")
+        keys = set(record.keys())
+        if not _BBOX_REQUIRED_KEYS.issubset(keys) or not keys.issubset(_BBOX_ALLOWED_KEYS):
+            raise ValueError("bounding box record requires target, bbox, and optional confidence")
         target, bbox = record["target"], record["bbox"]
         if (
             not isinstance(target, str)
-            or not target
+            or not target.strip()
             or not isinstance(bbox, list)
             or len(bbox) != 4
         ):
             raise ValueError("invalid bounding box record")
-        records.append((target, bbox))
+        for coord in bbox:
+            if isinstance(coord, bool) or coord is None or isinstance(coord, (dict, list)):
+                raise ValueError("invalid bounding box coordinate type")
+        confidence_raw = record.get("confidence")
+        confidence: float | None = None
+        if confidence_raw is not None:
+            if type(confidence_raw) not in (int, float):
+                raise ValueError("confidence must be a finite number")
+            try:
+                parsed_confidence = float(confidence_raw)
+            except OverflowError as exc:
+                raise ValueError("confidence must be a finite number") from exc
+            if not math.isfinite(parsed_confidence):
+                raise ValueError("confidence must be a finite number")
+            confidence = parsed_confidence
+        records.append((target.strip(), (bbox[0], bbox[1], bbox[2], bbox[3]), confidence))
     return records
+
+
+def parse_response(
+    content: str, profile: str, targets: list[str]
+) -> list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool]:
+    """Parse model content using production parsers when importable, else standalone parity."""
+    if _PROD_GET_PARSER is not None:
+        parser = _PROD_GET_PARSER(profile)
+        parsed = parser.parse(content, targets)
+        if parsed.mode == "CLASSIFICATION":
+            return dict(parsed.classifications or {})
+        return [(det.target_name, det.bbox, det.confidence) for det in parsed.detections]
+    return _parse_response_standalone(content, profile, targets)
+
+
+def parse_content(content: str, profile: str, targets: list[str]) -> list | dict:
+    parsed = parse_response(content, profile, targets)
+    if isinstance(parsed, dict):
+        return parsed
+    return [(target, bbox) for target, bbox, _confidence in parsed]
 
 
 def map_coordinates(
@@ -505,10 +619,12 @@ def filter_detection(
     frame_size: tuple[int, int],
     coord_space: str,
     limits: Guardrails,
+    confidence: float | None = None,
 ) -> dict:
     detection = {
         "target": target,
         "bbox": None,
+        "confidence": confidence,
         "touches_tile_edge": False,
         "filtered_reason": None,
     }
@@ -650,7 +766,7 @@ def probe_batch(
         if attempt["error"] is not None:
             continue
         try:
-            parsed = parse_content(content, args.profile, targets)
+            parsed = parse_response(content, args.profile, targets)
         except (TypeError, ValueError, RecursionError):
             attempt["error"] = "PARSE_ERROR"
             continue
@@ -664,9 +780,17 @@ def probe_batch(
         else:
             detections = [
                 filter_detection(
-                    target, bbox, targets, tile, sent_size, frame_size, args.coord_space, limits
+                    target,
+                    bbox,
+                    targets,
+                    tile,
+                    sent_size,
+                    frame_size,
+                    args.coord_space,
+                    limits,
+                    confidence=confidence,
                 )
-                for target, bbox in parsed
+                for target, bbox, confidence in parsed
             ]
             judgments = detection_judgments(detections, targets, exhaustive)
         return {
@@ -722,9 +846,10 @@ def check_frame(
 ) -> dict:
     batches = []
     tiles = make_tiles(*image.size, mode, args.overlap)
+    image_format = getattr(args, "image_format", PRODUCTION_IMAGE_FORMAT)
     for tile in tiles:
-        sent = resize_to_edge(image.crop(tile.extent), args.max_image_edge)
-        image_url = make_image_url(sent)
+        sent = prepare_sent_view(image, tile, args.max_image_edge)
+        image_url = make_image_url(sent, image_format=image_format)
         for index, start in enumerate(range(0, len(targets), batch_size)):
             selected = list(targets[start : start + batch_size])
             batch = probe_batch(
@@ -907,6 +1032,23 @@ def markdown_report(report: dict) -> str:
         f"- vLLM version — {md_cell(cfg['server_version'])}",
         f"- vLLM APC / cache state — {cfg['apc']} / {cfg['cache_state']}",
         f"- Parser / coordinates — {cfg['profile']} / {cfg['coord_space']}",
+        f"- Parser backend — {md_cell(cfg['parser_backend'])}",
+        (
+            f"- Sent image encoding — {cfg['sent_image_format']} ({cfg['sent_image_mime_type']}, "
+            f"quality={cfg['jpeg_quality']}, "
+            f"matches_production_encoding={cfg['matches_production_encoding']})"
+            if cfg["image_format"] == "jpeg"
+            else (
+                f"- Sent image encoding — {cfg['sent_image_format']} "
+                f"({cfg['sent_image_mime_type']}, "
+                f"matches_production_encoding={cfg['matches_production_encoding']})"
+            )
+        ),
+        *(
+            [f"- Production encoding deviation — {md_cell(cfg['production_deviation'])}"]
+            if cfg.get("production_deviation")
+            else []
+        ),
         f"- Treat detection responses as exhaustive — {cfg['exhaustive_detection']}",
         f"- Bad-frame filter during requests — {cfg['blank_filter']}",
         "",
@@ -1043,6 +1185,15 @@ def arguments() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-image-edge", type=int, default=0, help="0 sends original view dimensions"
     )
+    parser.add_argument(
+        "--image-format",
+        choices=IMAGE_FORMATS,
+        default=PRODUCTION_IMAGE_FORMAT,
+        help=(
+            "sent view image encoding (default: jpeg quality=92 matching production; "
+            "png is an explicit lossless opt-in deviation recorded in the report)"
+        ),
+    )
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument(
@@ -1134,6 +1285,39 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, Image.DecompressionBombError):
         parser.error("could not decode one or more input images")
 
+    image_format = args.image_format
+    matches_prod_encoding = image_format == PRODUCTION_IMAGE_FORMAT
+    sent_mime = "image/jpeg" if image_format == "jpeg" else "image/png"
+    production_deviation = (
+        None
+        if matches_prod_encoding
+        else (
+            f"image_format={image_format} deviates from production "
+            f"{PRODUCTION_IMAGE_FORMAT.upper()} (quality={PRODUCTION_JPEG_QUALITY})"
+        )
+    )
+    encoding_deviations = (
+        []
+        if matches_prod_encoding
+        else [
+            f"image_format={image_format}: lossless PNG used instead of production "
+            f"JPEG quality={PRODUCTION_JPEG_QUALITY}; upload bytes and bandwidth do not "
+            "directly represent production traffic"
+        ]
+    )
+    encoding_note = (
+        f"Upload MB/s is JSON body bytes (including base64 JPEG quality={PRODUCTION_JPEG_QUALITY}, "
+        "matching production) for attempts with an HTTP response per scenario second "
+        if matches_prod_encoding
+        else (
+            "DEVIATION: sent views use lossless PNG (--image-format png) instead of production "
+            f"JPEG (quality={PRODUCTION_JPEG_QUALITY}); upload bytes and bandwidth do not "
+            "directly represent production traffic. "
+            "Upload MB/s is JSON body bytes (including base64 PNG) for attempts "
+            "with an HTTP response per scenario second "
+        )
+    )
+
     report = {
         "verification_status": "UNVERIFIED_SYNTHETIC" if synthetic else "UNVERIFIED",
         "generated_at": datetime.now(timezone.utc).isoformat(),  # noqa: UP017 - Python 3.10.
@@ -1146,12 +1330,21 @@ def main(argv: list[str] | None = None) -> int:
             "apc": args.apc,
             "cache_state": args.cache_state,
             "profile": args.profile,
+            "parser_backend": (
+                "production" if _PROD_GET_PARSER is not None else "standalone_aligned"
+            ),
             "coord_space": args.coord_space,
             "exhaustive_detection": exhaustive,
             "targets": targets,
             "overlap": args.overlap,
             "max_image_edge": args.max_image_edge,
-            "sent_image_format": "PNG",
+            "image_format": image_format,
+            "sent_image_format": image_format.upper(),
+            "sent_image_mime_type": sent_mime,
+            "jpeg_quality": PRODUCTION_JPEG_QUALITY if image_format == "jpeg" else None,
+            "matches_production_encoding": matches_prod_encoding,
+            "production_deviation": production_deviation,
+            "encoding_deviations": encoding_deviations,
             "max_tokens": args.max_tokens,
             "timeout_seconds": args.timeout,
             "retries": args.retries,
@@ -1165,9 +1358,8 @@ def main(argv: list[str] | None = None) -> int:
             "request attempts and aggregation, after shared image decoding and "
             "bad-frame measurement. "
             "A completed frame has successful responses for every planned batch. "
-            "Upload MB/s is JSON body bytes (including base64 PNG) for attempts "
-            "with an HTTP response per scenario second "
-            "(1 MB = 1,000,000 bytes). Attempted bytes include transport failures. "
+            + encoding_note
+            + "(1 MB = 1,000,000 bytes). Attempted bytes include transport failures. "
             "Request latencies include response reads and failed attempts."
         ),
         "blank_filter_comparison": blank_comparison,
