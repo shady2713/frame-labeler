@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from frame_labeler.api.routes.system import is_disk_full
+from frame_labeler.api.routes.system import is_disk_full, mark_enospc
 from frame_labeler.export.planner import (
     ExportIntegrityError,
     ExportMode,
@@ -89,7 +89,7 @@ async def create_task_export(
         )
     except (OSError, sqlite3.Error) as exc:
         if is_disk_full(exc):
-            request.app.state.enospc = True
+            mark_enospc(request.app.state, config.data_dir)
             return JSONResponse(
                 {
                     "error_code": "ENOSPC",

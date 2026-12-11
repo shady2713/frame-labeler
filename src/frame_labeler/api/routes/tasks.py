@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from frame_labeler.api.routes.exports import get_export_lock_state
-from frame_labeler.api.routes.system import is_disk_full
+from frame_labeler.api.routes.system import is_disk_full, mark_enospc
 from frame_labeler.api.schemas import (
     TaskAppendTargetsRequest,
     TaskCreateRequest,
@@ -582,7 +582,7 @@ async def task_events(
 
     def _format_stream_error(exc: Exception) -> str:
         if is_disk_full(exc):
-            app.state.enospc = True
+            mark_enospc(app.state)
             payload = {
                 "task_id": task_id,
                 "error_code": "ENOSPC",

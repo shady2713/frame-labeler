@@ -8,7 +8,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, Response, Upl
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from frame_labeler.api.routes.system import is_disk_full
+from frame_labeler.api.routes.system import is_disk_full, mark_enospc
 from frame_labeler.playground.service import (
     DEFAULT_VIDEO_INTERVAL_SEC,
     DEFAULT_VIDEO_MAX_FRAMES,
@@ -123,7 +123,7 @@ async def upload_playground_media(
         )
     except OSError as exc:
         if is_disk_full(exc):
-            request.app.state.enospc = True
+            mark_enospc(request.app.state)
             return JSONResponse(
                 {
                     "error_code": "ENOSPC",
