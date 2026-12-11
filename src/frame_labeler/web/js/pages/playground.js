@@ -1,0 +1,1141 @@
+import { apiFetch as defaultApiFetch } from "../api.js";
+import {
+  formatPtsMs,
+  formatTargetLabel,
+  renderBboxViewer,
+} from "../components/bbox_viewer.js";
+
+const STYLE_ID = "pg-scoped-styles";
+
+const SCOPED_CSS = `
+.pg-root {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.pg-section {
+  display: grid;
+  gap: 0.9rem;
+  padding-top: 1.15rem;
+  border-top: 1px solid var(--line);
+}
+
+.pg-section:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.pg-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+}
+
+.pg-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.9rem;
+}
+
+.pg-field {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.pg-input,
+.pg-textarea {
+  width: 100%;
+  padding: 0.55rem 0.72rem;
+  border: 1px solid var(--line);
+  border-radius: 0.42rem;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
+}
+
+.pg-textarea {
+  min-height: 4.5rem;
+  resize: vertical;
+}
+
+.pg-input-sm {
+  width: 6.5rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.42rem;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
+}
+
+.pg-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.pg-primary:hover:enabled {
+  background: #1d523f;
+}
+
+.pg-mode-group {
+  display: inline-flex;
+  gap: 0.4rem;
+}
+
+.pg-mode-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: #eaf4ef;
+  color: var(--accent);
+}
+
+.pg-endpoint-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 0.55rem;
+}
+
+.pg-endpoint-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.55rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--paper);
+  cursor: pointer;
+}
+
+.pg-endpoint-card[data-selected="true"] {
+  border-color: var(--accent);
+  background: #f3f9f5;
+}
+
+.pg-endpoint-title {
+  font-weight: 650;
+  color: #192a26;
+  overflow-wrap: anywhere;
+}
+
+.pg-endpoint-meta {
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pg-target-picker {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: #fafbf9;
+}
+
+.pg-target-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+
+.pg-thumb-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.6rem;
+  overflow-x: auto;
+  padding-bottom: 0.25rem;
+}
+
+.pg-thumb-btn {
+  flex: 0 0 auto;
+  width: 7.5rem;
+  padding: 0.35rem;
+  display: grid;
+  gap: 0.3rem;
+  text-align: left;
+  font-weight: 500;
+}
+
+.pg-thumb-btn[aria-current="true"] {
+  border-color: var(--accent);
+  background: #eaf4ef;
+}
+
+.pg-thumb-img {
+  width: 100%;
+  height: 4.25rem;
+  object-fit: cover;
+  border-radius: 0.28rem;
+  background: #101916;
+  display: block;
+}
+
+.pg-thumb-label {
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pg-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.pg-result-card {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  background: #fcfdfc;
+  min-width: 0;
+}
+
+.pg-result-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+
+.pg-metrics-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.9rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.pg-status-badge {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.35rem;
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+
+.pg-status-badge[data-ok="true"] {
+  background: #dff3e8;
+  color: #16593f;
+}
+
+.pg-status-badge[data-ok="false"] {
+  background: #fbedea;
+  color: var(--danger);
+}
+
+.pg-raw-pre {
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: #f4f6f4;
+  color: #192a26;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.pg-table-scroll {
+  overflow-x: auto;
+}
+`;
+
+function ensureStyles() {
+  if (document.getElementById(STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement("style");
+  style.id = STYLE_ID;
+  style.textContent = SCOPED_CSS;
+  document.head.appendChild(style);
+}
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (key === "className") {
+      node.className = value;
+    } else if (key === "textContent") {
+      node.textContent = String(value);
+    } else if (key === "dataset") {
+      for (const [dk, dv] of Object.entries(value)) {
+        node.dataset[dk] = String(dv);
+      }
+    } else if (key in node && key !== "list") {
+      node[key] = value;
+    } else {
+      node.setAttribute(key, String(value));
+    }
+  }
+  for (const child of children) {
+    if (child === null || child === undefined) {
+      continue;
+    }
+    node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function extractItems(payload) {
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  if (payload && Array.isArray(payload.items)) {
+    return payload.items;
+  }
+  return [];
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (num < 1024) {
+    return `${num} B`;
+  }
+  if (num < 1024 * 1024) {
+    return `${(num / 1024).toFixed(1)} KB`;
+  }
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function parseCustomTargetWords(text) {
+  return text
+    .split(/[\n,，;；]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function formatTokens(promptTokens, completionTokens) {
+  if (promptTokens === null || promptTokens === undefined) {
+    if (completionTokens === null || completionTokens === undefined) {
+      return "Token: —";
+    }
+  }
+  const pt = promptTokens ?? "—";
+  const ct = completionTokens ?? "—";
+  return `Token: 输入 ${pt} / 输出 ${ct}`;
+}
+
+export function mount(container, ctx = {}) {
+  ensureStyles();
+  const apiFetch = ctx.apiFetch ?? defaultApiFetch;
+
+  const state = {
+    session: null,
+    selectedFrameName: null,
+    endpoints: Array.isArray(ctx.endpoints) ? ctx.endpoints : [],
+    selectedEndpointIds: new Set(),
+    targets: Array.isArray(ctx.targets) ? ctx.targets : [],
+    selectedTargetIds: new Set(),
+    targetSearch: "",
+    mode: "TARGET_SIMULATION",
+    promptText: "",
+    customTargetsText: "",
+    tileMode: "FULL",
+    tileOverlap: 0.15,
+    showFiltered: true,
+    uploading: false,
+    running: false,
+    lastRun: null,
+    errorMessage: "",
+    infoMessage: "",
+  };
+
+  container.replaceChildren();
+  const root = el("div", { className: "pg-root" });
+  container.appendChild(root);
+
+  const errorNotice = el("p", { className: "notice", hidden: true });
+  const infoNotice = el("p", { className: "muted-note", hidden: true });
+  root.appendChild(errorNotice);
+  root.appendChild(infoNotice);
+
+  function setError(message) {
+    state.errorMessage = message ? String(message) : "";
+    errorNotice.textContent = state.errorMessage;
+    errorNotice.hidden = !state.errorMessage;
+  }
+
+  function setInfo(message) {
+    state.infoMessage = message ? String(message) : "";
+    infoNotice.textContent = state.infoMessage;
+    infoNotice.hidden = !state.infoMessage;
+  }
+
+  // --- Section 1: Upload & Session Frames ---
+  const fileInput = el("input", {
+    type: "file",
+    accept: ".jpg,.jpeg,.png,.webp,.mp4,.mov,.mkv,.avi,.webm,.m4v",
+  });
+  const intervalInput = el("input", {
+    className: "pg-input-sm",
+    type: "number",
+    min: "0.5",
+    max: "3600",
+    step: "0.5",
+    value: "2.0",
+  });
+  const maxFramesInput = el("input", {
+    className: "pg-input-sm",
+    type: "number",
+    min: "1",
+    max: "30",
+    step: "1",
+    value: "8",
+  });
+  const uploadBtn = el("button", {
+    type: "button",
+    className: "pg-primary",
+    textContent: "上传素材",
+  });
+  const clearSessionBtn = el("button", {
+    type: "button",
+    className: "danger",
+    textContent: "清理当前会话",
+    disabled: true,
+  });
+  const sessionMetaLine = el("p", {
+    className: "muted-note",
+    textContent: "尚未上传测试素材。支持单张图片（自动 EXIF 方向烘焙，<= 30 MB）或短视频（<= 500 MB）。",
+  });
+  const thumbStrip = el("div", { className: "pg-thumb-strip", hidden: true });
+  const rawPreviewHost = el("div");
+
+  const uploadSection = el("section", { className: "pg-section" }, [
+    el("div", { className: "pg-toolbar" }, [
+      el("h2", { textContent: "测试素材上传" }),
+      el("div", { className: "pg-row" }, [clearSessionBtn]),
+    ]),
+    el("div", { className: "pg-row" }, [
+      fileInput,
+      el("label", { className: "inline-field" }, [
+        el("span", { textContent: "视频抽帧间隔(秒)" }),
+        intervalInput,
+      ]),
+      el("label", { className: "inline-field" }, [
+        el("span", { textContent: "最大帧数" }),
+        maxFramesInput,
+      ]),
+      uploadBtn,
+    ]),
+    sessionMetaLine,
+    thumbStrip,
+    rawPreviewHost,
+  ]);
+  root.appendChild(uploadSection);
+
+  // --- Section 2: Endpoints & Mode Configuration ---
+  const refreshEndpointsBtn = el("button", { type: "button", textContent: "刷新节点" });
+  const endpointGrid = el("div", { className: "pg-endpoint-grid" });
+  const endpointHint = el("p", { className: "muted-note", hidden: true });
+
+  const modeTargetBtn = el("button", {
+    type: "button",
+    className: "pg-mode-btn",
+    textContent: "目标识别模拟",
+  });
+  modeTargetBtn.setAttribute("aria-pressed", "true");
+  const modeFreeBtn = el("button", {
+    type: "button",
+    className: "pg-mode-btn",
+    textContent: "自由提示词",
+  });
+  modeFreeBtn.setAttribute("aria-pressed", "false");
+
+  // Free prompt controls
+  const promptTextarea = el("textarea", {
+    className: "pg-textarea",
+    placeholder: "输入自定义提示词，例如：请描述图片中的关键目标与所在位置。",
+  });
+  const freePromptBox = el("div", { className: "pg-field", hidden: true }, [
+    el("label", { textContent: "自定义提示词" }),
+    promptTextarea,
+  ]);
+
+  // Target simulation controls
+  const customTargetsTextarea = el("textarea", {
+    className: "pg-textarea",
+    placeholder: "输入测试目标词（逗号、分号或换行分隔），例如：挖掘机, 安全帽, 吊车",
+  });
+  const targetSearchInput = el("input", {
+    className: "pg-input",
+    type: "search",
+    placeholder: "搜索对象库目标名称或分组...",
+  });
+  const targetPickerList = el("div", { className: "pg-target-list" });
+  const targetPickerCount = el("span", { className: "muted-note", textContent: "已选对象库目标: 0" });
+
+  const tileModeSelect = el("select", {}, [
+    el("option", { value: "FULL", textContent: "整图 (FULL)" }),
+    el("option", { value: "GRID_2X2", textContent: "2x2 切片 (GRID_2X2)" }),
+    el("option", { value: "GRID_3X3", textContent: "3x3 切片 (GRID_3X3)" }),
+  ]);
+  const tileOverlapInput = el("input", {
+    className: "pg-input-sm",
+    type: "number",
+    min: "0",
+    max: "0.4",
+    step: "0.05",
+    value: "0.15",
+  });
+  const showFilteredCheckbox = el("input", { type: "checkbox", checked: true });
+
+  const targetSimBox = el("div", { className: "pg-section" }, [
+    el("div", { className: "pg-field" }, [
+      el("label", { textContent: "自定义测试目标词" }),
+      customTargetsTextarea,
+    ]),
+    el("div", { className: "pg-target-picker" }, [
+      el("div", { className: "pg-toolbar" }, [
+        el("strong", { textContent: "从对象库快捷选取（只读）" }),
+        targetPickerCount,
+      ]),
+      targetSearchInput,
+      targetPickerList,
+    ]),
+    el("div", { className: "pg-row" }, [
+      el("label", { className: "inline-field" }, [
+        el("span", { textContent: "切片模式" }),
+        tileModeSelect,
+      ]),
+      el("label", { className: "inline-field" }, [
+        el("span", { textContent: "重叠比例" }),
+        tileOverlapInput,
+      ]),
+      el("label", { className: "checkbox-label" }, [
+        showFilteredCheckbox,
+        el("span", { textContent: "显示被护栏过滤框" }),
+      ]),
+    ]),
+  ]);
+
+  const runBtn = el("button", {
+    type: "button",
+    className: "pg-primary",
+    textContent: "开始测试",
+    disabled: true,
+  });
+
+  const configSection = el("section", { className: "pg-section" }, [
+    el("div", { className: "pg-toolbar" }, [
+      el("h2", { textContent: "模型节点与测试模式" }),
+      refreshEndpointsBtn,
+    ]),
+    endpointHint,
+    endpointGrid,
+    el("div", { className: "pg-toolbar" }, [
+      el("div", { className: "pg-mode-group" }, [modeTargetBtn, modeFreeBtn]),
+      runBtn,
+    ]),
+    freePromptBox,
+    targetSimBox,
+  ]);
+  root.appendChild(configSection);
+
+  // --- Section 3: Comparison Results ---
+  const resultsSummary = el("span", { className: "muted-note", textContent: "暂无测试结果" });
+  const compareGrid = el("div", { className: "pg-compare-grid" });
+  const resultsSection = el("section", { className: "pg-section" }, [
+    el("div", { className: "pg-toolbar" }, [
+      el("h2", { textContent: "多节点并排对比结果" }),
+      resultsSummary,
+    ]),
+    compareGrid,
+  ]);
+  root.appendChild(resultsSection);
+
+  function updateControlsState() {
+    uploadBtn.disabled = state.uploading;
+    uploadBtn.textContent = state.uploading ? "上传处理中..." : "上传素材";
+    clearSessionBtn.disabled = !state.session || state.running || state.uploading;
+    runBtn.disabled =
+      state.running ||
+      state.uploading ||
+      !state.session ||
+      state.selectedEndpointIds.size === 0;
+    runBtn.textContent = state.running ? "并发测试运行中..." : "开始测试";
+  }
+
+  function renderModeVisibility() {
+    const isFree = state.mode === "FREE_PROMPT";
+    modeTargetBtn.setAttribute("aria-pressed", String(!isFree));
+    modeFreeBtn.setAttribute("aria-pressed", String(isFree));
+    freePromptBox.hidden = !isFree;
+    targetSimBox.hidden = isFree;
+  }
+
+  function renderEndpoints() {
+    endpointGrid.replaceChildren();
+    const enabled = state.endpoints.filter((ep) => ep.enabled && !ep.archived);
+    const validIds = new Set(enabled.map((ep) => String(ep.endpoint_id)));
+    for (const id of [...state.selectedEndpointIds]) {
+      if (!validIds.has(id)) {
+        state.selectedEndpointIds.delete(id);
+      }
+    }
+    if (state.selectedEndpointIds.size === 0 && enabled.length > 0) {
+      state.selectedEndpointIds.add(String(enabled[0].endpoint_id));
+    }
+
+    if (!enabled.length) {
+      endpointHint.textContent = "暂无已启用的模型节点，请先在设置页添加并启用模型节点。";
+      endpointHint.hidden = false;
+      updateControlsState();
+      return;
+    }
+    endpointHint.hidden = true;
+
+    for (const ep of enabled) {
+      const epId = String(ep.endpoint_id);
+      const checked = state.selectedEndpointIds.has(epId);
+      const checkbox = el("input", { type: "checkbox", checked });
+      const card = el(
+        "label",
+        { className: "pg-endpoint-card", dataset: { selected: String(checked) } },
+        [
+          checkbox,
+          el("div", {}, [
+            el("div", { className: "pg-endpoint-title", textContent: ep.name || epId }),
+            el("div", {
+              className: "pg-endpoint-meta",
+              textContent: `${ep.model || "—"} · ${ep.mode || "—"} · ${ep.parser_profile || "—"} · 并发 ${ep.max_concurrency ?? "—"}`,
+            }),
+          ]),
+        ]
+      );
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          state.selectedEndpointIds.add(epId);
+        } else {
+          state.selectedEndpointIds.delete(epId);
+        }
+        card.dataset.selected = String(checkbox.checked);
+        updateControlsState();
+      });
+      endpointGrid.appendChild(card);
+    }
+    updateControlsState();
+  }
+
+  function renderTargetPicker() {
+    targetPickerList.replaceChildren();
+    targetPickerCount.textContent = `已选对象库目标: ${state.selectedTargetIds.size}`;
+    const activeTargets = state.targets.filter((t) => !t.archived);
+    const query = state.targetSearch.trim().toLowerCase();
+    const filtered = query
+      ? activeTargets.filter((t) => {
+          const name = String(t.name || "").toLowerCase();
+          const group = String(t.group_name || "").toLowerCase();
+          const desc = String(t.description || "").toLowerCase();
+          return name.includes(query) || group.includes(query) || desc.includes(query);
+        })
+      : activeTargets;
+
+    if (!filtered.length) {
+      targetPickerList.appendChild(
+        el("span", {
+          className: "muted-note",
+          textContent: activeTargets.length ? "无匹配对象库目标。" : "对象库为空或尚未加载。",
+        })
+      );
+      return;
+    }
+
+    for (const target of filtered.slice(0, 120)) {
+      const tid = String(target.target_id);
+      const checkbox = el("input", {
+        type: "checkbox",
+        checked: state.selectedTargetIds.has(tid),
+      });
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          state.selectedTargetIds.add(tid);
+        } else {
+          state.selectedTargetIds.delete(tid);
+        }
+        targetPickerCount.textContent = `已选对象库目标: ${state.selectedTargetIds.size}`;
+      });
+      const labelText = target.group_name
+        ? `${target.name} (${target.group_name})`
+        : String(target.name);
+      targetPickerList.appendChild(
+        el("label", { className: "checkbox-label" }, [checkbox, el("span", { textContent: labelText })])
+      );
+    }
+  }
+
+  function getSelectedSessionFrame() {
+    if (!state.session || !Array.isArray(state.session.frames) || !state.session.frames.length) {
+      return null;
+    }
+    return (
+      state.session.frames.find((f) => f.file_name === state.selectedFrameName) ??
+      state.session.frames[0]
+    );
+  }
+
+  function renderSessionFrames() {
+    thumbStrip.replaceChildren();
+    rawPreviewHost.replaceChildren();
+
+    if (!state.session) {
+      sessionMetaLine.textContent =
+        "尚未上传测试素材。支持单张图片（自动 EXIF 方向烘焙，<= 30 MB）或短视频（<= 500 MB）。";
+      thumbStrip.hidden = true;
+      updateControlsState();
+      return;
+    }
+
+    const frames = state.session.frames || [];
+    const activeFrame = getSelectedSessionFrame();
+    if (activeFrame) {
+      state.selectedFrameName = activeFrame.file_name;
+    }
+
+    sessionMetaLine.textContent =
+      `会话 ${state.session.session_id} · ${state.session.media_type} · ${state.session.original_filename} · ` +
+      `${frames.length} 帧 · 占用 ${formatBytes(state.session.size_bytes)}`;
+
+    if (frames.length > 1) {
+      thumbStrip.hidden = false;
+      for (const frame of frames) {
+        const isCurrent = frame.file_name === state.selectedFrameName;
+        const img = el("img", {
+          className: "pg-thumb-img",
+          src: frame.image_url,
+          alt: frame.file_name,
+          loading: "lazy",
+        });
+        const label =
+          frame.target_t_ms !== null && frame.target_t_ms !== undefined
+            ? `#${frame.frame_index + 1} · ${(frame.target_t_ms / 1000).toFixed(1)}s`
+            : `#${frame.frame_index + 1} · ${frame.file_name}`;
+        const btn = el("button", { type: "button", className: "pg-thumb-btn" }, [
+          img,
+          el("span", { className: "pg-thumb-label", textContent: label }),
+        ]);
+        if (isCurrent) {
+          btn.setAttribute("aria-current", "true");
+        }
+        btn.addEventListener("click", () => {
+          state.selectedFrameName = frame.file_name;
+          renderSessionFrames();
+          renderResults();
+        });
+        thumbStrip.appendChild(btn);
+      }
+    } else {
+      thumbStrip.hidden = true;
+    }
+
+    // Show upright uploaded frame preview before the first run completes.
+    if (!state.lastRun && activeFrame) {
+      const caption = el("p", {
+        className: "muted-note",
+        textContent:
+          `正立坐标基准预览: ${activeFrame.file_name} (${activeFrame.width}x${activeFrame.height})` +
+          (activeFrame.target_t_ms !== null && activeFrame.target_t_ms !== undefined
+            ? ` · PTS: ${formatPtsMs(activeFrame.actual_pts_ms)}`
+            : ""),
+      });
+      const stageWrap = el("div");
+      renderBboxViewer(
+        stageWrap,
+        {
+          file_name: activeFrame.file_name,
+          width: activeFrame.width,
+          height: activeFrame.height,
+          detections: [],
+        },
+        { imageUrl: activeFrame.image_url, showFiltered: false }
+      );
+      rawPreviewHost.appendChild(caption);
+      rawPreviewHost.appendChild(stageWrap);
+    }
+    updateControlsState();
+  }
+
+  function renderDetectionRows(frameResult) {
+    const detections = Array.isArray(frameResult.detections) ? frameResult.detections : [];
+    const table = el("table", { className: "data-table" }, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { textContent: "目标" }),
+          el("th", { textContent: "状态 / 过滤原因" }),
+          el("th", { textContent: "坐标 (x, y, w, h)" }),
+          el("th", { textContent: "置信度" }),
+          el("th", { textContent: "切片" }),
+        ]),
+      ]),
+    ]);
+    const tbody = el("tbody");
+    if (!detections.length) {
+      tbody.appendChild(
+        el("tr", {}, [
+          el("td", {
+            colSpan: 5,
+            className: "muted-note",
+            textContent: "无检测框记录。",
+          }),
+        ])
+      );
+    } else {
+      for (const det of detections) {
+        let statusText = "有效";
+        if (det.filtered_reason) {
+          statusText = `已过滤: ${det.filtered_reason}`;
+        } else if (det.suppressed_by !== null && det.suppressed_by !== undefined) {
+          statusText = `NMS 抑制 (#${det.suppressed_by})`;
+        } else if (det.touches_tile_edge) {
+          statusText = "有效 (触切片边)";
+        }
+        const coordText = `${Number(det.x).toFixed(1)}, ${Number(det.y).toFixed(1)}, ${Number(det.w).toFixed(1)}, ${Number(det.h).toFixed(1)}`;
+        const confText =
+          det.confidence !== null && det.confidence !== undefined
+            ? Number(det.confidence).toFixed(3)
+            : "—";
+        tbody.appendChild(
+          el("tr", {}, [
+            el("td", { textContent: det.target_name || det.target_id }),
+            el("td", { textContent: statusText }),
+            el("td", { textContent: coordText }),
+            el("td", { textContent: confText }),
+            el("td", { textContent: String(det.tile_index ?? 0) }),
+          ])
+        );
+      }
+    }
+    table.appendChild(tbody);
+    return el("div", { className: "pg-table-scroll" }, [table]);
+  }
+
+  function renderJudgmentTable(frameResult) {
+    const judgments = Array.isArray(frameResult.judgments) ? frameResult.judgments : [];
+    const table = el("table", { className: "data-table" }, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { textContent: "目标" }),
+          el("th", { textContent: "判定" }),
+          el("th", { textContent: "视图覆盖" }),
+          el("th", { textContent: "原因" }),
+        ]),
+      ]),
+    ]);
+    const tbody = el("tbody");
+    for (const item of judgments) {
+      const pill = el("span", {
+        className: "label-pill",
+        dataset: { state: item.status },
+        textContent: formatTargetLabel(item),
+      });
+      const judged = Number(item.positive_views || 0) + Number(item.negative_views || 0);
+      const cov = `${judged}/${item.total_views ?? 1}${item.partial_coverage ? "（不完整）" : ""}`;
+      tbody.appendChild(
+        el("tr", {}, [
+          el("td", { textContent: item.name || item.target_id }),
+          el("td", {}, [pill]),
+          el("td", { textContent: cov }),
+          el("td", { textContent: item.reasons?.length ? item.reasons.join("; ") : "—" }),
+        ])
+      );
+    }
+    table.appendChild(tbody);
+    return el("div", { className: "pg-table-scroll" }, [table]);
+  }
+
+  function renderResults() {
+    compareGrid.replaceChildren();
+    if (!state.lastRun || !Array.isArray(state.lastRun.results)) {
+      resultsSummary.textContent = "暂无测试结果";
+      return;
+    }
+
+    const run = state.lastRun;
+    const activeFrameName =
+      state.selectedFrameName ?? (run.frames?.[0]?.file_name || null);
+    resultsSummary.textContent =
+      `模式: ${run.mode === "FREE_PROMPT" ? "自由提示词" : `目标识别模拟 (${run.tile_mode})`} · ` +
+      `对比节点: ${run.results.length} · 当前帧: ${activeFrameName || "—"}`;
+
+    for (const epResult of run.results) {
+      const card = el("article", { className: "pg-result-card" });
+
+      const badge = el("span", {
+        className: "pg-status-badge",
+        dataset: { ok: String(Boolean(epResult.ok)) },
+        textContent: epResult.ok ? "成功" : epResult.error_code || "失败",
+      });
+      card.appendChild(
+        el("div", { className: "pg-result-header" }, [
+          el("div", {}, [
+            el("h3", { textContent: epResult.endpoint_name || epResult.endpoint_id }),
+            el("p", {
+              className: "pg-endpoint-meta",
+              textContent: `${epResult.model} · ${epResult.mode} (${epResult.parser_profile})`,
+            }),
+          ]),
+          badge,
+        ])
+      );
+
+      const frameResult =
+        (epResult.frames || []).find((f) => f.file_name === activeFrameName) ??
+        (epResult.frames || [])[0] ??
+        null;
+
+      const latencyMs = frameResult ? frameResult.latency_ms : epResult.latency_ms;
+      const pTokens = frameResult ? frameResult.prompt_tokens : epResult.prompt_tokens;
+      const cTokens = frameResult ? frameResult.completion_tokens : epResult.completion_tokens;
+      const finishReason = frameResult?.finish_reason ?? "—";
+
+      card.appendChild(
+        el("div", { className: "pg-metrics-bar" }, [
+          el("span", { textContent: `耗时: ${latencyMs ?? 0} ms` }),
+          el("span", { textContent: formatTokens(pTokens, cTokens) }),
+          el("span", { textContent: `finish_reason: ${finishReason}` }),
+        ])
+      );
+
+      const errMsg = frameResult?.error_message || epResult.error_message;
+      if (errMsg) {
+        card.appendChild(el("p", { className: "notice", textContent: errMsg }));
+      }
+
+      if (frameResult) {
+        const viewerHost = el("div");
+        renderBboxViewer(
+          viewerHost,
+          {
+            file_name: frameResult.file_name,
+            width: frameResult.width,
+            height: frameResult.height,
+            detections: Array.isArray(frameResult.detections) ? frameResult.detections : [],
+          },
+          {
+            imageUrl: frameResult.image_url,
+            showFiltered: state.showFiltered,
+          }
+        );
+        card.appendChild(viewerHost);
+
+        if (run.mode === "TARGET_SIMULATION") {
+          const validCnt = (frameResult.valid_detections || []).length;
+          const filteredCnt = (frameResult.filtered_detections || []).length;
+          const suppressedCnt = (frameResult.suppressed_detections || []).length;
+          card.appendChild(
+            el("p", {
+              className: "muted-note",
+              textContent:
+                `尺寸 ${frameResult.width}x${frameResult.height} · 有效框 ${validCnt} · ` +
+                `过滤框 ${filteredCnt} · NMS 抑制 ${suppressedCnt}` +
+                (frameResult.target_t_ms !== null && frameResult.target_t_ms !== undefined
+                  ? ` · PTS: ${formatPtsMs(frameResult.actual_pts_ms)}`
+                  : ""),
+            })
+          );
+          card.appendChild(renderJudgmentTable(frameResult));
+          card.appendChild(renderDetectionRows(frameResult));
+        }
+
+        const rawPre = el("pre", { className: "pg-raw-pre" });
+        // SECURITY: strictly assign textContent to block XSS from raw model text.
+        rawPre.textContent =
+          frameResult.raw_text !== undefined && frameResult.raw_text !== null && frameResult.raw_text !== ""
+            ? String(frameResult.raw_text)
+            : "(无原始响应文本)";
+        card.appendChild(el("h3", { textContent: "模型原始输出（纯文本）" }));
+        card.appendChild(rawPre);
+      }
+
+      compareGrid.appendChild(card);
+    }
+  }
+
+  async function loadMetadata() {
+    const [epRes, tgtRes] = await Promise.allSettled([
+      apiFetch("/api/endpoints"),
+      apiFetch("/api/targets"),
+    ]);
+    if (epRes.status === "fulfilled") {
+      state.endpoints = extractItems(epRes.value);
+    }
+    if (tgtRes.status === "fulfilled") {
+      state.targets = extractItems(tgtRes.value);
+    }
+    renderEndpoints();
+    renderTargetPicker();
+  }
+
+  async function handleUpload() {
+    const file = fileInput.files?.[0];
+    if (!file) {
+      setError("请先选择要上传的图片或短视频文件。");
+      return;
+    }
+    setError("");
+    setInfo("");
+    state.uploading = true;
+    updateControlsState();
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("interval_sec", String(intervalInput.value || "2.0"));
+      form.append("max_frames", String(maxFramesInput.value || "8"));
+      const uploaded = await apiFetch("/api/playground/upload", {
+        method: "POST",
+        body: form,
+      });
+      state.session = uploaded;
+      state.selectedFrameName = uploaded.frames?.[0]?.file_name ?? null;
+      state.lastRun = null;
+      setInfo(`素材已上传并完成预处理：共 ${uploaded.frame_count} 帧。`);
+      renderSessionFrames();
+      renderResults();
+    } catch (error) {
+      setError(error.message || "素材上传失败");
+    } finally {
+      state.uploading = false;
+      updateControlsState();
+    }
+  }
+
+  async function handleClearSession() {
+    if (!state.session) {
+      return;
+    }
+    const sid = state.session.session_id;
+    setError("");
+    try {
+      await apiFetch(`/api/playground/sessions/${encodeURIComponent(sid)}`, {
+        method: "DELETE",
+      });
+      state.session = null;
+      state.selectedFrameName = null;
+      state.lastRun = null;
+      fileInput.value = "";
+      setInfo(`会话 ${sid} 已清理。`);
+      renderSessionFrames();
+      renderResults();
+    } catch (error) {
+      setError(error.message || "清理会话失败");
+    }
+  }
+
+  async function handleRun() {
+    if (!state.session) {
+      setError("请先上传测试素材。");
+      return;
+    }
+    const endpointIds = [...state.selectedEndpointIds];
+    if (!endpointIds.length) {
+      setError("请至少勾选 1 个已启用的模型节点。");
+      return;
+    }
+
+    const payload = {
+      session_id: state.session.session_id,
+      endpoint_ids: endpointIds,
+      mode: state.mode,
+    };
+
+    if (state.mode === "FREE_PROMPT") {
+      const prompt = promptTextarea.value.trim();
+      if (!prompt) {
+        setError("请输入自由提示词。");
+        return;
+      }
+      payload.prompt = prompt;
+    } else {
+      const customWords = parseCustomTargetWords(customTargetsTextarea.value);
+      const targetIds = [...state.selectedTargetIds];
+      if (!customWords.length && !targetIds.length) {
+        setError("请输入至少 1 个测试目标词或从对象库勾选目标。");
+        return;
+      }
+      payload.targets = customWords;
+      payload.target_ids = targetIds;
+      payload.tile_mode = tileModeSelect.value || "FULL";
+      payload.tile_overlap =
+        tileOverlapInput.value === "" ? 0.15 : Number(tileOverlapInput.value);
+    }
+
+    setError("");
+    setInfo("");
+    state.running = true;
+    updateControlsState();
+    try {
+      const runResult = await apiFetch("/api/playground/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.lastRun = runResult;
+      renderSessionFrames();
+      renderResults();
+    } catch (error) {
+      setError(error.message || "测试运行失败");
+    } finally {
+      state.running = false;
+      updateControlsState();
+    }
+  }
+
+  uploadBtn.addEventListener("click", handleUpload);
+  clearSessionBtn.addEventListener("click", handleClearSession);
+  refreshEndpointsBtn.addEventListener("click", loadMetadata);
+  runBtn.addEventListener("click", handleRun);
+
+  modeTargetBtn.addEventListener("click", () => {
+    state.mode = "TARGET_SIMULATION";
+    renderModeVisibility();
+  });
+  modeFreeBtn.addEventListener("click", () => {
+    state.mode = "FREE_PROMPT";
+    renderModeVisibility();
+  });
+  targetSearchInput.addEventListener("input", () => {
+    state.targetSearch = targetSearchInput.value;
+    renderTargetPicker();
+  });
+  showFilteredCheckbox.addEventListener("change", () => {
+    state.showFiltered = showFilteredCheckbox.checked;
+    renderResults();
+  });
+
+  renderModeVisibility();
+  renderEndpoints();
+  renderTargetPicker();
+  renderSessionFrames();
+  renderResults();
+  loadMetadata();
+
+  function cleanup() {
+    container.replaceChildren();
+  }
+
+  return {
+    refresh: loadMetadata,
+    unmount: cleanup,
+    destroy: cleanup,
+  };
+}
