@@ -636,8 +636,14 @@ export function mount(container, ctx = {}) {
 
   async function loadTaskExportState(taskId, monitor = null) {
     const seq = ++loadSeq;
-    currentTaskId = taskId || null;
-    currentMonitor = monitor || currentMonitor;
+    const normalizedTaskId = taskId || null;
+    if (!normalizedTaskId || normalizedTaskId !== currentTaskId) {
+      currentMonitor = monitor || null;
+      currentTaskSummary = null;
+    } else if (monitor) {
+      currentMonitor = monitor;
+    }
+    currentTaskId = normalizedTaskId;
 
     if (!currentTaskId) {
       emptyNotice.hidden = false;
@@ -659,7 +665,7 @@ export function mount(container, ctx = {}) {
         apiFetch(`/api/tasks/${encodeURIComponent(currentTaskId)}`),
         apiFetch(`/api/tasks/${encodeURIComponent(currentTaskId)}/exports`),
       ]);
-      if (destroyed || seq !== loadSeq || currentTaskId !== taskId) {
+      if (destroyed || seq !== loadSeq || currentTaskId !== normalizedTaskId) {
         return;
       }
 
@@ -758,16 +764,22 @@ export function mount(container, ctx = {}) {
 
   return {
     onActivate(taskId, monitor = null) {
-      if (taskId !== currentTaskId) {
+      const normalizedTaskId = taskId || null;
+      if (!normalizedTaskId || normalizedTaskId !== currentTaskId) {
+        currentMonitor = null;
+        currentTaskSummary = null;
         selectedExport = null;
         useTargetSubset = false;
         subsetCheckbox.checked = false;
         targetSubsetBox.hidden = true;
       }
-      return loadTaskExportState(taskId, monitor);
+      return loadTaskExportState(normalizedTaskId, monitor);
     },
     refresh(taskId = null, monitor = null) {
-      return loadTaskExportState(taskId ?? currentTaskId, monitor ?? currentMonitor);
+      const targetTaskId = taskId ?? currentTaskId;
+      const nextMonitor =
+        targetTaskId === currentTaskId ? (monitor ?? currentMonitor) : monitor;
+      return loadTaskExportState(targetTaskId, nextMonitor);
     },
     destroy() {
       destroyed = true;

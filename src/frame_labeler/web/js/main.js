@@ -74,6 +74,9 @@ function renderPage() {
   tasksPanel.hidden = !showTasks;
   workspacePanel.hidden = !showWorkspace;
 
+  if (!showSettings && settingsController?.pausePolling) {
+    settingsController.pausePolling();
+  }
   if (!showWorkspace && workspaceController?.pauseStream) {
     workspaceController.pauseStream();
   }
@@ -82,6 +85,7 @@ function renderPage() {
     if (!settingsController) {
       settingsController = mountSettings(settingsPanel, pageContext);
     } else {
+      settingsController.resumePolling?.();
       settingsController.refresh();
     }
   } else if (showTargets) {
@@ -106,11 +110,12 @@ function renderPage() {
     const requestedTaskId = pendingWorkspaceTaskId;
     pendingWorkspaceTaskId = null;
     if (!workspaceController) {
-      workspaceController = mountWorkspace(workspacePanel, pageContext);
-      if (requestedTaskId) {
-        workspaceController.refresh(requestedTaskId);
-      }
+      workspaceController = mountWorkspace(workspacePanel, {
+        ...pageContext,
+        initialTaskId: requestedTaskId,
+      });
     } else {
+      workspaceController.resumeStream?.(false);
       workspaceController.refresh(requestedTaskId);
     }
   }

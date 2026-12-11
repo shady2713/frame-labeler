@@ -155,7 +155,10 @@ export function mount(container, ctx = {}) {
   const diskFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
   let unmounted = false;
+  let pollingPaused = false;
   let statusTimer = null;
+  let statusPollSeq = 0;
+  let lastPid = null;
   let serviceRunning = false;
   let shutdownPending = false;
   let shutdownAccepted = false;
@@ -225,7 +228,22 @@ export function mount(container, ctx = {}) {
   servicePanel.appendChild(serviceFooter);
   root.appendChild(servicePanel);
 
+  function clearStatusTimer() {
+    if (statusTimer !== null) {
+      window.clearTimeout(statusTimer);
+      statusTimer = null;
+    }
+  }
+
   function renderServiceStatus(status) {
+    if (lastPid !== null && status.pid !== lastPid && status.status === "running") {
+      shutdownAccepted = false;
+      shutdownMsg.textContent = "";
+    }
+    if (status.pid !== undefined && status.pid !== null) {
+      lastPid = status.pid;
+    }
+
     const host = status.host.includes(":") ? `[${status.host}]` : status.host;
     statusValues.binding.textContent = `${host}:${status.port}`;
     statusValues.disk.textContent = `${diskFormat.format(status.disk_free_gb)} GB`;
@@ -260,24 +278,43 @@ export function mount(container, ctx = {}) {
   }
 
   async function pollSystemStatus() {
-    if (unmounted) {
+    if (unmounted || pollingPaused) {
       return;
     }
+    const seq = ++statusPollSeq;
+    clearStatusTimer();
     try {
       const status = await apiFetch("/api/system/status");
-      if (!unmounted) {
+      if (!unmounted && seq === statusPollSeq) {
         renderServiceStatus(status);
       }
     } catch {
-      if (!unmounted) {
+      if (!unmounted && seq === statusPollSeq) {
         serviceRunning = false;
         serviceBadge.textContent = shutdownAccepted ? "服务已停止" : "连接中断";
         serviceBadge.dataset.tone = "danger";
         shutdownBtn.disabled = true;
       }
     }
-    if (!unmounted) {
+    if (!unmounted && !pollingPaused && seq === statusPollSeq) {
       statusTimer = window.setTimeout(pollSystemStatus, 4000);
+    }
+  }
+
+  function pausePolling() {
+    pollingPaused = true;
+    statusPollSeq += 1;
+    clearStatusTimer();
+  }
+
+  function resumePolling() {
+    if (unmounted) {
+      return;
+    }
+    const wasPaused = pollingPaused;
+    pollingPaused = false;
+    if (wasPaused || statusTimer === null) {
+      pollSystemStatus();
     }
   }
 
@@ -1043,7 +1080,7 @@ export function mount(container, ctx = {}) {
     { value: "GRID_3X3", label: "GRID_3X3（3x3 切片 9 视图）" },
   ]);
   const tileOverlapInput = makeNumberInput("fl-inf-overlap", { step: "0.01", min: 0, max: 0.4 });
-  const nmsIouInput = makeNumberInput("fl-inf-nms", { step: "0.05", min: 0.01, max: 1 });
+  const nmsIouInput = makeNumberInput("fl-inf-nms", { step: "0.01", min: 0.01, max: 1 });
   const minBoxPxInput = makeNumberInput("fl-inf-minbox", { step: 1, min: 0, max: 4096 });
   const maxBoxCovInput = makeNumberInput("fl-inf-maxcov", { step: "0.01", min: 0.01, max: 1 });
   const fullTileCovInput = makeNumberInput("fl-inf-tilecov", { step: "0.01", min: 0, max: 1 });
@@ -1176,10 +1213,7 @@ export function mount(container, ctx = {}) {
 
   const unmount = () => {
     unmounted = true;
-    if (statusTimer !== null) {
-      window.clearTimeout(statusTimer);
-      statusTimer = null;
-    }
+    pausePolling();
     dirPicker.destroy();
   };
 
@@ -1190,6 +1224,8 @@ export function mount(container, ctx = {}) {
         loadEndpoints();
       }
     },
+    pausePolling,
+    resumePolling,
     unmount,
     destroy: unmount,
   };
