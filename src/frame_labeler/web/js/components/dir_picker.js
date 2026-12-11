@@ -1,0 +1,608 @@
+import { apiFetch as defaultApiFetch } from "../api.js";
+
+const DIR_PICKER_STYLE_ID = "fl-dir-picker-styles";
+
+function ensureDirPickerStyles() {
+  if (document.getElementById(DIR_PICKER_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement("style");
+  style.id = DIR_PICKER_STYLE_ID;
+  style.textContent = [
+    ".fl-dir-picker {",
+    "  border: 1px solid var(--line, #d7dfd7);",
+    "  border-radius: 0.55rem;",
+    "  background: var(--paper, #fff);",
+    "  overflow: hidden;",
+    "}",
+    ".fl-dir-picker-bar {",
+    "  display: flex;",
+    "  flex-wrap: wrap;",
+    "  align-items: center;",
+    "  justify-content: space-between;",
+    "  gap: 0.5rem;",
+    "  padding: 0.65rem 0.85rem;",
+    "  border-bottom: 1px solid var(--line, #d7dfd7);",
+    "  background: #f7f9f7;",
+    "}",
+    ".fl-dir-picker-actions {",
+    "  display: flex;",
+    "  flex-wrap: wrap;",
+    "  gap: 0.45rem;",
+    "}",
+    ".fl-dir-picker-actions button {",
+    "  padding: 0.32rem 0.65rem;",
+    "  font-size: 0.84rem;",
+    "}",
+    ".fl-dir-picker-body {",
+    "  max-height: 24rem;",
+    "  overflow-y: auto;",
+    "  padding: 0.55rem 0.75rem;",
+    "}",
+    ".fl-tree-list {",
+    "  list-style: none;",
+    "  margin: 0;",
+    "  padding: 0;",
+    "  display: grid;",
+    "  gap: 0.25rem;",
+    "}",
+    ".fl-tree-children {",
+    "  margin: 0.25rem 0 0.25rem 1.35rem;",
+    "  padding-left: 0.65rem;",
+    "  border-left: 1px dashed var(--line, #d7dfd7);",
+    "}",
+    ".fl-tree-row {",
+    "  display: flex;",
+    "  align-items: center;",
+    "  gap: 0.45rem;",
+    "  padding: 0.24rem 0.35rem;",
+    "  border-radius: 0.35rem;",
+    "}",
+    ".fl-tree-row:hover {",
+    "  background: #f2f6f3;",
+    "}",
+    ".fl-tree-toggle {",
+    "  width: 1.5rem;",
+    "  height: 1.5rem;",
+    "  padding: 0;",
+    "  display: inline-flex;",
+    "  align-items: center;",
+    "  justify-content: center;",
+    "  font-size: 0.82rem;",
+    "  line-height: 1;",
+    "  flex-shrink: 0;",
+    "}",
+    ".fl-tree-spacer {",
+    "  width: 1.5rem;",
+    "  flex-shrink: 0;",
+    "}",
+    ".fl-tree-label {",
+    "  display: inline-flex;",
+    "  align-items: center;",
+    "  gap: 0.45rem;",
+    "  flex: 1;",
+    "  min-width: 0;",
+    "  cursor: pointer;",
+    "}",
+    ".fl-tree-name {",
+    "  overflow-wrap: anywhere;",
+    "  font-size: 0.9rem;",
+    "}",
+    ".fl-tree-tag {",
+    "  display: inline-block;",
+    "  padding: 0.05rem 0.4rem;",
+    "  border-radius: 0.28rem;",
+    "  font-size: 0.75rem;",
+    "  background: #eaf1ed;",
+    "  color: #2f4d41;",
+    "  flex-shrink: 0;",
+    "}",
+    ".fl-tree-meta {",
+    "  color: var(--muted, #506158);",
+    "  font-size: 0.8rem;",
+    "  flex-shrink: 0;",
+    "}",
+  ].join("\n");
+  document.head.appendChild(style);
+}
+
+function isDescendantPath(candidate, parentDir) {
+  if (candidate === parentDir) {
+    return false;
+  }
+  if (parentDir === "/") {
+    return candidate.startsWith("/") && candidate.length > 1;
+  }
+  return candidate.startsWith(`${parentDir}/`);
+}
+
+function formatFileSize(bytes) {
+  const value = Number(bytes || 0);
+  if (value >= 1024 * 1024 * 1024) {
+    return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (value >= 1024 * 1024) {
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (value >= 1024) {
+    return `${(value / 1024).toFixed(1)} KB`;
+  }
+  return `${value} B`;
+}
+
+export function createDirPicker(options = {}) {
+  ensureDirPickerStyles();
+  const fetchFn = options.apiFetch ?? defaultApiFetch;
+  const onSelectionChange =
+    typeof options.onSelectionChange === "function" ? options.onSelectionChange : null;
+
+  const selectedDirs = new Set();
+  const selectedFiles = new Set();
+  const expanded = new Set();
+  const loadingDirs = new Set();
+  const nodeCache = new Map();
+  const parentMap = new Map();
+  let rootItems = [];
+  let loadError = "";
+  let destroyed = false;
+
+  const element = document.createElement("div");
+  element.className = "fl-dir-picker";
+
+  const bar = document.createElement("div");
+  bar.className = "fl-dir-picker-bar";
+
+  const summaryEl = document.createElement("span");
+  summaryEl.className = "muted-note";
+  summaryEl.textContent = "已选 0 项";
+  bar.appendChild(summaryEl);
+
+  const actions = document.createElement("div");
+  actions.className = "fl-dir-picker-actions";
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.textContent = "刷新目录";
+  actions.appendChild(refreshBtn);
+
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.textContent = "清空已选";
+  actions.appendChild(clearBtn);
+
+  bar.appendChild(actions);
+  element.appendChild(bar);
+
+  const body = document.createElement("div");
+  body.className = "fl-dir-picker-body";
+  element.appendChild(body);
+
+  function isCoveredBySelectedAncestor(targetPath) {
+    for (const dirPath of selectedDirs) {
+      if (isDescendantPath(targetPath, dirPath)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findSelectedAncestor(targetPath) {
+    for (const dirPath of selectedDirs) {
+      if (isDescendantPath(targetPath, dirPath)) {
+        return dirPath;
+      }
+    }
+    return null;
+  }
+
+  function hasSelectedDescendant(dirPath) {
+    for (const item of selectedDirs) {
+      if (isDescendantPath(item, dirPath)) {
+        return true;
+      }
+    }
+    for (const item of selectedFiles) {
+      if (isDescendantPath(item, dirPath)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getSelectedPaths() {
+    return [...selectedDirs, ...selectedFiles].sort();
+  }
+
+  function emitSelection() {
+    const paths = getSelectedPaths();
+    summaryEl.textContent = `已选 ${paths.length} 项（${selectedDirs.size} 个目录，${selectedFiles.size} 个视频）`;
+    if (onSelectionChange) {
+      onSelectionChange(paths);
+    }
+  }
+
+  function removeDescendantsOf(dirPath) {
+    for (const item of [...selectedDirs]) {
+      if (isDescendantPath(item, dirPath)) {
+        selectedDirs.delete(item);
+      }
+    }
+    for (const item of [...selectedFiles]) {
+      if (isDescendantPath(item, dirPath)) {
+        selectedFiles.delete(item);
+      }
+    }
+  }
+
+  function splitAncestorExcluding(ancestorDir, excludedPath) {
+    selectedDirs.delete(ancestorDir);
+    const chain = [];
+    let cursor = excludedPath;
+    while (cursor && cursor !== ancestorDir) {
+      chain.push(cursor);
+      cursor = parentMap.get(cursor);
+    }
+    if (cursor !== ancestorDir) {
+      return;
+    }
+    chain.reverse();
+
+    let currentDir = ancestorDir;
+    for (const nextStep of chain) {
+      const cached = nodeCache.get(currentDir);
+      if (!cached) {
+        break;
+      }
+      for (const sub of cached.directories) {
+        if (sub.path !== nextStep) {
+          selectedDirs.add(sub.path);
+        }
+      }
+      for (const vid of cached.videos) {
+        if (vid.path !== nextStep) {
+          selectedFiles.add(vid.path);
+        }
+      }
+      currentDir = nextStep;
+    }
+  }
+
+  function toggleDirectory(dirPath, checked) {
+    if (checked) {
+      if (!isCoveredBySelectedAncestor(dirPath)) {
+        selectedDirs.add(dirPath);
+        removeDescendantsOf(dirPath);
+      }
+    } else if (selectedDirs.has(dirPath)) {
+      selectedDirs.delete(dirPath);
+      removeDescendantsOf(dirPath);
+    } else {
+      const ancestor = findSelectedAncestor(dirPath);
+      if (ancestor) {
+        splitAncestorExcluding(ancestor, dirPath);
+      }
+      removeDescendantsOf(dirPath);
+    }
+    renderTree();
+    emitSelection();
+  }
+
+  function toggleFile(filePath, checked) {
+    if (checked) {
+      if (!isCoveredBySelectedAncestor(filePath)) {
+        selectedFiles.add(filePath);
+      }
+    } else if (selectedFiles.has(filePath)) {
+      selectedFiles.delete(filePath);
+    } else {
+      const ancestor = findSelectedAncestor(filePath);
+      if (ancestor) {
+        splitAncestorExcluding(ancestor, filePath);
+      }
+    }
+    renderTree();
+    emitSelection();
+  }
+
+  async function loadDirectory(dirPath) {
+    if (loadingDirs.has(dirPath)) {
+      return;
+    }
+    loadingDirs.add(dirPath);
+    renderTree();
+    try {
+      const data = await fetchFn(`/api/fs/browse?path=${encodeURIComponent(dirPath)}`);
+      if (destroyed) {
+        return;
+      }
+      const directories = Array.isArray(data.directories) ? data.directories : [];
+      const videos = Array.isArray(data.videos) ? data.videos : [];
+      for (const sub of directories) {
+        parentMap.set(sub.path, dirPath);
+      }
+      for (const vid of videos) {
+        parentMap.set(vid.path, dirPath);
+      }
+      nodeCache.set(dirPath, { directories, videos, error: "" });
+    } catch (error) {
+      if (destroyed) {
+        return;
+      }
+      nodeCache.set(dirPath, {
+        directories: [],
+        videos: [],
+        error: error.message || "目录读取失败",
+      });
+    } finally {
+      loadingDirs.delete(dirPath);
+      if (!destroyed) {
+        renderTree();
+      }
+    }
+  }
+
+  function renderDirectoryNode(dirInfo) {
+    const li = document.createElement("li");
+    const row = document.createElement("div");
+    row.className = "fl-tree-row";
+
+    const isExpanded = expanded.has(dirInfo.path);
+    const isLoading = loadingDirs.has(dirInfo.path);
+    const canExpand =
+      dirInfo.exists !== false &&
+      (dirInfo.has_subdirs || dirInfo.video_count > 0 || dirInfo.recursive_video_count > 0);
+
+    if (canExpand) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "fl-tree-toggle";
+      toggleBtn.setAttribute("aria-expanded", String(isExpanded));
+      toggleBtn.setAttribute("aria-label", isExpanded ? "收起目录" : "展开目录");
+      toggleBtn.textContent = isLoading ? "..." : isExpanded ? "-" : "+";
+      toggleBtn.addEventListener("click", async () => {
+        if (expanded.has(dirInfo.path)) {
+          expanded.delete(dirInfo.path);
+          renderTree();
+        } else {
+          expanded.add(dirInfo.path);
+          if (!nodeCache.has(dirInfo.path)) {
+            await loadDirectory(dirInfo.path);
+          } else {
+            renderTree();
+          }
+        }
+      });
+      row.appendChild(toggleBtn);
+    } else {
+      const spacer = document.createElement("span");
+      spacer.className = "fl-tree-spacer";
+      row.appendChild(spacer);
+    }
+
+    const label = document.createElement("label");
+    label.className = "fl-tree-label";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    const isChecked = selectedDirs.has(dirInfo.path) || isCoveredBySelectedAncestor(dirInfo.path);
+    checkbox.checked = isChecked;
+    checkbox.indeterminate = !isChecked && hasSelectedDescendant(dirInfo.path);
+    checkbox.disabled = dirInfo.exists === false;
+    checkbox.addEventListener("change", () => {
+      toggleDirectory(dirInfo.path, checkbox.checked);
+    });
+    label.appendChild(checkbox);
+
+    const tag = document.createElement("span");
+    tag.className = "fl-tree-tag";
+    tag.textContent = "目录";
+    label.appendChild(tag);
+
+    const name = document.createElement("span");
+    name.className = "fl-tree-name";
+    name.textContent = dirInfo.path === dirInfo.name ? dirInfo.path : dirInfo.name;
+    name.title = dirInfo.path;
+    label.appendChild(name);
+
+    row.appendChild(label);
+
+    const meta = document.createElement("span");
+    meta.className = "fl-tree-meta";
+    if (dirInfo.exists === false) {
+      meta.textContent = "目录不存在";
+    } else {
+      const rec = Number(dirInfo.recursive_video_count ?? dirInfo.video_count ?? 0);
+      meta.textContent = `共 ${rec} 个视频`;
+    }
+    row.appendChild(meta);
+
+    li.appendChild(row);
+
+    if (isExpanded) {
+      const childBox = document.createElement("div");
+      childBox.className = "fl-tree-children";
+
+      if (isLoading) {
+        const loading = document.createElement("p");
+        loading.className = "muted-note";
+        loading.textContent = "正在加载目录内容...";
+        childBox.appendChild(loading);
+      } else {
+        const cached = nodeCache.get(dirInfo.path);
+        if (cached?.error) {
+          const errEl = document.createElement("p");
+          errEl.className = "notice";
+          errEl.textContent = cached.error;
+          childBox.appendChild(errEl);
+        } else if (cached && (cached.directories.length || cached.videos.length)) {
+          const list = document.createElement("ul");
+          list.className = "fl-tree-list";
+          for (const sub of cached.directories) {
+            list.appendChild(renderDirectoryNode(sub));
+          }
+          for (const vid of cached.videos) {
+            list.appendChild(renderVideoNode(vid));
+          }
+          childBox.appendChild(list);
+        } else {
+          const empty = document.createElement("p");
+          empty.className = "muted-note";
+          empty.textContent = "此目录下无子目录或支持的视频文件。";
+          childBox.appendChild(empty);
+        }
+      }
+      li.appendChild(childBox);
+    }
+
+    return li;
+  }
+
+  function renderVideoNode(videoInfo) {
+    const li = document.createElement("li");
+    const row = document.createElement("div");
+    row.className = "fl-tree-row";
+
+    const spacer = document.createElement("span");
+    spacer.className = "fl-tree-spacer";
+    row.appendChild(spacer);
+
+    const label = document.createElement("label");
+    label.className = "fl-tree-label";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked =
+      selectedFiles.has(videoInfo.path) || isCoveredBySelectedAncestor(videoInfo.path);
+    checkbox.addEventListener("change", () => {
+      toggleFile(videoInfo.path, checkbox.checked);
+    });
+    label.appendChild(checkbox);
+
+    const tag = document.createElement("span");
+    tag.className = "fl-tree-tag";
+    tag.textContent = (videoInfo.extension || "视频").replace(/^\./, "").toUpperCase();
+    label.appendChild(tag);
+
+    const name = document.createElement("span");
+    name.className = "fl-tree-name";
+    name.textContent = videoInfo.name;
+    name.title = videoInfo.path;
+    label.appendChild(name);
+
+    row.appendChild(label);
+
+    const meta = document.createElement("span");
+    meta.className = "fl-tree-meta";
+    meta.textContent = formatFileSize(videoInfo.size_bytes);
+    row.appendChild(meta);
+
+    li.appendChild(row);
+    return li;
+  }
+
+  function renderTree() {
+    body.replaceChildren();
+    if (loadError) {
+      const notice = document.createElement("p");
+      notice.className = "notice";
+      notice.textContent = loadError;
+      body.appendChild(notice);
+      return;
+    }
+    if (!rootItems.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted-note";
+      empty.textContent = "尚未配置允许浏览的视频根目录。";
+      body.appendChild(empty);
+      return;
+    }
+
+    const list = document.createElement("ul");
+    list.className = "fl-tree-list";
+    for (const rootItem of rootItems) {
+      list.appendChild(renderDirectoryNode({ ...rootItem, name: rootItem.path }));
+    }
+    body.appendChild(list);
+  }
+
+  async function reload() {
+    loadError = "";
+    nodeCache.clear();
+    parentMap.clear();
+    expanded.clear();
+    loadingDirs.clear();
+
+    body.replaceChildren();
+    const loading = document.createElement("p");
+    loading.className = "muted-note";
+    loading.textContent = "正在读取允许的视频根目录...";
+    body.appendChild(loading);
+
+    try {
+      const data = await fetchFn("/api/fs/browse");
+      if (destroyed) {
+        return;
+      }
+      rootItems = Array.isArray(data.roots) ? data.roots : [];
+      renderTree();
+    } catch (error) {
+      if (destroyed) {
+        return;
+      }
+      rootItems = [];
+      loadError = error.message || "无法读取允许的视频根目录";
+      renderTree();
+    }
+  }
+
+  function setSelectedPaths(paths) {
+    selectedDirs.clear();
+    selectedFiles.clear();
+    if (Array.isArray(paths)) {
+      for (const raw of paths) {
+        const value = String(raw || "").trim();
+        if (!value) {
+          continue;
+        }
+        if (/\.(mp4|mov|mkv|avi|webm|m4v)$/i.test(value)) {
+          selectedFiles.add(value);
+        } else {
+          selectedDirs.add(value);
+        }
+      }
+    }
+    renderTree();
+    emitSelection();
+  }
+
+  function clearSelection() {
+    selectedDirs.clear();
+    selectedFiles.clear();
+    renderTree();
+    emitSelection();
+  }
+
+  refreshBtn.addEventListener("click", () => {
+    reload();
+  });
+  clearBtn.addEventListener("click", () => {
+    clearSelection();
+  });
+
+  if (Array.isArray(options.initialSelected) && options.initialSelected.length) {
+    setSelectedPaths(options.initialSelected);
+  }
+
+  reload();
+
+  return {
+    element,
+    reload,
+    getSelectedPaths,
+    setSelectedPaths,
+    clearSelection,
+    destroy() {
+      destroyed = true;
+    },
+  };
+}
