@@ -12,6 +12,21 @@ import {
 
 const ACTIVE_STATUSES = new Set(["PREPROCESSING", "RUNNING"]);
 
+const DEDUP_PRESETS = {
+  loose: 4,
+  standard: 6,
+  strict: 10,
+};
+
+function deriveDedupPreset(maxHamming) {
+  for (const [presetName, value] of Object.entries(DEDUP_PRESETS)) {
+    if (Number(maxHamming) === value) {
+      return presetName;
+    }
+  }
+  return "custom";
+}
+
 const STATUS_LABELS = {
   QUEUED: ["待启动", "default"],
   PREPROCESSING: ["预处理中", "info"],
@@ -149,6 +164,9 @@ export function mount(container, ctx = {}) {
   let targetSearchText = "";
   let estimateTimer = null;
   let estimateSeq = 0;
+  let submittingTask = false;
+  let runningSampleTest = false;
+  let sampleTestSeq = 0;
   let lastSampleData = null;
   let selectedSampleIdx = 0;
 
@@ -611,9 +629,9 @@ export function mount(container, ctx = {}) {
     const epReady =
       check.ok && !check.crossMode && (!check.mixedSpecs || allowMixedCheckbox.checked);
     const canRun = hasVideos && hasTargets && epReady;
-    sampleTestBtn.disabled = !canRun;
-    createOnlyBtn.disabled = !canRun;
-    createAndStartBtn.disabled = !canRun;
+    sampleTestBtn.disabled = !canRun || runningSampleTest || submittingTask;
+    createOnlyBtn.disabled = !canRun || submittingTask;
+    createAndStartBtn.disabled = !canRun || submittingTask;
     estBtn.disabled = !(hasVideos && hasTargets);
   }
 
@@ -624,10 +642,15 @@ export function mount(container, ctx = {}) {
 
     const activeTargets = targetsList.filter((t) => !t.archived);
     const activeTargetIds = new Set(activeTargets.map((t) => String(t.target_id)));
+    let prunedSelection = false;
     for (const id of [...selectedTargetIds]) {
       if (!activeTargetIds.has(String(id))) {
         selectedTargetIds.delete(id);
+        prunedSelection = true;
       }
+    }
+    if (prunedSelection) {
+      scheduleEstimate();
     }
     const groupMap = new Map();
     for (const target of activeTargets) {
@@ -837,13 +860,20 @@ export function mount(container, ctx = {}) {
   function buildTaskPayloadBase() {
     const baseBlank = settingsCache?.blank_filter || {};
     const baseDedup = settingsCache?.dedup || {};
+    const maxHamming = Math.max(
+      0,
+      Math.min(
+        64,
+        Math.round(Number(dedupHammingInput.value === "" ? 6 : dedupHammingInput.value))
+      )
+    );
     return {
       video_paths: [...selectedVideoPaths],
       target_ids: [...selectedTargetIds],
       endpoint_ids: [...selectedEndpointIds],
       frame_interval_sec: Number(intervalInput.value || 2),
       tile_mode: tileModeSelect.value,
-      tile_overlap: Number(tileOverlapInput.value || 0.15),
+      tile_overlap: Number(tileOverlapInput.value === "" ? 0.15 : tileOverlapInput.value),
       batch_size: Math.max(1, Math.round(Number(batchSizeInput.value || 8))),
       allow_mixed_endpoints: Boolean(allowMixedCheckbox.checked),
       coord_space: coordSpaceSelect.value,
@@ -855,30 +885,46 @@ export function mount(container, ctx = {}) {
         ...baseDedup,
         enabled: dedupEnabledSelect.value === "true",
         scope: dedupScopeSelect.value,
-        max_hamming: Math.max(0, Math.min(64, Math.round(Number(dedupHammingInput.value || 6)))),
+        preset: deriveDedupPreset(maxHamming),
+        max_hamming: maxHamming,
       },
       guardrails: {
-        min_box_px: Number(minBoxPxInput.value || 8),
+        min_box_px: Number(minBoxPxInput.value === "" ? 8 : minBoxPxInput.value),
         max_box_coverage: Number(maxBoxCovInput.value || 0.95),
-        full_tile_coverage: Number(fullTileCovInput.value || 0.95),
+        full_tile_coverage: Number(fullTileCovInput.value === "" ? 0.95 : fullTileCovInput.value),
         nms_iou: Number(nmsIouInput.value || 0.5),
       },
-      max_retries: Math.max(0, Math.round(Number(maxRetriesInput.value || 2))),
+      max_retries: Math.max(
+        0,
+        Math.round(Number(maxRetriesInput.value === "" ? 2 : maxRetriesInput.value))
+      ),
       endpoint_cooldown_sec: Math.max(1, Math.round(Number(cooldownInput.value || 60))),
     };
   }
 
+  function clearEstimateTimer() {
+    if (estimateTimer !== null) {
+      window.clearTimeout(estimateTimer);
+      estimateTimer = null;
+    }
+  }
+
+  function resetEstimateDisplay() {
+    estVideoVal.textContent = "—";
+    estFrameVal.textContent = "—";
+    estPlanVal.textContent = "—";
+    estTotalVal.textContent = "—";
+    estHint.textContent = "请先勾选服务器视频和至少 1 个目标对象。";
+  }
+
   async function runEstimate() {
+    clearEstimateTimer();
+    const reqId = ++estimateSeq;
     if (!selectedVideoPaths.length || !selectedTargetIds.size) {
-      estVideoVal.textContent = "—";
-      estFrameVal.textContent = "—";
-      estPlanVal.textContent = "—";
-      estTotalVal.textContent = "—";
-      estHint.textContent = "请先勾选服务器视频和至少 1 个目标对象。";
+      resetEstimateDisplay();
       return;
     }
 
-    const reqId = ++estimateSeq;
     estHint.textContent = "正在探测视频时长并按分组计算批次...";
     try {
       const data = await apiFetch("/api/tasks/estimate", {
@@ -910,13 +956,20 @@ export function mount(container, ctx = {}) {
       if (destroyed || reqId !== estimateSeq) {
         return;
       }
+      estVideoVal.textContent = "—";
+      estFrameVal.textContent = "—";
+      estPlanVal.textContent = "—";
+      estTotalVal.textContent = "—";
       estHint.textContent = `估算失败: ${error.message}`;
     }
   }
 
   function scheduleEstimate() {
-    if (estimateTimer !== null) {
-      window.clearTimeout(estimateTimer);
+    clearEstimateTimer();
+    estimateSeq += 1;
+    if (!selectedVideoPaths.length || !selectedTargetIds.size) {
+      resetEstimateDisplay();
+      return;
     }
     estimateTimer = window.setTimeout(() => {
       estimateTimer = null;
@@ -1112,11 +1165,16 @@ export function mount(container, ctx = {}) {
   }
 
   async function runSampleTest() {
+    if (submittingTask) {
+      return;
+    }
     setFormNotice("");
     const base = buildTaskPayloadBase();
     const sampleCount = Math.max(1, Math.min(10, Math.round(Number(sampleCountInput.value || 5))));
-    sampleTestBtn.disabled = true;
+    const seq = ++sampleTestSeq;
+    runningSampleTest = true;
     sampleTestBtn.textContent = "正在执行小样试测...";
+    updateActionState();
     try {
       const data = await apiFetch("/api/tasks/sample-test", {
         method: "POST",
@@ -1136,7 +1194,7 @@ export function mount(container, ctx = {}) {
           guardrails: base.guardrails,
         }),
       });
-      if (destroyed) {
+      if (destroyed || seq !== sampleTestSeq) {
         return;
       }
       lastSampleData = data;
@@ -1144,15 +1202,26 @@ export function mount(container, ctx = {}) {
       renderSampleResults();
       showToast(`小样试测完成：共 ${data.extracted_count} 帧`, "success");
     } catch (error) {
+      if (destroyed || seq !== sampleTestSeq) {
+        return;
+      }
       setFormNotice(error.message || "小样试测失败", "danger");
       showToast(error.message || "小样试测失败", "error");
     } finally {
-      sampleTestBtn.textContent = "小样试测（零写入正式库）";
-      updateActionState();
+      if (seq === sampleTestSeq) {
+        runningSampleTest = false;
+        sampleTestBtn.textContent = "小样试测（零写入正式库）";
+        if (!destroyed) {
+          updateActionState();
+        }
+      }
     }
   }
 
   async function submitCreateTask(autoStart) {
+    if (submittingTask) {
+      return;
+    }
     setFormNotice("");
     const taskName =
       nameInput.value.trim() || `批处理任务 ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
@@ -1161,14 +1230,17 @@ export function mount(container, ctx = {}) {
       ...buildTaskPayloadBase(),
     };
 
-    createOnlyBtn.disabled = true;
-    createAndStartBtn.disabled = true;
+    submittingTask = true;
+    updateActionState();
     try {
       const created = await apiFetch("/api/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (destroyed) {
+        return;
+      }
       if (Array.isArray(created.warnings) && created.warnings.length) {
         showToast(created.warnings.join("；"), "warning");
       }
@@ -1177,22 +1249,32 @@ export function mount(container, ctx = {}) {
           await apiFetch(`/api/tasks/${encodeURIComponent(created.task_id)}/start`, {
             method: "POST",
           });
+          if (destroyed) {
+            return;
+          }
           showToast(`任务“${created.name}”已创建并启动`, "success");
           if (openWorkspace) {
             openWorkspace(created.task_id);
           }
         } catch (startErr) {
-          showToast(`任务已创建，但启动失败：${startErr.message}`, "warning");
+          if (!destroyed) {
+            showToast(`任务已创建，但启动失败：${startErr.message}`, "warning");
+          }
         }
       } else {
         showToast(`任务“${created.name}”已创建（待启动）`, "success");
       }
       await loadTasksOnly();
     } catch (error) {
-      setFormNotice(error.message || "创建任务失败", "danger");
-      showToast(error.message || "创建任务失败", "error");
+      if (!destroyed) {
+        setFormNotice(error.message || "创建任务失败", "danger");
+        showToast(error.message || "创建任务失败", "error");
+      }
     } finally {
-      updateActionState();
+      submittingTask = false;
+      if (!destroyed) {
+        updateActionState();
+      }
     }
   }
 
@@ -1315,13 +1397,30 @@ export function mount(container, ctx = {}) {
           return;
         }
         try {
-          await apiFetch(`/api/tasks/${encodeURIComponent(task.task_id)}`, {
+          const result = await apiFetch(`/api/tasks/${encodeURIComponent(task.task_id)}`, {
             method: "DELETE",
           });
-          showToast(`已删除任务“${task.name}”`, "success");
+          if (destroyed) {
+            return;
+          }
+          if (result && result.cleanup_status === "FAILED") {
+            const pathHint = result.remaining_path
+              ? `（残留目录：${result.remaining_path}）`
+              : "";
+            const errHint = result.error ? `：${result.error}` : "";
+            showToast(
+              `任务“${task.name}”记录已删除，但实体帧目录清理失败${pathHint}${errHint}，可稍后重试清理。`,
+              "warning",
+              { durationMs: 8000 }
+            );
+          } else {
+            showToast(`已删除任务“${task.name}”`, "success");
+          }
           await loadTasksOnly();
         } catch (err) {
-          showToast(err.message || "删除任务失败", "error");
+          if (!destroyed) {
+            showToast(err.message || "删除任务失败", "error");
+          }
         }
       });
       ops.appendChild(delBtn);
@@ -1422,8 +1521,12 @@ export function mount(container, ctx = {}) {
   sampleTestBtn.addEventListener("click", runSampleTest);
   sampleShowFiltered.addEventListener("change", renderSampleResults);
   closeSampleBtn.addEventListener("click", () => {
+    sampleTestSeq += 1;
+    runningSampleTest = false;
+    sampleTestBtn.textContent = "小样试测（零写入正式库）";
     lastSampleData = null;
     renderSampleResults();
+    updateActionState();
   });
   createOnlyBtn.addEventListener("click", () => submitCreateTask(false));
   createAndStartBtn.addEventListener("click", () => submitCreateTask(true));
@@ -1435,10 +1538,9 @@ export function mount(container, ctx = {}) {
     refresh: () => refresh(false),
     destroy() {
       destroyed = true;
-      if (estimateTimer !== null) {
-        window.clearTimeout(estimateTimer);
-        estimateTimer = null;
-      }
+      estimateSeq += 1;
+      sampleTestSeq += 1;
+      clearEstimateTimer();
       dirPicker.destroy();
     },
   };

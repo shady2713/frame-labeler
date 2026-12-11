@@ -108,6 +108,7 @@ export function mount(container, ctx = {}) {
   let selectedSplitMode = "NONE";
   let omitZeroHit = true;
   let useTargetSubset = false;
+  let initializedTargetTaskId = null;
   const selectedTargetIds = new Set();
 
   container.replaceChildren();
@@ -634,12 +635,23 @@ export function mount(container, ctx = {}) {
       `当前任务：${taskName}（${currentTaskId}）· 模式 ${mode} · 保留帧 ${retained} · 冻结目标 ${targetCount}`;
   }
 
+  function resetTargetSubsetState() {
+    initializedTargetTaskId = null;
+    selectedTargetIds.clear();
+    useTargetSubset = false;
+    subsetCheckbox.checked = false;
+    targetSubsetBox.hidden = true;
+  }
+
   async function loadTaskExportState(taskId, monitor = null) {
     const seq = ++loadSeq;
     const normalizedTaskId = taskId || null;
-    if (!normalizedTaskId || normalizedTaskId !== currentTaskId) {
+    const isTaskSwitch = !normalizedTaskId || normalizedTaskId !== currentTaskId;
+    if (isTaskSwitch) {
       currentMonitor = monitor || null;
       currentTaskSummary = null;
+      selectedExport = null;
+      resetTargetSubsetState();
     } else if (monitor) {
       currentMonitor = monitor;
     }
@@ -673,9 +685,19 @@ export function mount(container, ctx = {}) {
       const frozenTargets = Array.isArray(taskDetail?.snapshot?.targets)
         ? taskDetail.snapshot.targets
         : [];
-      selectedTargetIds.clear();
-      for (const target of frozenTargets) {
-        selectedTargetIds.add(target.target_id);
+      const validIds = new Set(frozenTargets.map((target) => target.target_id));
+      if (initializedTargetTaskId !== normalizedTaskId) {
+        selectedTargetIds.clear();
+        for (const target of frozenTargets) {
+          selectedTargetIds.add(target.target_id);
+        }
+        initializedTargetTaskId = normalizedTaskId;
+      } else {
+        for (const id of [...selectedTargetIds]) {
+          if (!validIds.has(id)) {
+            selectedTargetIds.delete(id);
+          }
+        }
       }
 
       historyItems = Array.isArray(exportsResp?.items) ? exportsResp.items : [];
@@ -764,16 +786,7 @@ export function mount(container, ctx = {}) {
 
   return {
     onActivate(taskId, monitor = null) {
-      const normalizedTaskId = taskId || null;
-      if (!normalizedTaskId || normalizedTaskId !== currentTaskId) {
-        currentMonitor = null;
-        currentTaskSummary = null;
-        selectedExport = null;
-        useTargetSubset = false;
-        subsetCheckbox.checked = false;
-        targetSubsetBox.hidden = true;
-      }
-      return loadTaskExportState(normalizedTaskId, monitor);
+      return loadTaskExportState(taskId || null, monitor);
     },
     refresh(taskId = null, monitor = null) {
       const targetTaskId = taskId ?? currentTaskId;

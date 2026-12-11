@@ -261,6 +261,30 @@ const NON_EDITABLE_INPUT_TYPES = new Set([
   "reset",
 ]);
 
+const TERMINAL_BATCH_STATUSES = new Set(["SUCCEEDED", "FAILED"]);
+const REVIEW_NOT_READY_MESSAGE =
+  "该帧仍有未完成批次，待全部计划批次进入终态后可确认复核";
+
+function isDetailReviewReady(detail) {
+  if (!detail) {
+    return false;
+  }
+  if (typeof detail.review_ready === "boolean") {
+    return detail.review_ready;
+  }
+  const batches = Array.isArray(detail.batches) ? detail.batches : [];
+  if (batches.some((b) => !TERMINAL_BATCH_STATUSES.has(String(b.status || "")))) {
+    return false;
+  }
+  if (
+    detail.inference_status === "PENDING" ||
+    detail.inference_status === "RUNNING"
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isEditableElement(target) {
   if (!target || typeof target !== "object") {
     return false;
@@ -816,10 +840,10 @@ export function mount(container, ctx = {}) {
     filters.endpoint_id = endpointSelect.value;
   }
 
-  function buildFramesQueryUrl() {
+  function buildFramesQueryUrl(targetPage = page, targetPageSize = pageSize) {
     const params = new URLSearchParams();
-    params.set("page", String(page));
-    params.set("page_size", String(pageSize));
+    params.set("page", String(targetPage));
+    params.set("page_size", String(targetPageSize));
     if (filters.target_id) {
       params.set("target_id", filters.target_id);
     }
@@ -1051,6 +1075,7 @@ export function mount(container, ctx = {}) {
       detailMetaLine.textContent = "";
       toggleDeleteBtn.disabled = true;
       markReviewedBtn.disabled = true;
+      markReviewedBtn.title = "";
       renderBboxViewer(bboxHost, null);
       targetTbody.replaceChildren();
       filteredSection.hidden = true;
@@ -1058,11 +1083,20 @@ export function mount(container, ctx = {}) {
       return;
     }
 
+    const reviewReady = isDetailReviewReady(detail);
+
     if (conflictNoticeText) {
       const box = document.createElement("div");
       box.className = "notice";
       box.dataset.tone = "danger";
       box.textContent = conflictNoticeText;
+      detailAlertsHost.appendChild(box);
+    }
+
+    if (!reviewReady) {
+      const box = document.createElement("div");
+      box.className = "notice";
+      box.textContent = REVIEW_NOT_READY_MESSAGE;
       detailAlertsHost.appendChild(box);
     }
 
@@ -1087,6 +1121,9 @@ export function mount(container, ctx = {}) {
     detailTitle.textContent = `帧 #${detail.frame_id} · ${detail.file_name}`;
     if (detail.deleted_by_user) {
       detailBadges.appendChild(makeBadge("已删除", "danger"));
+    }
+    if (!reviewReady) {
+      detailBadges.appendChild(makeBadge("批次未完成", "info"));
     }
     if (detail.needs_re_review) {
       detailBadges.appendChild(makeBadge("结果已更新需重看", "warn"));
@@ -1127,10 +1164,13 @@ export function mount(container, ctx = {}) {
       detail.reviewed_revision !== null &&
       detail.reviewed_revision !== undefined &&
       Number(detail.reviewed_revision) === Number(detail.result_revision);
-    markReviewedBtn.disabled = isMutating;
-    markReviewedBtn.textContent = alreadyReviewedLatest
-      ? `重新确认已复核 (v${detail.result_revision})`
-      : `标记已复核 (v${detail.result_revision})`;
+    markReviewedBtn.disabled = isMutating || !reviewReady;
+    markReviewedBtn.title = reviewReady ? "" : REVIEW_NOT_READY_MESSAGE;
+    markReviewedBtn.textContent = !reviewReady
+      ? "待批次完成后可确认复核"
+      : alreadyReviewedLatest
+        ? `重新确认已复核 (v${detail.result_revision})`
+        : `标记已复核 (v${detail.result_revision})`;
 
     renderBboxViewer(bboxHost, detail, {
       showFiltered: showFilteredCheckbox.checked,
@@ -1331,7 +1371,14 @@ export function mount(container, ctx = {}) {
     await loadFrameDetail(frameId);
   }
 
-  async function loadFrames({ preferredFrameId = null, selectLastOnPage = false } = {}) {
+  async function loadFrames({
+    targetPage = page,
+    targetPageSize = pageSize,
+    preferredFrameId = null,
+    selectLastOnPage = false,
+    clearSelectionOnSuccess = false,
+    clearHighlightOnSuccess = false,
+  } = {}) {
     if (!currentTaskId) {
       framesList = [];
       totalFrames = 0;
@@ -1340,31 +1387,61 @@ export function mount(container, ctx = {}) {
       currentDetail = null;
       selectedIds.clear();
       updateViewVisibility();
-      return;
+      return true;
     }
 
+    const requestedPage = Math.max(1, Number(targetPage) || 1);
+    const requestedPageSize = Math.max(1, Number(targetPageSize) || pageSize);
     const seq = ++loadSeq;
     const taskId = currentTaskId;
     try {
-      const data = await apiFetch(buildFramesQueryUrl());
+      const data = await apiFetch(buildFramesQueryUrl(requestedPage, requestedPageSize));
       if (destroyed || seq !== loadSeq || currentTaskId !== taskId) {
-        return;
+        return false;
       }
 
-      totalFrames = Number(data.total ?? 0);
-      totalPages = Number(data.total_pages ?? 0);
-      filterOptions = data.filter_options || { targets: [], videos: [], endpoints: [] };
-      framesList = Array.isArray(data.frames)
+      const nextTotalFrames = Number(data.total ?? 0);
+      const nextTotalPages = Number(data.total_pages ?? 0);
+      const nextFilterOptions = data.filter_options || {
+        targets: [],
+        videos: [],
+        endpoints: [],
+      };
+      const nextFramesList = Array.isArray(data.frames)
         ? data.frames
         : Array.isArray(data.items)
           ? data.items
           : [];
+      const serverPage = Number(data.page);
+      const resolvedPage =
+        Number.isInteger(serverPage) && serverPage >= 1 ? serverPage : requestedPage;
 
-      // If current page became empty after deletion/filtering, fall back to last non-empty page.
-      if (!framesList.length && page > 1 && totalFrames > 0) {
-        page = Math.max(1, totalPages);
-        await loadFrames({ preferredFrameId, selectLastOnPage });
-        return;
+      // If requested page became empty after deletion/filtering, fall back to last non-empty page.
+      if (!nextFramesList.length && resolvedPage > 1 && nextTotalFrames > 0) {
+        const fallbackPage = Math.max(1, nextTotalPages);
+        if (fallbackPage !== resolvedPage) {
+          return loadFrames({
+            targetPage: fallbackPage,
+            targetPageSize: requestedPageSize,
+            preferredFrameId,
+            selectLastOnPage,
+            clearSelectionOnSuccess,
+            clearHighlightOnSuccess,
+          });
+        }
+      }
+
+      page = resolvedPage;
+      pageSize = requestedPageSize;
+      totalFrames = nextTotalFrames;
+      totalPages = nextTotalPages;
+      filterOptions = nextFilterOptions;
+      framesList = nextFramesList;
+      if (clearSelectionOnSuccess) {
+        selectedIds.clear();
+      }
+      if (clearHighlightOnSuccess) {
+        highlightTargetId = null;
       }
 
       // Prune selection to frame IDs visible on current page.
@@ -1397,10 +1474,13 @@ export function mount(container, ctx = {}) {
         currentDetail = null;
         renderDetailView();
       }
+      return true;
     } catch (error) {
       if (!destroyed && seq === loadSeq) {
+        pageSizeSelect.value = String(pageSize);
         showToast(error.message || "加载复核帧列表失败", "error");
       }
+      return false;
     }
   }
 
@@ -1445,21 +1525,38 @@ export function mount(container, ctx = {}) {
         return false;
       }
       succeeded = true;
-      if (recordUndo) {
-        undoStack.push({ action: endpoint, frameIds: cleanIds });
+      const changedIds = Array.isArray(res?.frame_ids)
+        ? [
+            ...new Set(
+              res.frame_ids
+                .map((id) => Number(id))
+                .filter((id) => Number.isInteger(id) && id > 0)
+            ),
+          ]
+        : [];
+      if (changedIds.length > 0) {
+        if (recordUndo) {
+          undoStack.push({ action: endpoint, frameIds: [...changedIds] });
+        }
+        for (const id of cleanIds) {
+          selectedIds.delete(id);
+        }
+        showToast(
+          deleted
+            ? `已标记删除 ${changedIds.length} 帧（物理原图保留，按 Z 可撤销）`
+            : `已恢复 ${changedIds.length} 帧`,
+          "success"
+        );
+      } else {
+        showToast("所选帧状态无变化", "info");
       }
-      for (const id of cleanIds) {
-        selectedIds.delete(id);
-      }
-      showToast(
-        deleted
-          ? `已标记删除 ${res.updated_count} 帧（物理原图保留，按 Z 可撤销）`
-          : `已恢复 ${res.updated_count} 帧`,
-        "success"
-      );
+      const currentChanged =
+        currentFrameId !== null && changedIds.includes(Number(currentFrameId));
       await loadFrames({
         preferredFrameId:
-          filters.hit_status === "ALL" || filters.hit_status === (deleted ? "DELETED" : "HIT")
+          !currentChanged ||
+          filters.hit_status === "ALL" ||
+          filters.hit_status === (deleted ? "DELETED" : "HIT")
             ? currentFrameId
             : nextPreferred,
       });
@@ -1497,6 +1594,10 @@ export function mount(container, ctx = {}) {
 
   async function markCurrentReviewed() {
     if (!currentTaskId || !currentDetail || isMutating) {
+      return;
+    }
+    if (!isDetailReviewReady(currentDetail)) {
+      showToast(REVIEW_NOT_READY_MESSAGE, "warning");
       return;
     }
     const taskId = currentTaskId;
@@ -1567,13 +1668,18 @@ export function mount(container, ctx = {}) {
       return;
     }
     if (delta > 0 && page < totalPages) {
-      page += 1;
-      highlightTargetId = null;
-      await loadFrames();
+      await loadFrames({
+        targetPage: page + 1,
+        clearSelectionOnSuccess: true,
+        clearHighlightOnSuccess: true,
+      });
     } else if (delta < 0 && page > 1) {
-      page -= 1;
-      highlightTargetId = null;
-      await loadFrames({ selectLastOnPage: true });
+      await loadFrames({
+        targetPage: page - 1,
+        selectLastOnPage: true,
+        clearSelectionOnSuccess: true,
+        clearHighlightOnSuccess: true,
+      });
     }
   }
 
@@ -1632,9 +1738,7 @@ export function mount(container, ctx = {}) {
     filters.hit_status = hitSelect.value || "ALL";
     filters.needs_re_review = reReviewCheck.checked;
     filters.review_ready_only = readyCheck.checked;
-    page = 1;
-    selectedIds.clear();
-    loadFrames();
+    loadFrames({ targetPage: 1, clearSelectionOnSuccess: true });
   }
 
   targetSelect.addEventListener("change", onFilterChanged);
@@ -1660,9 +1764,7 @@ export function mount(container, ctx = {}) {
     hitSelect.value = "ALL";
     reReviewCheck.checked = false;
     readyCheck.checked = false;
-    page = 1;
-    selectedIds.clear();
-    loadFrames();
+    loadFrames({ targetPage: 1, clearSelectionOnSuccess: true });
   });
 
   refreshBtn.addEventListener("click", () => {
@@ -1716,25 +1818,23 @@ export function mount(container, ctx = {}) {
   detailUndoBtn.addEventListener("click", () => undoLastMutation());
 
   pageSizeSelect.addEventListener("change", () => {
-    pageSize = Number(pageSizeSelect.value) || 50;
-    page = 1;
-    selectedIds.clear();
-    loadFrames();
+    const nextSize = Number(pageSizeSelect.value) || 50;
+    loadFrames({
+      targetPage: 1,
+      targetPageSize: nextSize,
+      clearSelectionOnSuccess: true,
+    });
   });
 
   prevPageBtn.addEventListener("click", () => {
     if (page > 1) {
-      page -= 1;
-      selectedIds.clear();
-      loadFrames();
+      loadFrames({ targetPage: page - 1, clearSelectionOnSuccess: true });
     }
   });
 
   nextPageBtn.addEventListener("click", () => {
     if (page < totalPages) {
-      page += 1;
-      selectedIds.clear();
-      loadFrames();
+      loadFrames({ targetPage: page + 1, clearSelectionOnSuccess: true });
     }
   });
 

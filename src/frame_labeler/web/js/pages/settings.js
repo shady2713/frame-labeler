@@ -48,6 +48,58 @@ const PARSERS_BY_MODE = {
   CLASSIFICATION: ["json_cls"],
 };
 
+const BLANK_THRESHOLD_EPS = 1e-9;
+
+function deriveBlankPreset(values) {
+  for (const [presetName, presetVals] of Object.entries(BLANK_PRESETS)) {
+    const matches = Object.entries(presetVals).every(([key, expected]) => {
+      const actual = values[key];
+      return Number.isFinite(actual) && Math.abs(actual - expected) <= BLANK_THRESHOLD_EPS;
+    });
+    if (matches) {
+      return presetName;
+    }
+  }
+  return "custom";
+}
+
+function deriveDedupPreset(maxHamming) {
+  if (!Number.isFinite(maxHamming) || !Number.isInteger(maxHamming)) {
+    return "custom";
+  }
+  for (const [presetName, expected] of Object.entries(DEDUP_PRESETS)) {
+    if (maxHamming === expected) {
+      return presetName;
+    }
+  }
+  return "custom";
+}
+
+function parseRequiredNumber(input, label, { integer = false, min, max } = {}) {
+  const raw = String(input.value ?? "").trim();
+  if (raw === "") {
+    const zeroHint = min === 0 ? "（如需关闭请显式输入 0）" : "";
+    return {
+      ok: false,
+      message: `${label} 不能为空，请填写有效数值${zeroHint}。`,
+    };
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) {
+    return { ok: false, message: `${label} 必须是有效数值。` };
+  }
+  if (integer && !Number.isInteger(parsed)) {
+    return { ok: false, message: `${label} 必须是整数。` };
+  }
+  if (min !== undefined && parsed < min) {
+    return { ok: false, message: `${label} 不能小于 ${min}。` };
+  }
+  if (max !== undefined && parsed > max) {
+    return { ok: false, message: `${label} 不能大于 ${max}。` };
+  }
+  return { ok: true, value: parsed };
+}
+
 function ensureSettingsStyles() {
   if (document.getElementById(SETTINGS_STYLE_ID)) {
     return;
@@ -121,11 +173,12 @@ function makeField(labelText, inputEl, hintText = "") {
   return wrap;
 }
 
-function makeNumberInput(id, { step = "any", min, max } = {}) {
+function makeNumberInput(id, { step = "any", min, max, required = true } = {}) {
   const input = document.createElement("input");
   input.id = id;
   input.type = "number";
   input.step = String(step);
+  input.required = Boolean(required);
   if (min !== undefined) {
     input.min = String(min);
   }
@@ -753,6 +806,41 @@ export function mount(container, ctx = {}) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       formErr.hidden = true;
+
+      const concParsed = parseRequiredNumber(concInput, "最大并发数", {
+        integer: true,
+        min: 1,
+        max: 128,
+      });
+      if (!concParsed.ok) {
+        formErr.textContent = concParsed.message;
+        formErr.hidden = false;
+        if (typeof concInput.focus === "function") concInput.focus();
+        return;
+      }
+      const timeoutParsed = parseRequiredNumber(timeoutInput, "单次超时秒数", {
+        integer: true,
+        min: 5,
+        max: 600,
+      });
+      if (!timeoutParsed.ok) {
+        formErr.textContent = timeoutParsed.message;
+        formErr.hidden = false;
+        if (typeof timeoutInput.focus === "function") timeoutInput.focus();
+        return;
+      }
+      const edgeParsed = parseRequiredNumber(edgeInput, "送图最大边长", {
+        integer: true,
+        min: 0,
+        max: 16384,
+      });
+      if (!edgeParsed.ok) {
+        formErr.textContent = edgeParsed.message;
+        formErr.hidden = false;
+        if (typeof edgeInput.focus === "function") edgeInput.focus();
+        return;
+      }
+
       saveBtn.disabled = true;
 
       const payload = {
@@ -761,9 +849,9 @@ export function mount(container, ctx = {}) {
         model: modelInput.value.trim(),
         mode: modeSelect.value,
         parser_profile: parserSelect.value,
-        max_concurrency: Number.parseInt(concInput.value, 10),
-        timeout_sec: Number.parseInt(timeoutInput.value, 10),
-        max_image_edge: Number.parseInt(edgeInput.value, 10),
+        max_concurrency: concParsed.value,
+        timeout_sec: timeoutParsed.value,
+        max_image_edge: edgeParsed.value,
         enabled: enabledInput.checked,
       };
       const rawKey = apiKeyInput.value.trim();
@@ -997,6 +1085,36 @@ export function mount(container, ctx = {}) {
   const whiteMeanInput = makeNumberInput("fl-white-mean", { step: "0.5", min: 0, max: 255 });
   const whiteStdInput = makeNumberInput("fl-white-std", { step: "0.5", min: 0, max: 255 });
 
+  const blankThresholdInputs = [
+    ["solid_std_max", solidStdInput],
+    ["solid_range_max", solidRangeInput],
+    ["solid_block_std_max", solidBlockInput],
+    ["black_mean_max", blackMeanInput],
+    ["black_std_max", blackStdInput],
+    ["white_mean_min", whiteMeanInput],
+    ["white_std_max", whiteStdInput],
+  ];
+
+  function syncBlankPresetFromInputs() {
+    const values = {};
+    for (const [key, input] of blankThresholdInputs) {
+      const raw = String(input.value ?? "").trim();
+      if (raw === "") {
+        blankPresetSelect.value = "custom";
+        return "custom";
+      }
+      const num = Number(raw);
+      if (!Number.isFinite(num)) {
+        blankPresetSelect.value = "custom";
+        return "custom";
+      }
+      values[key] = num;
+    }
+    const derived = deriveBlankPreset(values);
+    blankPresetSelect.value = derived;
+    return derived;
+  }
+
   blankPresetSelect.addEventListener("change", () => {
     const preset = BLANK_PRESETS[blankPresetSelect.value];
     if (!preset) {
@@ -1010,6 +1128,11 @@ export function mount(container, ctx = {}) {
     whiteMeanInput.value = String(preset.white_mean_min);
     whiteStdInput.value = String(preset.white_std_max);
   });
+
+  for (const [, input] of blankThresholdInputs) {
+    input.addEventListener("input", syncBlankPresetFromInputs);
+    input.addEventListener("change", syncBlankPresetFromInputs);
+  }
 
   blankGrid.appendChild(makeField("过滤强度预设", blankPresetSelect));
   blankGrid.appendChild(makeField("纯色标准差上限", solidStdInput));
@@ -1049,15 +1172,29 @@ export function mount(container, ctx = {}) {
     { value: "loose", label: "宽松 (max_hamming=4)" },
     { value: "standard", label: "标准 (max_hamming=6)" },
     { value: "strict", label: "严格 (max_hamming=10)" },
-    { value: "custom", label: "自定义" },
+    { value: "custom", label: "自定义 (custom)" },
   ]);
   const dedupHammingInput = makeNumberInput("fl-dedup-hamming", { step: 1, min: 0, max: 64 });
+
+  function syncDedupPresetFromInput() {
+    const raw = String(dedupHammingInput.value ?? "").trim();
+    if (raw === "") {
+      dedupPresetSelect.value = "custom";
+      return "custom";
+    }
+    const derived = deriveDedupPreset(Number(raw));
+    dedupPresetSelect.value = derived;
+    return derived;
+  }
+
   dedupPresetSelect.addEventListener("change", () => {
     const mapped = DEDUP_PRESETS[dedupPresetSelect.value];
     if (mapped !== undefined) {
       dedupHammingInput.value = String(mapped);
     }
   });
+  dedupHammingInput.addEventListener("input", syncDedupPresetFromInput);
+  dedupHammingInput.addEventListener("change", syncDedupPresetFromInput);
   dedupGrid.appendChild(makeField("去重范围", dedupScopeSelect));
   dedupGrid.appendChild(makeField("去重强度预设", dedupPresetSelect));
   dedupGrid.appendChild(makeField("最大汉明距离 (0-64)", dedupHammingInput));
@@ -1114,7 +1251,6 @@ export function mount(container, ctx = {}) {
 
     const bf = settings.blank_filter ?? {};
     blankEnabledInput.checked = Boolean(bf.enabled ?? true);
-    blankPresetSelect.value = bf.preset ?? "standard";
     solidStdInput.value = String(bf.solid_std_max ?? 6.0);
     solidRangeInput.value = String(bf.solid_range_max ?? 18.0);
     solidBlockInput.value = String(bf.solid_block_std_max ?? 8.0);
@@ -1122,12 +1258,13 @@ export function mount(container, ctx = {}) {
     blackStdInput.value = String(bf.black_std_max ?? 12.0);
     whiteMeanInput.value = String(bf.white_mean_min ?? 245.0);
     whiteStdInput.value = String(bf.white_std_max ?? 12.0);
+    syncBlankPresetFromInputs();
 
     const dd = settings.dedup ?? {};
     dedupEnabledInput.checked = Boolean(dd.enabled ?? true);
     dedupScopeSelect.value = dd.scope ?? "TASK";
-    dedupPresetSelect.value = dd.preset ?? "standard";
     dedupHammingInput.value = String(dd.max_hamming ?? 6);
+    syncDedupPresetFromInput();
 
     const inf = settings.inference_defaults ?? {};
     batchSizeInput.value = String(inf.batch_size ?? 8);
@@ -1141,41 +1278,83 @@ export function mount(container, ctx = {}) {
     cooldownInput.value = String(inf.endpoint_cooldown_sec ?? 60);
   }
 
+  const requiredNumericSpecs = [
+    ["minDisk", minDiskInput, "磁盘告警阈值 (GB)", { min: 0, max: 100000 }],
+    ["interval", intervalInput, "默认抽帧间隔 (秒)", { min: 1, max: 3600 }],
+    ["solidStd", solidStdInput, "纯色标准差上限", { min: 0, max: 255 }],
+    ["solidRange", solidRangeInput, "亮度动态范围上限 (p99-p01)", { min: 0, max: 255 }],
+    ["solidBlock", solidBlockInput, "分块最大标准差上限", { min: 0, max: 255 }],
+    ["blackMean", blackMeanInput, "暗黑均值上限", { min: 0, max: 255 }],
+    ["blackStd", blackStdInput, "暗黑标准差上限", { min: 0, max: 255 }],
+    ["whiteMean", whiteMeanInput, "过曝均值下限", { min: 0, max: 255 }],
+    ["whiteStd", whiteStdInput, "过曝标准差上限", { min: 0, max: 255 }],
+    ["dedupHamming", dedupHammingInput, "最大汉明距离 (0-64)", { integer: true, min: 0, max: 64 }],
+    ["batchSize", batchSizeInput, "每批目标数 (batch_size)", { integer: true, min: 1, max: 200 }],
+    ["tileOverlap", tileOverlapInput, "切片重叠率 (0-0.4)", { min: 0, max: 0.4 }],
+    ["nmsIou", nmsIouInput, "跨块 NMS IoU 阈值", { min: 0.01, max: 1 }],
+    ["minBoxPx", minBoxPxInput, "最小框边长 (min_box_px)", { integer: true, min: 0, max: 4096 }],
+    ["maxBoxCov", maxBoxCovInput, "整图伪框覆盖阈值", { min: 0.01, max: 1 }],
+    ["fullTileCov", fullTileCovInput, "满切片伪框阈值 (full_tile_coverage)", { min: 0, max: 1 }],
+    ["maxRetries", maxRetriesInput, "单批最大重试次数", { integer: true, min: 0, max: 10 }],
+    ["cooldown", cooldownInput, "节点异常冷却秒数", { integer: true, min: 1, max: 3600 }],
+  ];
+
   paramsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const parsedValues = {};
+    for (const [key, input, label, opts] of requiredNumericSpecs) {
+      const parsed = parseRequiredNumber(input, label, opts);
+      if (!parsed.ok) {
+        showToast(parsed.message, "error");
+        if (typeof input.focus === "function") {
+          input.focus();
+        }
+        return;
+      }
+      parsedValues[key] = parsed.value;
+    }
+
+    const blankThresholds = {
+      solid_std_max: parsedValues.solidStd,
+      solid_range_max: parsedValues.solidRange,
+      solid_block_std_max: parsedValues.solidBlock,
+      black_mean_max: parsedValues.blackMean,
+      black_std_max: parsedValues.blackStd,
+      white_mean_min: parsedValues.whiteMean,
+      white_std_max: parsedValues.whiteStd,
+    };
+    const effectiveBlankPreset = deriveBlankPreset(blankThresholds);
+    const effectiveDedupPreset = deriveDedupPreset(parsedValues.dedupHamming);
+    blankPresetSelect.value = effectiveBlankPreset;
+    dedupPresetSelect.value = effectiveDedupPreset;
+
     saveParamsBtn.disabled = true;
     const payload = {
-      min_free_disk_gb: Number(minDiskInput.value),
-      default_frame_interval_sec: Number(intervalInput.value),
+      min_free_disk_gb: parsedValues.minDisk,
+      default_frame_interval_sec: parsedValues.interval,
       blank_filter: {
         enabled: blankEnabledInput.checked,
-        preset: blankPresetSelect.value,
-        solid_std_max: Number(solidStdInput.value),
-        solid_range_max: Number(solidRangeInput.value),
-        solid_block_std_max: Number(solidBlockInput.value),
-        black_mean_max: Number(blackMeanInput.value),
-        black_std_max: Number(blackStdInput.value),
-        white_mean_min: Number(whiteMeanInput.value),
-        white_std_max: Number(whiteStdInput.value),
+        preset: effectiveBlankPreset,
+        ...blankThresholds,
         version: currentSettings?.blank_filter?.version ?? "blank-v1",
       },
       dedup: {
         enabled: dedupEnabledInput.checked,
         scope: dedupScopeSelect.value,
-        preset: dedupPresetSelect.value,
-        max_hamming: Number.parseInt(dedupHammingInput.value, 10),
+        preset: effectiveDedupPreset,
+        max_hamming: parsedValues.dedupHamming,
         version: currentSettings?.dedup?.version ?? "dhash64-v1",
       },
       inference_defaults: {
-        batch_size: Number.parseInt(batchSizeInput.value, 10),
+        batch_size: parsedValues.batchSize,
         tile_mode: tileModeSelect.value,
-        tile_overlap: Number(tileOverlapInput.value),
-        nms_iou: Number(nmsIouInput.value),
-        min_box_px: Number.parseInt(minBoxPxInput.value, 10),
-        max_box_coverage: Number(maxBoxCovInput.value),
-        full_tile_coverage: Number(fullTileCovInput.value),
-        max_retries: Number.parseInt(maxRetriesInput.value, 10),
-        endpoint_cooldown_sec: Number.parseInt(cooldownInput.value, 10),
+        tile_overlap: parsedValues.tileOverlap,
+        nms_iou: parsedValues.nmsIou,
+        min_box_px: parsedValues.minBoxPx,
+        max_box_coverage: parsedValues.maxBoxCov,
+        full_tile_coverage: parsedValues.fullTileCov,
+        max_retries: parsedValues.maxRetries,
+        endpoint_cooldown_sec: parsedValues.cooldown,
       },
     };
 
@@ -1185,12 +1364,18 @@ export function mount(container, ctx = {}) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      fillSettingsForm(updated);
-      showToast("全局默认参数已保存", "success");
+      if (!unmounted) {
+        fillSettingsForm(updated);
+        showToast("全局默认参数已保存", "success");
+      }
     } catch (error) {
-      showToast(error.message, "error");
+      if (!unmounted) {
+        showToast(error.message, "error");
+      }
     } finally {
-      saveParamsBtn.disabled = false;
+      if (!unmounted) {
+        saveParamsBtn.disabled = false;
+      }
     }
   });
 
