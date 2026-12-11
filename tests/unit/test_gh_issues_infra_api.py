@@ -1182,3 +1182,34 @@ def test_gh_issue26_settings_preset_derivation_and_partial_override(tmp_path: Pa
         reloaded2 = client.get("/api/settings").json()
         assert reloaded2["dedup"]["max_hamming"] == 9
         assert reloaded2["dedup"]["preset"] == "custom"
+
+
+def test_secret_scrub_filter_preserves_uvicorn_access_formatter_args(tmp_path: Path) -> None:
+    """SecretScrubFilter must preserve uvicorn.access 5-tuple args while scrubbing secrets."""
+    import logging
+
+    from uvicorn.logging import AccessFormatter
+
+    from frame_labeler.security.secrets import SecretScrubFilter
+
+    store = SecretStore(tmp_path / "secrets.json")
+    store.set_api_key("ep_1", "sk-live-secret-999", "http://127.0.0.1:8000/v1", 1)
+    scrub_filter = SecretScrubFilter(store)
+
+    record = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:54321", "GET", "/api/test?token=sk-live-secret-999", "1.1", 200),
+        exc_info=None,
+    )
+    assert scrub_filter.filter(record) is True
+    assert isinstance(record.args, tuple) and len(record.args) == 5
+
+    formatter = AccessFormatter(fmt='%(client_addr)s - "%(request_line)s" %(status_code)s')
+    rendered = formatter.format(record)
+    assert "sk-live-secret-999" not in rendered
+    assert "***REDACTED***" in rendered
+    assert "200" in rendered

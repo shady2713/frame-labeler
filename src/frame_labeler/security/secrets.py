@@ -436,14 +436,23 @@ class SecretScrubFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             if record.args:
-                try:
-                    formatted = record.getMessage()
-                except Exception:
+                if (
+                    record.name == "uvicorn.access"
+                    and isinstance(record.args, tuple)
+                    and len(record.args) == 5
+                ):
+                    # uvicorn.logging.AccessFormatter unpacks the 5-tuple record.args directly.
                     record.msg = self._scrub_value(record.msg)
                     record.args = self._scrub_value(record.args)
                 else:
-                    record.msg = self.scrub_text(formatted)
-                    record.args = ()
+                    try:
+                        formatted = record.getMessage()
+                    except Exception:
+                        record.msg = self._scrub_value(record.msg)
+                        record.args = self._scrub_value(record.args)
+                    else:
+                        record.msg = self.scrub_text(formatted)
+                        record.args = ()
             else:
                 if isinstance(record.msg, str):
                     record.msg = self.scrub_text(record.msg)
