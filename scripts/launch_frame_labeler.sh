@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+env_file="${LAUNCHER_ENV_FILE:-$HOME/.config/frame-labeler/launcher.env}"
+
+fail() {
+    local message="$1"$'\n'"配置：$env_file"$'\n'"日志：$LOG_FILE"
+    printf '%s\n' "$message" >&2
+    if command -v zenity >/dev/null; then
+        zenity --error --no-markup --title="frame-labeler" --text="$message" 9>&- || true
+    elif command -v notify-send >/dev/null; then
+        notify-send --urgency=critical "frame-labeler" "$message" 9>&- || true
+    fi
+    exit 1
+}
+
+LOG_FILE="${DATA_DIR:-$HOME/frame-labeler-data}/logs/server.log"
+if [[ -e "$env_file" ]]; then
+    source "$env_file" || fail "无法读取启动配置。"
+fi
+HOST=${HOST:-127.0.0.1}
+PORT=${PORT:-8765}
+DATA_DIR=${DATA_DIR:-$HOME/frame-labeler-data}
+export HOST PORT DATA_DIR
+LOG_FILE="$DATA_DIR/logs/server.log"
+
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+    fail "PORT 必须是 1–65535 之间的端口号。"
+fi
+PORT=$((10#$PORT))
+if ! command -v curl >/dev/null || ! command -v flock >/dev/null ||
+    ! command -v python3 >/dev/null; then
+    fail "缺少 curl、flock 或 python3，请先运行安装脚本。"
+fi
+
+case "$HOST" in
+    0.0.0.0|::) PROBE_HOST=127.0.0.1 ;;
+    *) PROBE_HOST="$HOST" ;;
+esac
+url_host="$PROBE_HOST"
+if [[ "$url_host" == *:* ]]; then
+    url_host="[$url_host]"
+fi
+service_url="http://$url_host:$PORT"
+
+probe_service() {
+    local response
+    response=$(curl --noproxy '*' --silent --max-time "$1" \
+        --write-out $'\n%{http_code}' "$service_url/api/health") || return 1
+    if [[ "${response##*$'\n'}" != 200 ]]; then
+        return 2
+    fi
+    python3 -c '
+import json
+import sys
+
+try:
+    body = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit(2)
+raise SystemExit(0 if isinstance(body, dict) and body.get("service") == "frame-labeler" else 2)
+' <<< "${response%$'\n'*}"
+}
+
+open_browser() {
+    if [[ "${FRAME_LABELER_NO_BROWSER:-0}" != 1 ]]; then
+        xdg-open "$service_url" </dev/null >/dev/null 2>&1 9>&- &
+    fi
+}
+
+wait_for_service() {
+    local child_pid="${1:-}" initial_time="${EPOCHREALTIME/./}" remaining probe_time result
+    while true; do
+        remaining=$((initial_time + 20000000 - ${EPOCHREALTIME/./}))
+        if ((remaining <= 0)); then
+            fail "等待服务就绪超时（20 秒）。"
+        fi
+        if ((remaining >= 1000000)); then
+            probe_time=1
+        else
+            printf -v probe_time '0.%06d' "$remaining"
+        fi
+        result=0
+        probe_service "$probe_time" || result=$?
+        case "$result" in
+            0) open_browser; return ;;
+            2) fail "端口 $PORT 已被其他服务占用。" ;;
+        esac
+
+        if [[ -n "$child_pid" ]] && ! kill -0 "$child_pid" 2>/dev/null; then
+            local recent_log
+            recent_log=$(tail -c "+$((log_offset + 1))" -- "$LOG_FILE" | tail -n 12)
+            if [[ "${recent_log,,}" == *"address already in use"* ]]; then
+                fail "端口 $PORT 已被其他服务占用。"$'\n'"$recent_log"
+            fi
+            fail "服务启动失败。${recent_log:+$'\n'$recent_log}"
+        fi
+
+        remaining=$((initial_time + 20000000 - ${EPOCHREALTIME/./}))
+        if ((remaining > 250000)); then
+            sleep 0.25
+        elif ((remaining > 0)); then
+            printf -v probe_time '0.%06d' "$remaining"
+            sleep "$probe_time"
+        fi
+    done
+}
+
+mkdir -p -- "$DATA_DIR/logs" || fail "无法创建数据目录。"
+exec 9>>"$DATA_DIR/frame-labeler.lock" || fail "无法打开单实例锁文件。"
+if ! flock -n 9; then
+    exec 9>&-
+    wait_for_service
+    exit 0
+fi
+
+result=0
+probe_service 1 || result=$?
+case "$result" in
+    0) exec 9>&-; open_browser; exit 0 ;;
+    2) fail "端口 $PORT 已被其他服务占用。" ;;
+esac
+
+python="$project_dir/.venv/bin/python"
+[[ -x "$python" ]] || fail "未找到项目虚拟环境，请先运行安装脚本。"
+touch -- "$LOG_FILE" || fail "无法写入服务日志。"
+log_offset=$(stat -c %s -- "$LOG_FILE")
+nohup "$python" -m frame_labeler </dev/null >>"$LOG_FILE" 2>&1 &
+server_pid=$!
+exec 9>&-
+wait_for_service "$server_pid"

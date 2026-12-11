@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设置 · frame-labeler</title>
+  <link rel="stylesheet" href="/styles/app.css">
+  <script type="module" src="/js/main.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#settings">frame-labeler</a>
+    <nav aria-label="主导航">
+      <a href="#settings" aria-current="page">设置</a>
+      <a href="#targets">对象库</a>
+      <a href="#playground">模型测试台</a>
+      <a href="#tasks">任务与试测</a>
+      <a href="#workspace">进度、复核与导出</a>
+    </nav>
+  </aside>
+
+  <main class="main" id="main">
+    <div class="page-heading">
+      <h1 id="page-title">设置</h1>
+      <span class="connection" id="connection" data-status="connecting" role="status">正在连接</span>
+    </div>
+    <div class="alerts" aria-live="polite">
+      <p class="notice" id="recovery-notice" hidden></p>
+      <p class="notice" id="disk-notice" hidden></p>
+      <p class="notice" id="missing-notice" hidden></p>
+    </div>
+
+    <section class="panel" id="settings-panel" aria-labelledby="system-heading">
+      <h2 id="system-heading">服务状态</h2>
+      <dl class="system-details">
+        <div>
+          <dt>监听地址</dt>
+          <dd id="binding">—</dd>
+        </div>
+        <div>
+          <dt>磁盘可用空间</dt>
+          <dd id="disk-space">—</dd>
+        </div>
+        <div>
+          <dt>数据目录</dt>
+          <dd id="data-dir">—</dd>
+        </div>
+        <div>
+          <dt>活跃任务</dt>
+          <dd id="active-task">—</dd>
+        </div>
+      </dl>
+      <div class="panel-footer">
+        <p id="shutdown-status" role="status"></p>
+        <button class="danger" id="shutdown-button" type="button" disabled>停止服务</button>
+      </div>
+    </section>
+
+    <section class="panel empty-panel" id="placeholder-panel" aria-labelledby="page-title" hidden>
+      <p>此页面的功能尚未开放。</p>
+    </section>
+
+    <dialog id="shutdown-dialog" aria-labelledby="shutdown-title" aria-describedby="shutdown-description">
+      <h2 id="shutdown-title">停止 frame-labeler？</h2>
+      <p id="shutdown-description">服务会先暂停活跃任务，再保存进度并退出。</p>
+      <form method="dialog" class="dialog-actions">
+        <button value="cancel" autofocus>取消</button>
+        <button class="danger" value="confirm">停止服务</button>
+      </form>
+    </dialog>
+  </main>
+</body>
+</html>
