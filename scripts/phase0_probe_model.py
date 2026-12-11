@@ -26,10 +26,18 @@ GRID_SIZES = {"FULL": 1, "GRID_2X2": 2, "GRID_3X3": 3}
 PROFILES = ("wevisone_token", "json_bbox", "json_cls")
 TOKEN_TARGET = "<|object_ref_start|>{target}<|object_ref_end|>"
 TOKEN_BOX = "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|>"
+_FINITE_NUMBER_PATTERN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_NESTED_TOKEN_DELIMITERS = (
+    "<|object_ref_start|>",
+    "<|object_ref_end|>",
+    "<|box_start|>",
+    "<|box_end|>",
+)
 TOKEN_BOX_PATTERN = re.compile(
-    r"<\|object_ref_start\|>(?P<target>[^<>\r\n]+)<\|object_ref_end\|>\s*"
-    r"<\|box_start\|>\(\s*([^,()<>]+),([^,()<>]+)\),\s*"
-    r"\(\s*([^,()<>]+),([^,()<>]+)\)<\|box_end\|>"
+    r"<\|object_ref_start\|>(?P<target>[^\r\n]+?)<\|object_ref_end\|>\s*"
+    r"<\|box_start\|>[ \t]*\([ \t]*(?P<x1>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y1>[^,()<>\s]+)[ \t]*\)"
+    r"[ \t]*,[ \t]*"
+    r"\([ \t]*(?P<x2>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y2>[^,()<>\s]+)[ \t]*\)[ \t]*<\|box_end\|>"
 )
 JSON_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
@@ -59,13 +67,13 @@ class Tile:
 
 @dataclass(frozen=True)
 class BlankThresholds:
-    solid_std_max: float = 2.0
-    solid_range_max: float = 5.0
-    solid_block_std_max: float = 3.0
-    black_mean_max: float = 12.0
-    black_std_max: float = 4.0
-    white_mean_min: float = 243.0
-    white_std_max: float = 4.0
+    solid_std_max: float = 6.0
+    solid_range_max: float = 18.0
+    solid_block_std_max: float = 8.0
+    black_mean_max: float = 15.0
+    black_std_max: float = 12.0
+    white_mean_min: float = 245.0
+    white_std_max: float = 12.0
 
 
 @dataclass(frozen=True)
@@ -159,8 +167,77 @@ def histogram_percentile(histogram: list[int], percentile: int) -> int:
     raise ValueError("empty histogram")
 
 
+def _is_high_depth_mode(mode: str) -> bool:
+    return mode == "F" or mode == "I" or mode.startswith("I;16")
+
+
+def _normalize_high_depth_to_gray8(image: Image.Image) -> Image.Image:
+    """Scale high-bit-depth integer (I;16*/I) and float (F) images cleanly to 8-bit 'L'."""
+    mode = image.mode
+    if mode == "F":
+        lo, hi = image.getextrema()
+        if math.isfinite(lo) and math.isfinite(hi):
+            if 0.0 <= lo and hi <= 1.0:
+                return image.point(lambda v: v * 255.0 + 0.5).convert("L")
+            if hi > lo:
+                scale = 255.0 / (hi - lo)
+                offset = -lo * scale + 0.5
+                return image.point(lambda v: v * scale + offset).convert("L")
+            return Image.new("L", image.size, max(0, min(255, round(lo))))
+
+        pixels = list(image.getdata())
+        finite = [v for v in pixels if math.isfinite(v)]
+        if not finite:
+            buf = bytes(255 if (not math.isnan(v) and v > 0.0) else 0 for v in pixels)
+            return Image.frombytes("L", image.size, buf)
+        f_lo, f_hi = min(finite), max(finite)
+
+        def _map_float_pixel(val: float) -> int:
+            if math.isnan(val):
+                return 0
+            if math.isinf(val):
+                return 255 if val > 0.0 else 0
+            if 0.0 <= f_lo and f_hi <= 1.0:
+                return min(255, max(0, round(val * 255.0)))
+            if f_hi > f_lo:
+                return min(255, max(0, round((val - f_lo) * 255.0 / (f_hi - f_lo))))
+            return max(0, min(255, round(f_lo)))
+
+        return Image.frombytes("L", image.size, bytes(_map_float_pixel(v) for v in pixels))
+
+    if mode in ("I", "I;16", "I;16L", "I;16B"):
+        im_i = image if mode == "I" else image.convert("I")
+        lo_i, hi_i = im_i.getextrema()
+        if 0 <= lo_i and hi_i <= 65535:
+            scale = 255.0 / 65535.0
+            return im_i.point(lambda v: v * scale + 0.5).convert("L")
+        if hi_i > lo_i:
+            scale = 255.0 / (hi_i - lo_i)
+            offset = -lo_i * scale + 0.5
+            return im_i.point(lambda v: v * scale + offset).convert("L")
+        return Image.new("L", image.size, 0 if lo_i < 0 else 255)
+
+    pixels_i = list(image.getdata())
+    lo_i, hi_i = min(pixels_i), max(pixels_i)
+    if 0 <= lo_i and hi_i <= 65535:
+        scale = 255.0 / 65535.0
+        buf = bytes(min(255, max(0, round(v * scale))) for v in pixels_i)
+        return Image.frombytes("L", image.size, buf)
+    if hi_i > lo_i:
+        scale = 255.0 / (hi_i - lo_i)
+        buf = bytes(min(255, max(0, round((v - lo_i) * scale))) for v in pixels_i)
+        return Image.frombytes("L", image.size, buf)
+    return Image.new("L", image.size, 0 if lo_i < 0 else 255)
+
+
 def blank_metrics(image: Image.Image) -> dict:
-    gray = resize_to_edge(image, 640, upscale=True).convert("L")
+    if _is_high_depth_mode(image.mode):
+        working = _normalize_high_depth_to_gray8(image)
+        gray = resize_to_edge(working, 640, upscale=False)
+    else:
+        working = image if image.mode in ("RGB", "L") else image.convert("RGB")
+        resized = resize_to_edge(working, 640, upscale=False)
+        gray = resized if resized.mode == "L" else resized.convert("L")
     histogram = gray.histogram()
     stats = ImageStat.Stat(histogram)
     p01 = histogram_percentile(histogram, 1)
@@ -208,7 +285,11 @@ def prepare_frames(frames: list[Frame], limits: BlankThresholds) -> tuple[list, 
     comparison = []
     for frame in frames:
         with Image.open(frame.path) as opened:
-            image = opened.convert("RGB")
+            opened.load()
+            if _is_high_depth_mode(opened.mode):
+                image = _normalize_high_depth_to_gray8(opened).convert("RGB")
+            else:
+                image = opened.convert("RGB")
         metrics = blank_metrics(image)
         reasons = blank_reasons(metrics, limits)
         comparison.append(
@@ -303,6 +384,15 @@ def make_payload(model: str, image_url: str, prompt: str, max_tokens: int) -> di
     }
 
 
+def _parse_token_coord(raw: str) -> float:
+    if not _FINITE_NUMBER_PATTERN.fullmatch(raw):
+        raise ValueError(f"invalid token coordinate: {raw!r}")
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite token coordinate: {raw!r}")
+    return value
+
+
 def parse_content(content: str, profile: str, targets: list[str]) -> list | dict:
     content = content.strip()
     if profile == "wevisone_token":
@@ -314,9 +404,19 @@ def parse_content(content: str, profile: str, targets: list[str]) -> list | dict
             match = TOKEN_BOX_PATTERN.match(content, position)
             if match is None:
                 raise ValueError("unrecognized token syntax")
-            records.append(
-                (match["target"].strip(), tuple(float(part) for part in match.groups()[1:]))
+            raw_target = match["target"]
+            if any(delimiter in raw_target for delimiter in _NESTED_TOKEN_DELIMITERS):
+                raise ValueError("nested delimiter in token target")
+            target_name = raw_target.strip()
+            if not target_name:
+                raise ValueError("empty token target")
+            coords = (
+                _parse_token_coord(match["x1"]),
+                _parse_token_coord(match["y1"]),
+                _parse_token_coord(match["x2"]),
+                _parse_token_coord(match["y2"]),
             )
+            records.append((target_name, coords))
             position = match.end()
             while position < len(content) and content[position].isspace():
                 position += 1
@@ -368,12 +468,15 @@ def map_coordinates(
         (tile.width, tile.height, tile.width, tile.height),
     ):
         # The pixel-space tolerance is the normalized 5% tolerance on each axis.
-        if (
-            type(value) not in (int, float)
-            or not -0.05 * axis_extent <= value <= 1.05 * axis_extent
-        ):
+        if type(value) not in (int, float):
             return None
-        clipped = min(max(value, 0), axis_extent)
+        try:
+            num = float(value)
+        except OverflowError:
+            return None
+        if not math.isfinite(num) or not -0.05 * axis_extent <= num <= 1.05 * axis_extent:
+            return None
+        clipped = min(max(num, 0.0), axis_extent)
         local.append(clipped * tile_extent / axis_extent)
     if local[2] <= local[0] or local[3] <= local[1]:
         return None

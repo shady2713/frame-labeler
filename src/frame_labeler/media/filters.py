@@ -159,7 +159,17 @@ class BlankFilterConfig:
         if not isinstance(raw, Mapping):
             raise TypeError("blank_filter settings must be a mapping or BlankFilterConfig")
 
-        preset = str(raw.get("preset", "standard"))
+        allowed_keys = frozenset(
+            {"enabled", "preset", "version", *BLANK_FILTER_PRESETS["standard"].keys()}
+        )
+        unknown = set(raw.keys()) - allowed_keys
+        if unknown:
+            raise ValueError(f"Unknown blank_filter setting(s): {sorted(unknown)}")
+
+        raw_preset = raw.get("preset", "standard")
+        if not isinstance(raw_preset, str):
+            raise ValueError("preset must be a string")
+        preset = raw_preset
         if preset == "custom":
             base = dict(BLANK_FILTER_PRESETS["standard"])
         elif preset in BLANK_FILTER_PRESETS:
@@ -168,7 +178,10 @@ class BlankFilterConfig:
             raise ValueError(f"Unsupported blank_filter preset: {preset}")
 
         enabled = _require_bool(raw.get("enabled", True), "enabled")
-        version = str(raw.get("version", DEFAULT_BLANK_FILTER_VERSION))
+        raw_version = raw.get("version", DEFAULT_BLANK_FILTER_VERSION)
+        if not isinstance(raw_version, str) or not raw_version.strip():
+            raise ValueError("version must be a non-empty string")
+        version = raw_version
         merged: dict[str, float] = {}
         for key, default_val in base.items():
             raw_val = raw.get(key, default_val)
@@ -220,6 +233,70 @@ def _histogram_percentile(histogram: list[int], percentile: int) -> int:
     return len(histogram) - 1
 
 
+def _is_high_depth_mode(mode: str) -> bool:
+    return mode == "F" or mode == "I" or mode.startswith("I;16")
+
+
+def _normalize_high_depth_to_gray8(image: Image.Image) -> Image.Image:
+    """Scale high-bit-depth integer (I;16*/I) and float (F) images cleanly to 8-bit 'L'."""
+    mode = image.mode
+    if mode == "F":
+        lo, hi = image.getextrema()
+        if math.isfinite(lo) and math.isfinite(hi):
+            if 0.0 <= lo and hi <= 1.0:
+                return image.point(lambda v: v * 255.0 + 0.5).convert("L")
+            if hi > lo:
+                scale = 255.0 / (hi - lo)
+                offset = -lo * scale + 0.5
+                return image.point(lambda v: v * scale + offset).convert("L")
+            return Image.new("L", image.size, max(0, min(255, round(lo))))
+
+        pixels = list(image.getdata())
+        finite = [v for v in pixels if math.isfinite(v)]
+        if not finite:
+            buf = bytes(255 if (not math.isnan(v) and v > 0.0) else 0 for v in pixels)
+            return Image.frombytes("L", image.size, buf)
+        f_lo, f_hi = min(finite), max(finite)
+
+        def _map_float_pixel(val: float) -> int:
+            if math.isnan(val):
+                return 0
+            if math.isinf(val):
+                return 255 if val > 0.0 else 0
+            if 0.0 <= f_lo and f_hi <= 1.0:
+                return min(255, max(0, round(val * 255.0)))
+            if f_hi > f_lo:
+                return min(255, max(0, round((val - f_lo) * 255.0 / (f_hi - f_lo))))
+            return max(0, min(255, round(f_lo)))
+
+        return Image.frombytes("L", image.size, bytes(_map_float_pixel(v) for v in pixels))
+
+    if mode in ("I", "I;16", "I;16L", "I;16B"):
+        im_i = image if mode == "I" else image.convert("I")
+        lo_i, hi_i = im_i.getextrema()
+        if 0 <= lo_i and hi_i <= 65535:
+            scale = 255.0 / 65535.0
+            return im_i.point(lambda v: v * scale + 0.5).convert("L")
+        if hi_i > lo_i:
+            scale = 255.0 / (hi_i - lo_i)
+            offset = -lo_i * scale + 0.5
+            return im_i.point(lambda v: v * scale + offset).convert("L")
+        return Image.new("L", image.size, 0 if lo_i < 0 else 255)
+
+    # Fallback for I;16N or other I;16* variants where Pillow's convert("I") clamps at 255.
+    pixels_i = list(image.getdata())
+    lo_i, hi_i = min(pixels_i), max(pixels_i)
+    if 0 <= lo_i and hi_i <= 65535:
+        scale = 255.0 / 65535.0
+        buf = bytes(min(255, max(0, round(v * scale))) for v in pixels_i)
+        return Image.frombytes("L", image.size, buf)
+    if hi_i > lo_i:
+        scale = 255.0 / (hi_i - lo_i)
+        buf = bytes(min(255, max(0, round((v - lo_i) * scale))) for v in pixels_i)
+        return Image.frombytes("L", image.size, buf)
+    return Image.new("L", image.size, 0 if lo_i < 0 else 255)
+
+
 def _prepare_blank_analysis_gray(
     image: Image.Image,
     *,
@@ -231,7 +308,10 @@ def _prepare_blank_analysis_gray(
     if max_edge <= 0:
         raise ValueError("max_edge must be positive")
 
-    working = image if image.mode in ("RGB", "L") else image.convert("RGB")
+    if _is_high_depth_mode(image.mode):
+        working = _normalize_high_depth_to_gray8(image)
+    else:
+        working = image if image.mode in ("RGB", "L") else image.convert("RGB")
     longest = max(width, height)
     if longest > max_edge:
         resized_w = max(1, round(width * max_edge / longest))
@@ -339,8 +419,8 @@ def evaluate_blank_file(
 ) -> BlankFilterResult:
     """Open an image file read-only and evaluate it with the bad-frame filter."""
     with Image.open(image_path) as opened:
-        image = opened.convert("RGB")
-    return evaluate_blank_frame(image, config=config)
+        opened.load()
+        return evaluate_blank_frame(opened, config=config)
 
 
 def _parse_dhash64_int(value: str) -> int:
@@ -352,14 +432,18 @@ def _parse_dhash64_int(value: str) -> int:
 def compute_dhash64(image: Image.Image) -> str:
     """Compute a deterministic 64-bit horizontal difference hash (16-char lowercase hex).
 
-    Converts image to grayscale 'L', resizes to 9x8 using LANCZOS resampling, and
-    sets each of the 64 bits (row-major, MSB-first) to 1 iff pixel(x, y) < pixel(x + 1, y).
+    Converts image to grayscale 'L' (scaling 16-bit/float modes cleanly first), resizes
+    to 9x8 using LANCZOS resampling, and sets each of the 64 bits (row-major, MSB-first)
+    to 1 iff pixel(x, y) < pixel(x + 1, y).
     """
     width, height = image.size
     if width <= 0 or height <= 0:
         raise ValueError("image dimensions must be positive")
-    working = image if image.mode in ("RGB", "L") else image.convert("RGB")
-    gray = working if working.mode == "L" else working.convert("L")
+    if _is_high_depth_mode(image.mode):
+        gray = _normalize_high_depth_to_gray8(image)
+    else:
+        working = image if image.mode in ("RGB", "L") else image.convert("RGB")
+        gray = working if working.mode == "L" else working.convert("L")
     reduced = gray.resize((9, 8), Image.Resampling.LANCZOS)
     pixels = list(reduced.getdata())
 
@@ -375,8 +459,8 @@ def compute_dhash64(image: Image.Image) -> str:
 def compute_dhash64_file(image_path: Path) -> str:
     """Open an image file read-only and compute its deterministic 64-bit dHash."""
     with Image.open(image_path) as opened:
-        image = opened.convert("RGB")
-    return compute_dhash64(image)
+        opened.load()
+        return compute_dhash64(opened)
 
 
 def hamming_distance(h1: str, h2: str) -> int:
@@ -443,7 +527,15 @@ class DedupConfig:
         if not isinstance(raw, Mapping):
             raise TypeError("dedup settings must be a mapping or DedupConfig")
 
-        preset = str(raw.get("preset", "standard"))
+        allowed_keys = frozenset({"enabled", "scope", "preset", "max_hamming", "version"})
+        unknown = set(raw.keys()) - allowed_keys
+        if unknown:
+            raise ValueError(f"Unknown dedup setting(s): {sorted(unknown)}")
+
+        raw_preset = raw.get("preset", "standard")
+        if not isinstance(raw_preset, str):
+            raise ValueError("preset must be a string")
+        preset = raw_preset
         if preset == "custom":
             default_hamming = DEDUP_PRESETS["standard"]
         elif preset in DEDUP_PRESETS:
@@ -452,14 +544,20 @@ class DedupConfig:
             raise ValueError(f"Unsupported dedup preset: {preset}")
 
         enabled = _require_bool(raw.get("enabled", True), "enabled")
-        scope = str(raw.get("scope", "TASK"))
+        raw_scope = raw.get("scope", "TASK")
+        if not isinstance(raw_scope, str):
+            raise ValueError("scope must be a string")
+        scope = raw_scope
         max_hamming = _require_int_in_range(
             raw.get("max_hamming", default_hamming),
             "max_hamming",
             min_value=0,
             max_value=64,
         )
-        version = str(raw.get("version", DEFAULT_DEDUP_VERSION))
+        raw_version = raw.get("version", DEFAULT_DEDUP_VERSION)
+        if not isinstance(raw_version, str) or not raw_version.strip():
+            raise ValueError("version must be a non-empty string")
+        version = raw_version
         return cls(
             enabled=enabled,
             scope=scope,

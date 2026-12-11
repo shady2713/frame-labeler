@@ -13,6 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 DEFAULT_EXTRACT_TIMEOUT_SEC = 30.0
+DEFAULT_REAP_TIMEOUT_SEC = 5.0
 _SHOWINFO_PTS_PATTERN = re.compile(
     r"\bpts_time:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s|$)"
 )
@@ -67,9 +68,10 @@ def parse_showinfo_pts_ms(stderr_text: str, stream_start_ms: int = 0) -> int | N
             pts_sec = float(match.group(1))
         except ValueError:
             continue
-        if not math.isfinite(pts_sec):
+        pts_ms_float = pts_sec * 1000.0
+        if not math.isfinite(pts_ms_float):
             continue
-        return round(pts_sec * 1000.0) - stream_start_ms
+        return round(pts_ms_float) - stream_start_ms
     return None
 
 
@@ -85,6 +87,18 @@ def _measure_jpeg(path: Path) -> tuple[int, int]:
     if width <= 0 or height <= 0:
         raise FrameExtractionError("解码帧尺寸无效")
     return width, height
+
+
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_REAP_TIMEOUT_SEC)
+        except (asyncio.TimeoutError, ProcessLookupError, OSError):
+            pass
 
 
 async def extract_frame_to_tmp(
@@ -138,59 +152,58 @@ async def extract_frame_to_tmp(
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except asyncio.TimeoutError as exc:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
-            tmp_jpg_path.unlink(missing_ok=True)
+            try:
+                await _kill_and_reap(proc)
+            finally:
+                tmp_jpg_path.unlink(missing_ok=True)
             raise FrameExtractionError(f"单帧抽帧超时（>{timeout_sec}s）") from exc
         except BaseException:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
-            tmp_jpg_path.unlink(missing_ok=True)
+            try:
+                await _kill_and_reap(proc)
+            finally:
+                tmp_jpg_path.unlink(missing_ok=True)
             raise
         return proc.returncode or 0, stderr
 
+    succeeded = False
     try:
-        if semaphore is not None:
-            async with semaphore:
+        try:
+            if semaphore is not None:
+                async with semaphore:
+                    returncode, stderr = await _execute()
+            else:
                 returncode, stderr = await _execute()
-        else:
-            returncode, stderr = await _execute()
-    except OSError as exc:
-        tmp_jpg_path.unlink(missing_ok=True)
-        if exc.errno == errno.ENOSPC:
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise
+            raise FrameExtractionError(f"调用 ffmpeg 失败: {exc}") from exc
+
+        stderr_text = stderr.decode("utf-8", errors="replace")
+        if returncode != 0:
+            if "no space left on device" in stderr_text.lower():
+                raise OSError(errno.ENOSPC, "No space left on device")
+            raise FrameExtractionError(
+                f"ffmpeg 抽帧失败（退出码 {returncode}）: {stderr_text[-300:]}"
+            )
+
+        try:
+            width, height = await asyncio.to_thread(_measure_jpeg, tmp_jpg_path)
+        except BaseException:
+            tmp_jpg_path.unlink(missing_ok=True)
             raise
-        raise FrameExtractionError(f"调用 ffmpeg 失败: {exc}") from exc
 
-    stderr_text = stderr.decode("utf-8", errors="replace")
-    if returncode != 0:
-        tmp_jpg_path.unlink(missing_ok=True)
-        if "no space left on device" in stderr_text.lower():
-            raise OSError(errno.ENOSPC, "No space left on device")
-        raise FrameExtractionError(
-            f"ffmpeg 抽帧失败（退出码 {returncode}）: {stderr_text[-300:]}"
+        actual_pts_ms = parse_showinfo_pts_ms(stderr_text, stream_start_ms=stream_start_ms)
+        result = ExtractedFrame(
+            tmp_path=tmp_jpg_path,
+            width=width,
+            height=height,
+            actual_pts_ms=actual_pts_ms,
         )
-
-    try:
-        width, height = await asyncio.to_thread(_measure_jpeg, tmp_jpg_path)
-    except Exception:
-        tmp_jpg_path.unlink(missing_ok=True)
-        raise
-
-    actual_pts_ms = parse_showinfo_pts_ms(stderr_text, stream_start_ms=stream_start_ms)
-    return ExtractedFrame(
-        tmp_path=tmp_jpg_path,
-        width=width,
-        height=height,
-        actual_pts_ms=actual_pts_ms,
-    )
+        succeeded = True
+        return result
+    finally:
+        if not succeeded:
+            tmp_jpg_path.unlink(missing_ok=True)
 
 
 def persist_frame_immutable(tmp_jpg_path: Path, dest_path: Path) -> Path:

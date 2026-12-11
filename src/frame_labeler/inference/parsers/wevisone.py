@@ -19,8 +19,14 @@ from frame_labeler.inference.parsers.base import (
 EMPTY_SENTINEL = "None"
 
 _FINITE_NUMBER_PATTERN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_NESTED_TOKEN_DELIMITERS: tuple[str, ...] = (
+    "<|object_ref_start|>",
+    "<|object_ref_end|>",
+    "<|box_start|>",
+    "<|box_end|>",
+)
 _TOKEN_RECORD_PATTERN = re.compile(
-    r"<\|object_ref_start\|>(?P<target>[^<>\r\n]+)<\|object_ref_end\|>\s*"
+    r"<\|object_ref_start\|>(?P<target>[^\r\n]+?)<\|object_ref_end\|>\s*"
     r"<\|box_start\|>[ \t]*\([ \t]*(?P<x1>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y1>[^,()<>\s]+)[ \t]*\)"
     r"[ \t]*,[ \t]*"
     r"\([ \t]*(?P<x2>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y2>[^,()<>\s]+)[ \t]*\)[ \t]*<\|box_end\|>"
@@ -66,7 +72,10 @@ class WeVisOneTokenParser:
             if match is None:
                 raise ParserError("wevisone_token 输出包含无法识别或截断的语法")
 
-            target_name = match.group("target").strip()
+            raw_target = match.group("target")
+            if any(delimiter in raw_target for delimiter in _NESTED_TOKEN_DELIMITERS):
+                raise ParserError("wevisone_token 目标名称不允许包含嵌套协议标记")
+            target_name = raw_target.strip()
             if not target_name:
                 raise ParserError("wevisone_token 目标名称不能为空")
 
