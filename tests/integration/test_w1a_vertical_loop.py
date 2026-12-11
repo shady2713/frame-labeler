@@ -50,6 +50,41 @@ def _make_video(path: Path, *, duration: float = 6.0, size: str = "320x240") -> 
     return path
 
 
+def _make_distinct_3seg_video(path: Path, *, size: str = "320x240") -> Path:
+    """Generate a 6.0s video with 3 visually distinct 2.0s scenes for default dHash dedup."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=duration=2.0:size={size}:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=duration=2.0:size={size}:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            f"smptebars=duration=2.0:size={size}:rate=10",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
 def _seed_endpoint(
     conn,
     endpoint_id: str,
@@ -101,7 +136,7 @@ async def test_ticket5_full_vertical_loop_failover_stale_callback_pause_resume(
     tmp_path: Path,
 ) -> None:
     video_root = tmp_path / "videos"
-    video_path = _make_video(video_root / "flight_01.mp4", duration=6.0, size="320x240")
+    video_path = _make_distinct_3seg_video(video_root / "flight_01.mp4", size="320x240")
     before_fp = compute_file_fingerprint(video_path)
 
     config = Config(data_dir=tmp_path / "data")

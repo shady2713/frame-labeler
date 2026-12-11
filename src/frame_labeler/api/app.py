@@ -102,6 +102,7 @@ def create_app(
                 config,
                 database,
                 on_enospc=lambda: setattr(app.state, "enospc", True),
+                enospc_provider=lambda: bool(getattr(app.state, "enospc", False)),
                 limiter_pool=limiter_pool,
                 api_key_provider=_resolve_task_api_key,
             )
@@ -119,6 +120,8 @@ def create_app(
             app.state.limiter_pool = limiter_pool
             app.state.task_engine = task_engine
             app.state.playground_service = playground_service
+            if not hasattr(app.state, "active_exports"):
+                app.state.active_exports = {}
             app.state.enospc = False
             app.state.shutdown_requested = False
             yield
@@ -136,6 +139,7 @@ def create_app(
     app.state.config = config
     app.state.request_shutdown = request_shutdown
     app.state.shutdown_lock = Lock()
+    app.state.active_exports = {}
     app.add_middleware(CSRFMiddleware)
 
     @app.exception_handler(HTTPException)

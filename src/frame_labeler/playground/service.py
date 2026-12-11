@@ -23,7 +23,6 @@ from PIL import Image, ImageOps
 from frame_labeler.config import Config, utc_now
 from frame_labeler.db.connection import Database
 from frame_labeler.db.repositories import (
-    compute_iou,
     get_endpoints_by_ids,
     get_setting,
     get_targets_by_ids,
@@ -47,6 +46,7 @@ from frame_labeler.media.extractor import (
     compute_sample_timestamps_ms,
     extract_frame_to_tmp,
 )
+from frame_labeler.media.tiling import NMSBox, run_cross_tile_nms
 from frame_labeler.media.video_probe import VideoProbeError, probe_video
 from frame_labeler.security.paths import VIDEO_EXTENSIONS
 
@@ -279,61 +279,30 @@ def _apply_cross_tile_nms(
     *,
     nms_iou: float,
 ) -> None:
-    """In-memory cross-tile NMS matching db/repositories.py::_recompute_active_nms 1:1."""
-    valid_by_target: dict[str, list[dict[str, Any]]] = {}
+    """In-memory cross-tile NMS delegating to media.tiling.run_cross_tile_nms."""
+    if not detections:
+        return
+    suppression_map = run_cross_tile_nms(
+        [
+            NMSBox(
+                detection_id=int(det["detection_id"]),
+                target_id=str(det["target_id"]),
+                tile_index=int(det["tile_index"]),
+                x=float(det["x"]),
+                y=float(det["y"]),
+                w=float(det["w"]),
+                h=float(det["h"]),
+                confidence=det["confidence"],
+                touches_tile_edge=bool(det["touches_tile_edge"]),
+                filtered_reason=det["filtered_reason"],
+            )
+            for det in detections
+        ],
+        iou_threshold=nms_iou,
+        same_spec_comparable=True,
+    )
     for det in detections:
-        if det["filtered_reason"] is None:
-            valid_by_target.setdefault(str(det["target_id"]), []).append(det)
-
-    for target_dets in valid_by_target.values():
-        if len(target_dets) < 2:
-            continue
-        all_have_conf = all(det["confidence"] is not None for det in target_dets)
-        if all_have_conf:
-            ordered = sorted(
-                target_dets,
-                key=lambda d: (
-                    -float(d["confidence"]),
-                    1 if d["touches_tile_edge"] else 0,
-                    -(float(d["w"]) * float(d["h"])),
-                    int(d["tile_index"]),
-                    int(d["detection_id"]),
-                ),
-            )
-        else:
-            ordered = sorted(
-                target_dets,
-                key=lambda d: (
-                    1 if d["touches_tile_edge"] else 0,
-                    -(float(d["w"]) * float(d["h"])),
-                    int(d["tile_index"]),
-                    int(d["detection_id"]),
-                ),
-            )
-
-        winners: list[dict[str, Any]] = []
-        for candidate in ordered:
-            cand_box = (
-                float(candidate["x"]),
-                float(candidate["y"]),
-                float(candidate["w"]),
-                float(candidate["h"]),
-            )
-            winner_id: int | None = None
-            for winner in winners:
-                win_box = (
-                    float(winner["x"]),
-                    float(winner["y"]),
-                    float(winner["w"]),
-                    float(winner["h"]),
-                )
-                if compute_iou(cand_box, win_box) >= nms_iou:
-                    winner_id = int(winner["detection_id"])
-                    break
-            if winner_id is not None:
-                candidate["suppressed_by"] = winner_id
-            else:
-                winners.append(candidate)
+        det["suppressed_by"] = suppression_map.get(int(det["detection_id"]))
 
 
 def _aggregate_playground_judgments(
@@ -1107,7 +1076,7 @@ class PlaygroundService:
                 }
 
             try:
-                parser = get_parser(parser_profile)
+                parser = get_parser(parser_profile, mode=ep_mode)
                 parsed = parser.parse(call_result.content or "", target_names)
             except ParserError as exc:
                 err_msg = _scrub_secret(str(exc), api_key) or "响应解析失败"

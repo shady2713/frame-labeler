@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,21 @@ class TaskEstimateRequest(BaseModel):
     batch_size: int = Field(default=8, ge=1, le=200)
 
 
+class TaskSampleTestRequest(BaseModel):
+    video_paths: list[str] = Field(min_length=1)
+    target_ids: list[str] = Field(min_length=1)
+    endpoint_ids: list[str] = Field(min_length=1)
+    frame_interval_sec: float = Field(default=2.0, ge=1.0, le=3600.0)
+    sample_count: int = Field(default=5, ge=1, le=10)
+    tile_mode: TileMode = "FULL"
+    tile_overlap: float = Field(default=0.15, ge=0.0, le=0.4)
+    batch_size: int = Field(default=8, ge=1, le=200)
+    allow_mixed_endpoints: bool = False
+    coord_space: CoordSpace = "normalized"
+    blank_filter: dict[str, Any] | None = None
+    guardrails: GuardrailOverrides | None = None
+
+
 class TaskCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     video_paths: list[str] = Field(min_length=1)
@@ -36,6 +51,16 @@ class TaskCreateRequest(BaseModel):
     batch_size: int = Field(default=8, ge=1, le=200)
     allow_mixed_endpoints: bool = False
     coord_space: CoordSpace = "normalized"
+    blank_filter: dict[str, Any] | None = None
+    dedup: dict[str, Any] | None = None
     guardrails: GuardrailOverrides | None = None
     max_retries: int | None = Field(default=None, ge=0, le=10)
     endpoint_cooldown_sec: int | None = Field(default=None, ge=1, le=3600)
+
+
+class TaskAppendTargetsRequest(BaseModel):
+    target_ids: list[str] = Field(min_length=1)
+
+
+class TaskRerunEndpointRequest(BaseModel):
+    endpoint_id: str = Field(min_length=1, max_length=128)

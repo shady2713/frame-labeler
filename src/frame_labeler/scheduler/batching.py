@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from frame_labeler.db.repositories import TILE_COUNTS
+from frame_labeler.inference.parsers import ParserError, get_parser
 
 
 class EndpointConfigError(ValueError):
@@ -117,6 +118,12 @@ def validate_task_endpoints(
     if mode not in ("DETECTION", "CLASSIFICATION"):
         raise EndpointConfigError(f"不支持的节点模式: {mode}")
 
+    for ep in endpoints:
+        try:
+            get_parser(str(ep["parser_profile"]), mode=str(ep["mode"]))
+        except ParserError as exc:
+            raise EndpointConfigError(f"节点 {ep.get('name')} 解析器配置无效: {exc}") from exc
+
     specs = {
         (str(ep["model"]), str(ep["parser_profile"]), int(ep.get("max_image_edge", 0)))
         for ep in endpoints
@@ -201,3 +208,57 @@ def build_task_snapshot(
         "targets": frozen_targets,
         "batch_plan": batch_plan,
     }
+
+
+def plan_appended_targets(
+    snapshot: Mapping[str, Any],
+    candidate_targets: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Plan appended targets deterministically without re-slicing old batch_plan entries."""
+    existing_targets = [dict(t) for t in (snapshot.get("targets") or ())]
+    existing_ids = {str(t["target_id"]) for t in existing_targets}
+
+    seen_new: set[str] = set()
+    new_frozen: list[dict[str, Any]] = []
+    for raw in candidate_targets:
+        tid = str(raw["target_id"])
+        if tid in existing_ids or tid in seen_new:
+            continue
+        seen_new.add(tid)
+        new_frozen.append(
+            {
+                "target_id": tid,
+                "name": str(raw["name"]),
+                "group_name": str(raw.get("group_name") or "默认分组"),
+                "description": str(raw.get("description") or ""),
+            }
+        )
+
+    if not new_frozen:
+        return dict(snapshot), [], []
+
+    new_frozen.sort(key=lambda item: (item["group_name"], item["target_id"]))
+    existing_plan = [dict(entry) for entry in (snapshot.get("batch_plan") or ())]
+    next_plan_version = int(snapshot.get("plan_version", 1)) + 1
+    next_batch_index = max((int(entry["batch_index"]) for entry in existing_plan), default=-1) + 1
+    batch_size = max(1, int(snapshot.get("batch_size", 8)))
+
+    added_batches = build_batch_plan(
+        new_frozen,
+        batch_size,
+        start_batch_index=next_batch_index,
+        plan_version=next_plan_version,
+    )
+
+    combined_targets = sorted(
+        [*existing_targets, *new_frozen],
+        key=lambda item: (str(item.get("group_name") or "默认分组"), str(item["target_id"])),
+    )
+
+    updated_snapshot = {
+        **dict(snapshot),
+        "plan_version": next_plan_version,
+        "targets": combined_targets,
+        "batch_plan": [*existing_plan, *added_batches],
+    }
+    return updated_snapshot, new_frozen, added_batches

@@ -408,6 +408,349 @@ dialog p {
   color: #7c4d0f;
 }
 
+.notice[data-tone="danger"] {
+  border-color: #dfb4af;
+  background: #fdf2f0;
+  color: #7a221b;
+}
+
+.notice[data-tone="info"] {
+  border-color: #c2dad0;
+  background: #eff7f3;
+  color: #1c4c3a;
+}
+
+.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn-primary:hover:enabled {
+  background: #1d523f;
+}
+
+.fl-stack {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.fl-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  margin-bottom: 0.9rem;
+}
+
+.fl-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+}
+
+.fl-param-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  gap: 0.75rem 0.95rem;
+}
+
+.fl-input-field {
+  display: grid;
+  gap: 0.28rem;
+  align-content: start;
+}
+
+.fl-input-field label {
+  font-size: 0.84rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.fl-input-field input[type="text"],
+.fl-input-field input[type="number"],
+.fl-input-field select {
+  width: 100%;
+  padding: 0.46rem 0.62rem;
+  border: 1px solid var(--line);
+  border-radius: 0.42rem;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
+}
+
+.fl-block {
+  display: grid;
+  gap: 0.7rem;
+  padding-top: 1.1rem;
+  margin-top: 1.1rem;
+  border-top: 1px solid var(--line);
+}
+
+.fl-block:first-child {
+  padding-top: 0;
+  margin-top: 0;
+  border-top: none;
+}
+
+.fl-group-box {
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: #fafcfa;
+  max-height: 20rem;
+  overflow-y: auto;
+  padding: 0.5rem 0.65rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.fl-group-item {
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: var(--paper);
+  padding: 0.45rem 0.65rem;
+}
+
+.fl-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.fl-group-members {
+  margin-top: 0.45rem;
+  padding-top: 0.45rem;
+  border-top: 1px dashed var(--line);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: 0.35rem 0.6rem;
+}
+
+.fl-ep-select-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(16.5rem, 1fr));
+  gap: 0.6rem;
+}
+
+.fl-ep-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.55rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--paper);
+  cursor: pointer;
+}
+
+.fl-ep-card[data-selected="true"] {
+  border-color: var(--accent);
+  background: #f2f8f4;
+}
+
+.fl-ep-meta {
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.fl-estimate-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+  gap: 0.7rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: #f7faf8;
+}
+
+.fl-stat-card {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.8rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: #fafcfa;
+}
+
+.fl-stat-label {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.fl-stat-value {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.fl-stat-sub {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.fl-funnel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr));
+  gap: 0.75rem;
+}
+
+.fl-progress-track {
+  height: 0.45rem;
+  border-radius: 999px;
+  background: #e4ece7;
+  overflow: hidden;
+  margin-top: 0.3rem;
+}
+
+.fl-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+.fl-status-badge {
+  display: inline-block;
+  padding: 0.12rem 0.48rem;
+  border-radius: 0.32rem;
+  font-size: 0.78rem;
+  font-weight: 650;
+  background: #ecf1ee;
+  color: #344a41;
+}
+
+.fl-status-badge[data-tone="ok"] {
+  background: #dff3e8;
+  color: #16593f;
+}
+
+.fl-status-badge[data-tone="warn"] {
+  background: #fff3d6;
+  color: #7c4d0f;
+}
+
+.fl-status-badge[data-tone="danger"] {
+  background: #fbedea;
+  color: #8c271f;
+}
+
+.fl-status-badge[data-tone="info"] {
+  background: #e3f0f8;
+  color: #1b5378;
+}
+
+.fl-tab-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  padding-bottom: 0.85rem;
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.fl-tab-btn[aria-selected="true"] {
+  border-color: var(--accent);
+  background: #eaf4ef;
+  color: var(--accent);
+}
+
+.fl-steady-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+  padding-top: 0.85rem;
+  margin-top: 0.85rem;
+  border-top: 1px solid var(--line);
+}
+
+.fl-endpoint-monitor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: 0.75rem;
+}
+
+.fl-endpoint-monitor-card {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: var(--paper);
+}
+
+.fl-endpoint-monitor-card[data-health="CONFIG_MISMATCH"],
+.fl-endpoint-monitor-card[data-health="COOLDOWN"] {
+  border-color: #d99b95;
+  background: #fff8f7;
+}
+
+.fl-sample-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr));
+  gap: 1rem;
+}
+
+.fl-sample-card {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: #fafcfa;
+}
+
+.fl-sample-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.fl-sample-btn[aria-current="true"] {
+  border-color: var(--accent);
+  background: #eaf4ef;
+}
+
+.fl-raw-pre {
+  margin: 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.42rem;
+  background: #f5f7f5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 14rem;
+  overflow-y: auto;
+}
+
+.fl-table-scroll {
+  overflow-x: auto;
+}
+
+.fl-append-drawer {
+  margin-top: 0.9rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: #f8fbf9;
+  display: grid;
+  gap: 0.7rem;
+}
+
+.fl-banner-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
 @media (max-width: 900px) {
   .workspace-grid {
     grid-template-columns: minmax(0, 1fr);
