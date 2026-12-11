@@ -1,5 +1,9 @@
+import errno
+import fcntl
 import logging
+import os
 import sqlite3
+import stat
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -33,7 +37,144 @@ from frame_labeler.security.csrf import CSRFMiddleware
 from frame_labeler.security.secrets import SecretScrubFilter, SecretStore
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+LOCK_FILE_NAME = "frame-labeler.lock"
+LOCK_FD_ENV_VAR = "FRAME_LABELER_LOCK_FD"
 logger = logging.getLogger(__name__)
+
+
+class DataDirLockError(RuntimeError):
+    """Raised when another service instance already holds the data-directory lock."""
+
+
+class DataDirLock:
+    """Exclusive non-blocking flock guard for a frame-labeler data directory."""
+
+    def __init__(self, lock_path: Path, fd: int) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = fd
+        self._release_lock = Lock()
+
+    @property
+    def is_held(self) -> bool:
+        return self._fd is not None
+
+    @classmethod
+    def _try_adopt_env_fd(cls, lock_path: Path) -> "DataDirLock | None":
+        raw_fd = os.environ.get(LOCK_FD_ENV_VAR)
+        if raw_fd is None:
+            return None
+        try:
+            inherited_fd = int(raw_fd.strip())
+        except ValueError:
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
+            return None
+        if inherited_fd < 3:
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
+            return None
+
+        try:
+            path_stat = os.lstat(lock_path)
+        except OSError:
+            return None
+        if stat.S_ISLNK(path_stat.st_mode):
+            raise DataDirLockError(f"数据目录锁文件不能为符号链接: {lock_path}")
+        if not stat.S_ISREG(path_stat.st_mode):
+            return None
+
+        try:
+            fd_stat = os.fstat(inherited_fd)
+        except OSError:
+            os.environ.pop(LOCK_FD_ENV_VAR, None)
+            return None
+
+        if not stat.S_ISREG(fd_stat.st_mode) or (
+            (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        ):
+            return None
+
+        os.environ.pop(LOCK_FD_ENV_VAR, None)
+        try:
+            fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise DataDirLockError(
+                    f"数据目录 {lock_path.parent} 已有运行中的 frame-labeler 服务实例"
+                    f"（锁文件: {lock_path}），已拒绝重复启动。"
+                ) from exc
+            raise
+
+        os.set_inheritable(inherited_fd, False)
+        try:
+            os.fchmod(inherited_fd, 0o600)
+        except OSError:
+            pass
+        return cls(lock_path, inherited_fd)
+
+    @classmethod
+    def acquire(cls, data_dir: Path) -> "DataDirLock":
+        resolved_dir = Path(data_dir).expanduser().resolve()
+        lock_path = resolved_dir / LOCK_FILE_NAME
+
+        adopted = cls._try_adopt_env_fd(lock_path)
+        if adopted is not None:
+            return adopted
+
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        if lock_path.is_symlink():
+            raise DataDirLockError(f"数据目录锁文件不能为符号链接: {lock_path}")
+
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DataDirLockError(f"数据目录锁文件不能为符号链接: {lock_path}") from exc
+            raise
+
+        try:
+            os.set_inheritable(fd, False)
+            fd_stat = os.fstat(fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                raise DataDirLockError(f"数据目录锁文件类型非法: {lock_path}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise DataDirLockError(
+                        f"数据目录 {resolved_dir} 已有运行中的 frame-labeler 服务实例"
+                        f"（锁文件: {lock_path}），已拒绝重复启动。"
+                    ) from exc
+                raise
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        except BaseException:
+            os.close(fd)
+            raise
+
+        return cls(lock_path, fd)
+
+    def release(self) -> None:
+        with self._release_lock:
+            fd = self._fd
+            if fd is None:
+                return
+            self._fd = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def error_response(
@@ -47,19 +188,32 @@ def error_response(
 
 
 def create_app(
-    config: Config | None = None, *, request_shutdown: Callable[[], None] | None = None
+    config: Config | None = None,
+    *,
+    request_shutdown: Callable[[], None] | None = None,
+    data_dir_lock: DataDirLock | None = None,
 ) -> FastAPI:
     config = config or Config.from_env()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        config.prepare_directories()
-        database = Database(config.database_path)
+        owned_lock: DataDirLock | None = None
+        if data_dir_lock is not None:
+            if not data_dir_lock.is_held or data_dir_lock.lock_path != (
+                config.data_dir / LOCK_FILE_NAME
+            ):
+                raise DataDirLockError(f"数据目录锁状态无效: {config.data_dir}")
+        else:
+            owned_lock = DataDirLock.acquire(config.data_dir)
+
+        database: Database | None = None
         task_engine: TaskEngine | None = None
         playground_service: PlaygroundService | None = None
         scrub_filter: SecretScrubFilter | None = None
         attached_filter_targets: list[logging.Filterer] = []
         try:
+            config.prepare_directories()
+            database = Database(config.database_path)
             migrate(database)
             recover_startup(config, database)
 
@@ -137,14 +291,19 @@ def create_app(
             app.state.shutdown_requested = False
             yield
         finally:
-            if playground_service is not None:
-                await playground_service.aclose()
-            if task_engine is not None:
-                await task_engine.shutdown()
-            if scrub_filter is not None:
-                for target in attached_filter_targets:
-                    target.removeFilter(scrub_filter)
-            database.close()
+            try:
+                if playground_service is not None:
+                    await playground_service.aclose()
+                if task_engine is not None:
+                    await task_engine.shutdown()
+                if scrub_filter is not None:
+                    for target in attached_filter_targets:
+                        target.removeFilter(scrub_filter)
+                if database is not None:
+                    database.close()
+            finally:
+                if owned_lock is not None:
+                    owned_lock.release()
 
     app = FastAPI(title=SERVICE_NAME, version=__version__, lifespan=lifespan)
     app.state.config = config
