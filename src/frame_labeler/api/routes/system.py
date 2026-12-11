@@ -97,16 +97,26 @@ def system_status(request: Request) -> dict:
 
 
 @router.post("/system/shutdown")
-def shutdown(request: Request, background: BackgroundTasks) -> dict:
+async def shutdown(request: Request, background: BackgroundTasks) -> dict:
     state = request.app.state
     if state.request_shutdown is None:
         raise HTTPException(503, "服务入口未配置停服回调")
 
+    if state.shutdown_requested:
+        return {"status": "shutting_down"}
+
     with state.shutdown_lock:
         if state.shutdown_requested:
             return {"status": "shutting_down"}
-
         report = pause_and_reclaim(state.database, "SERVER_SHUTDOWN")
+
+    engine = getattr(state, "task_engine", None)
+    if engine is not None:
+        await engine.stop_active_runner()
+
+    with state.shutdown_lock:
+        if state.shutdown_requested:
+            return {"status": "shutting_down"}
         try:
             state.database.checkpoint()
         except sqlite3.OperationalError as error:

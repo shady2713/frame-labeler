@@ -56,6 +56,83 @@
       </div>
     </section>
 
+    <section class="panel workspace-panel" id="workspace-panel" aria-labelledby="workspace-heading" hidden>
+      <div class="workspace-toolbar">
+        <h2 id="workspace-heading">任务进度与带框预览</h2>
+        <div class="workspace-controls">
+          <label class="inline-field" for="ws-task-select">
+            <span>选择任务</span>
+            <select id="ws-task-select"></select>
+          </label>
+          <button id="ws-refresh-button" type="button">刷新</button>
+          <button id="ws-start-button" type="button" disabled>启动</button>
+          <button id="ws-pause-button" type="button" disabled>暂停</button>
+          <button id="ws-resume-button" type="button" disabled>继续</button>
+          <button id="ws-retry-button" type="button" disabled>重试失败批次</button>
+          <button class="danger" id="ws-cancel-button" type="button" disabled>取消</button>
+        </div>
+      </div>
+
+      <p class="notice" id="ws-error-notice" hidden></p>
+
+      <dl class="system-details workspace-metrics" id="ws-metrics">
+        <div>
+          <dt>任务状态</dt>
+          <dd id="ws-task-status">—</dd>
+        </div>
+        <div>
+          <dt>保留帧 / 批次完成</dt>
+          <dd id="ws-batch-progress">—</dd>
+        </div>
+        <div>
+          <dt>预估请求 / 暂停原因</dt>
+          <dd id="ws-task-extra">—</dd>
+        </div>
+        <div>
+          <dt>模型节点健康态</dt>
+          <dd id="ws-endpoint-health">—</dd>
+        </div>
+      </dl>
+
+      <div class="workspace-grid">
+        <aside class="frame-sidebar" aria-label="保留帧列表">
+          <div class="section-bar">
+            <h3>保留帧</h3>
+            <span class="muted-note" id="ws-frame-count">0 帧</span>
+          </div>
+          <ul class="frame-list" id="ws-frame-list"></ul>
+        </aside>
+
+        <div class="frame-preview-pane">
+          <div class="section-bar">
+            <h3 id="ws-frame-title">未选择帧</h3>
+            <label class="checkbox-label">
+              <input id="ws-show-filtered" type="checkbox">
+              <span>显示被护栏过滤框</span>
+            </label>
+          </div>
+          <p class="muted-note frame-meta-line" id="ws-frame-meta"></p>
+          <div id="ws-bbox-container"></div>
+
+          <div class="target-table-wrap">
+            <h3>逐目标三态结论（1 / 0 / 空）</h3>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>目标名称</th>
+                  <th>分组</th>
+                  <th>帧级标签</th>
+                  <th>视图覆盖</th>
+                  <th>说明 / 原因</th>
+                </tr>
+              </thead>
+              <tbody id="ws-target-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="panel empty-panel" id="placeholder-panel" aria-labelledby="page-title" hidden>
       <p>此页面的功能尚未开放。</p>
     </section>
