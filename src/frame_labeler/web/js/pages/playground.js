@@ -355,6 +355,7 @@ export function mount(container, ctx = {}) {
     customTargetsText: "",
     tileMode: "FULL",
     tileOverlap: 0.15,
+    coordSpace: "normalized",
     showFiltered: true,
     uploading: false,
     clearing: false,
@@ -506,6 +507,15 @@ export function mount(container, ctx = {}) {
     step: "0.05",
     value: "0.15",
   });
+  const coordSpaceSelect = el(
+    "select",
+    { id: "pg-coord-space", "aria-label": "坐标空间" },
+    [
+      el("option", { value: "normalized", textContent: "归一化 0-1000 (normalized)" }),
+      el("option", { value: "pixels", textContent: "送图像素坐标 (pixels)" }),
+    ]
+  );
+  coordSpaceSelect.value = state.coordSpace;
   const showFilteredCheckbox = el("input", { type: "checkbox", checked: true });
 
   const targetSimBox = el("div", { className: "pg-section" }, [
@@ -529,6 +539,10 @@ export function mount(container, ctx = {}) {
       el("label", { className: "inline-field" }, [
         el("span", { textContent: "重叠比例" }),
         tileOverlapInput,
+      ]),
+      el("label", { className: "inline-field" }, [
+        el("span", { textContent: "坐标空间" }),
+        coordSpaceSelect,
       ]),
       el("label", { className: "checkbox-label" }, [
         showFilteredCheckbox,
@@ -1120,6 +1134,9 @@ export function mount(container, ctx = {}) {
       payload.tile_mode = tileModeSelect.value || "FULL";
       payload.tile_overlap =
         tileOverlapInput.value === "" ? 0.15 : Number(tileOverlapInput.value);
+      const coordSpace = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
+      state.coordSpace = coordSpace;
+      payload.coord_space = coordSpace;
     }
 
     setError("");
@@ -1168,6 +1185,9 @@ export function mount(container, ctx = {}) {
   targetSearchInput.addEventListener("input", () => {
     state.targetSearch = targetSearchInput.value;
     renderTargetPicker();
+  });
+  coordSpaceSelect.addEventListener("change", () => {
+    state.coordSpace = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
   });
   showFilteredCheckbox.addEventListener("change", () => {
     state.showFiltered = showFilteredCheckbox.checked;
