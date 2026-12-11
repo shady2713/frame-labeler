@@ -357,6 +357,10 @@ dialog p {
   display: block;
 }
 
+.bbox-image {
+  object-fit: contain;
+}
+
 .bbox-overlay {
   pointer-events: none;
 }

@@ -623,6 +623,12 @@ export function mount(container, ctx = {}) {
     const query = targetSearchText.trim().toLowerCase();
 
     const activeTargets = targetsList.filter((t) => !t.archived);
+    const activeTargetIds = new Set(activeTargets.map((t) => String(t.target_id)));
+    for (const id of [...selectedTargetIds]) {
+      if (!activeTargetIds.has(String(id))) {
+        selectedTargetIds.delete(id);
+      }
+    }
     const groupMap = new Map();
     for (const target of activeTargets) {
       const grp = target.group_name || "默认分组";

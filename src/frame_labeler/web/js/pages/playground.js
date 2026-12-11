@@ -4,6 +4,7 @@ import {
   formatTargetLabel,
   renderBboxViewer,
 } from "../components/bbox_viewer.js";
+import { showToast as defaultShowToast } from "../components/toast.js";
 
 const STYLE_ID = "pg-scoped-styles";
 
@@ -339,6 +340,7 @@ function formatTokens(promptTokens, completionTokens) {
 export function mount(container, ctx = {}) {
   ensureStyles();
   const apiFetch = ctx.apiFetch ?? defaultApiFetch;
+  const showToast = ctx.showToast ?? ctx.toast?.showToast ?? defaultShowToast;
 
   const state = {
     session: null,
@@ -355,6 +357,7 @@ export function mount(container, ctx = {}) {
     tileOverlap: 0.15,
     showFiltered: true,
     uploading: false,
+    clearing: false,
     running: false,
     lastRun: null,
     errorMessage: "",
@@ -484,6 +487,11 @@ export function mount(container, ctx = {}) {
   });
   const targetPickerList = el("div", { className: "pg-target-list" });
   const targetPickerCount = el("span", { className: "muted-note", textContent: "已选对象库目标: 0" });
+  const clearTargetsBtn = el("button", {
+    type: "button",
+    textContent: "清空已选",
+    disabled: true,
+  });
 
   const tileModeSelect = el("select", {}, [
     el("option", { value: "FULL", textContent: "整图 (FULL)" }),
@@ -508,7 +516,7 @@ export function mount(container, ctx = {}) {
     el("div", { className: "pg-target-picker" }, [
       el("div", { className: "pg-toolbar" }, [
         el("strong", { textContent: "从对象库快捷选取（只读）" }),
-        targetPickerCount,
+        el("div", { className: "pg-row" }, [targetPickerCount, clearTargetsBtn]),
       ]),
       targetSearchInput,
       targetPickerList,
@@ -565,12 +573,14 @@ export function mount(container, ctx = {}) {
   root.appendChild(resultsSection);
 
   function updateControlsState() {
-    uploadBtn.disabled = state.uploading;
+    uploadBtn.disabled = state.uploading || state.running || state.clearing;
     uploadBtn.textContent = state.uploading ? "上传处理中..." : "上传素材";
-    clearSessionBtn.disabled = !state.session || state.running || state.uploading;
+    clearSessionBtn.disabled = !state.session || state.running || state.uploading || state.clearing;
+    clearSessionBtn.textContent = state.clearing ? "清理中..." : "清理当前会话";
     runBtn.disabled =
       state.running ||
       state.uploading ||
+      state.clearing ||
       !state.session ||
       state.selectedEndpointIds.size === 0;
     runBtn.textContent = state.running ? "并发测试运行中..." : "开始测试";
@@ -639,8 +649,15 @@ export function mount(container, ctx = {}) {
 
   function renderTargetPicker() {
     targetPickerList.replaceChildren();
-    targetPickerCount.textContent = `已选对象库目标: ${state.selectedTargetIds.size}`;
     const activeTargets = state.targets.filter((t) => !t.archived);
+    const activeTargetIds = new Set(activeTargets.map((t) => String(t.target_id)));
+    for (const id of [...state.selectedTargetIds]) {
+      if (!activeTargetIds.has(String(id))) {
+        state.selectedTargetIds.delete(id);
+      }
+    }
+    targetPickerCount.textContent = `已选对象库目标: ${state.selectedTargetIds.size}`;
+    clearTargetsBtn.disabled = state.selectedTargetIds.size === 0;
     const query = state.targetSearch.trim().toLowerCase();
     const filtered = query
       ? activeTargets.filter((t) => {
@@ -674,6 +691,7 @@ export function mount(container, ctx = {}) {
           state.selectedTargetIds.delete(tid);
         }
         targetPickerCount.textContent = `已选对象库目标: ${state.selectedTargetIds.size}`;
+        clearTargetsBtn.disabled = state.selectedTargetIds.size === 0;
       });
       const labelText = target.group_name
         ? `${target.name} (${target.group_name})`
@@ -987,6 +1005,9 @@ export function mount(container, ctx = {}) {
   }
 
   async function handleUpload() {
+    if (state.uploading || state.running || state.clearing) {
+      return;
+    }
     const file = fileInput.files?.[0];
     if (!file) {
       setError("请先选择要上传的图片或短视频文件。");
@@ -1019,29 +1040,51 @@ export function mount(container, ctx = {}) {
     }
   }
 
+  function clearLocalSessionState(infoText, toastType = "info") {
+    state.session = null;
+    state.selectedFrameName = null;
+    state.lastRun = null;
+    fileInput.value = "";
+    setError("");
+    setInfo(infoText);
+    showToast(infoText, toastType);
+    renderSessionFrames();
+    renderResults();
+  }
+
   async function handleClearSession() {
-    if (!state.session) {
+    if (!state.session || state.clearing || state.running || state.uploading) {
       return;
     }
     const sid = state.session.session_id;
     setError("");
+    state.clearing = true;
+    updateControlsState();
     try {
       await apiFetch(`/api/playground/sessions/${encodeURIComponent(sid)}`, {
         method: "DELETE",
       });
-      state.session = null;
-      state.selectedFrameName = null;
-      state.lastRun = null;
-      fileInput.value = "";
-      setInfo(`会话 ${sid} 已清理。`);
-      renderSessionFrames();
-      renderResults();
+      if (state.session?.session_id === sid) {
+        clearLocalSessionState(`会话 ${sid} 已清理。`, "info");
+      }
     } catch (error) {
-      setError(error.message || "清理会话失败");
+      if (error && error.status === 404) {
+        if (state.session?.session_id === sid) {
+          clearLocalSessionState(`会话 ${sid} 已过期或不存在，已清理本地状态。`, "info");
+        }
+      } else {
+        setError(error.message || "清理会话失败");
+      }
+    } finally {
+      state.clearing = false;
+      updateControlsState();
     }
   }
 
   async function handleRun() {
+    if (state.running || state.uploading || state.clearing) {
+      return;
+    }
     if (!state.session) {
       setError("请先上传测试素材。");
       return;
@@ -1089,11 +1132,16 @@ export function mount(container, ctx = {}) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (state.session?.session_id !== payload.session_id) {
+        return;
+      }
       state.lastRun = runResult;
       renderSessionFrames();
       renderResults();
     } catch (error) {
-      setError(error.message || "测试运行失败");
+      if (state.session?.session_id === payload.session_id) {
+        setError(error.message || "测试运行失败");
+      }
     } finally {
       state.running = false;
       updateControlsState();
@@ -1102,6 +1150,10 @@ export function mount(container, ctx = {}) {
 
   uploadBtn.addEventListener("click", handleUpload);
   clearSessionBtn.addEventListener("click", handleClearSession);
+  clearTargetsBtn.addEventListener("click", () => {
+    state.selectedTargetIds.clear();
+    renderTargetPicker();
+  });
   refreshEndpointsBtn.addEventListener("click", loadMetadata);
   runBtn.addEventListener("click", handleRun);
 

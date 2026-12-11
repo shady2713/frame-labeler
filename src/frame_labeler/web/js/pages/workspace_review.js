@@ -253,13 +253,27 @@ function createSvgEl(tag, attrs = {}) {
   return el;
 }
 
-function isEditableElement(target) {
+const NON_EDITABLE_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+]);
+
+export function isEditableElement(target) {
   if (!target || typeof target !== "object") {
     return false;
   }
   const tag = String(target.tagName || "").toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+  if (tag === "TEXTAREA" || tag === "SELECT") {
     return true;
+  }
+  if (tag === "INPUT") {
+    const inputType = String(
+      target.type || target.getAttribute?.("type") || "text"
+    ).toLowerCase();
+    return !NON_EDITABLE_INPUT_TYPES.has(inputType);
   }
   if (target.isContentEditable) {
     return true;
@@ -321,6 +335,7 @@ export function mount(container, ctx = {}) {
   let highlightTargetId = null;
   let conflictNoticeText = "";
   let isMutating = false;
+  let mutationSeq = 0;
   let loadSeq = 0;
   let detailSeq = 0;
 
@@ -1393,6 +1408,7 @@ export function mount(container, ctx = {}) {
     if (!currentTaskId || !frameIds.length || isMutating) {
       return false;
     }
+    const taskId = currentTaskId;
     const cleanIds = [...new Set(frameIds.map((id) => Number(id)).filter((id) => id > 0))];
     if (!cleanIds.length) {
       return false;
@@ -1411,20 +1427,21 @@ export function mount(container, ctx = {}) {
       }
     }
 
+    const mSeq = ++mutationSeq;
     isMutating = true;
     updateToolbarButtons();
     const endpoint = deleted ? "delete" : "restore";
     let succeeded = false;
     try {
       const res = await apiFetch(
-        `/api/tasks/${encodeURIComponent(currentTaskId)}/frames/${endpoint}`,
+        `/api/tasks/${encodeURIComponent(taskId)}/frames/${endpoint}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ frame_ids: cleanIds }),
         }
       );
-      if (destroyed) {
+      if (destroyed || currentTaskId !== taskId) {
         return false;
       }
       succeeded = true;
@@ -1447,14 +1464,18 @@ export function mount(container, ctx = {}) {
             : nextPreferred,
       });
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && currentTaskId === taskId) {
         showToast(error.message || (deleted ? "删除帧失败" : "恢复帧失败"), "error");
       }
     } finally {
-      isMutating = false;
-      updateToolbarButtons();
-      if (viewMode === "detail") {
-        renderDetailView();
+      if (mSeq === mutationSeq) {
+        isMutating = false;
+      }
+      if (!destroyed) {
+        updateToolbarButtons();
+        if (viewMode === "detail") {
+          renderDetailView();
+        }
       }
     }
     return succeeded;
@@ -1464,10 +1485,11 @@ export function mount(container, ctx = {}) {
     if (!currentTaskId || !undoStack.length || isMutating) {
       return;
     }
+    const taskId = currentTaskId;
     const last = undoStack.pop();
     const nextDeleted = last.action === "restore";
     const ok = await mutateDeleteState(last.frameIds, nextDeleted, { recordUndo: false });
-    if (!ok) {
+    if (!ok && !destroyed && currentTaskId === taskId) {
       undoStack.push(last);
       updateToolbarButtons();
     }
@@ -1477,8 +1499,10 @@ export function mount(container, ctx = {}) {
     if (!currentTaskId || !currentDetail || isMutating) {
       return;
     }
+    const taskId = currentTaskId;
     const frameId = Number(currentDetail.frame_id);
     const expectedRevision = Number(currentDetail.result_revision);
+    const mSeq = ++mutationSeq;
     isMutating = true;
     conflictNoticeText = "";
     updateToolbarButtons();
@@ -1486,20 +1510,20 @@ export function mount(container, ctx = {}) {
 
     try {
       const res = await apiFetch(
-        `/api/tasks/${encodeURIComponent(currentTaskId)}/frames/${encodeURIComponent(frameId)}/mark-reviewed`,
+        `/api/tasks/${encodeURIComponent(taskId)}/frames/${encodeURIComponent(frameId)}/mark-reviewed`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ expected_revision: expectedRevision }),
         }
       );
-      if (destroyed) {
+      if (destroyed || currentTaskId !== taskId) {
         return;
       }
       showToast(`已确认复核帧 #${frameId}（修订 v${res.reviewed_revision}）`, "success");
       await loadFrames({ preferredFrameId: frameId });
     } catch (error) {
-      if (destroyed) {
+      if (destroyed || currentTaskId !== taskId) {
         return;
       }
       if (error.status === 409) {
@@ -1514,10 +1538,14 @@ export function mount(container, ctx = {}) {
         showToast(error.message || "标记已复核失败", "error");
       }
     } finally {
-      isMutating = false;
-      updateToolbarButtons();
-      if (viewMode === "detail") {
-        renderDetailView();
+      if (mSeq === mutationSeq) {
+        isMutating = false;
+      }
+      if (!destroyed) {
+        updateToolbarButtons();
+        if (viewMode === "detail") {
+          renderDetailView();
+        }
       }
     }
   }
@@ -1746,6 +1774,9 @@ export function mount(container, ctx = {}) {
     const normalized = taskId || null;
     if (normalized !== currentTaskId) {
       currentTaskId = normalized;
+      mutationSeq += 1;
+      detailSeq += 1;
+      isMutating = false;
       page = 1;
       viewMode = "grid";
       currentFrameId = null;

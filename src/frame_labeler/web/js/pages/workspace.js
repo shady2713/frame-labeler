@@ -94,6 +94,7 @@ export function mount(container, ctx = {}) {
   const confirmDialog = ctx.confirmDialog ?? ctx.toast?.confirmDialog ?? defaultConfirmDialog;
 
   let destroyed = false;
+  let streamPaused = false;
   let tasksList = [];
   let selectedTaskId = null;
   let currentMonitor = null;
@@ -102,9 +103,23 @@ export function mount(container, ctx = {}) {
   let currentFrameDetail = null;
   let lastFrameSyncKey = "";
 
+  let tasksSeq = 0;
+  let monitorSeq = 0;
+  let framesSeq = 0;
+  let detailSeq = 0;
+
+  let lastBannersKey = null;
+  let lastRerunOptionsKey = null;
+
+  let previewPage = 1;
+  const previewPageSize = 50;
+  let previewTotal = 0;
+  let previewTotalPages = 0;
+
   let closeSse = null;
   let fallbackPollTimer = null;
   let appendDrawerOpen = false;
+  let appendDrawerTaskId = null;
   let appendCandidates = [];
   const appendSelectedIds = new Set();
 
@@ -342,6 +357,33 @@ export function mount(container, ctx = {}) {
   frameListEl.className = "frame-list";
   frameSidebar.appendChild(frameListEl);
 
+  const previewPager = document.createElement("div");
+  previewPager.className = "section-bar";
+  previewPager.style.marginTop = "0.55rem";
+  previewPager.style.marginBottom = "0";
+  previewPager.hidden = true;
+
+  const previewPrevBtn = document.createElement("button");
+  previewPrevBtn.type = "button";
+  previewPrevBtn.textContent = "上一页";
+  previewPrevBtn.style.padding = "0.28rem 0.55rem";
+  previewPrevBtn.style.fontSize = "0.82rem";
+
+  const previewPageInfo = document.createElement("span");
+  previewPageInfo.className = "muted-note";
+  previewPageInfo.style.fontSize = "0.8rem";
+
+  const previewNextBtn = document.createElement("button");
+  previewNextBtn.type = "button";
+  previewNextBtn.textContent = "下一页";
+  previewNextBtn.style.padding = "0.28rem 0.55rem";
+  previewNextBtn.style.fontSize = "0.82rem";
+
+  previewPager.appendChild(previewPrevBtn);
+  previewPager.appendChild(previewPageInfo);
+  previewPager.appendChild(previewNextBtn);
+  frameSidebar.appendChild(previewPager);
+
   const frameDetailPane = document.createElement("div");
   frameDetailPane.className = "frame-preview-pane";
   const detailBar = document.createElement("div");
@@ -417,37 +459,41 @@ export function mount(container, ctx = {}) {
   }
 
   function startFallbackPolling(taskId) {
-    if (fallbackPollTimer !== null || destroyed) {
+    if (fallbackPollTimer !== null || destroyed || streamPaused) {
       return;
     }
+    const seq = monitorSeq;
     setStreamState("轮询回退中", "warn");
     fallbackPollTimer = window.setInterval(async () => {
-      if (destroyed || selectedTaskId !== taskId) {
+      if (destroyed || streamPaused || selectedTaskId !== taskId || seq !== monitorSeq) {
         stopFallbackPolling();
         return;
       }
       try {
         const payload = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/monitor`);
-        if (!destroyed && selectedTaskId === taskId) {
+        if (!destroyed && !streamPaused && selectedTaskId === taskId && seq === monitorSeq) {
           applyMonitorPayload(payload);
         }
       } catch {
-        setStreamState("连接中断", "danger");
+        if (!destroyed && !streamPaused && selectedTaskId === taskId && seq === monitorSeq) {
+          setStreamState("连接中断", "danger");
+        }
       }
     }, 2500);
   }
 
   function connectStream(taskId) {
     stopStream();
-    if (!taskId || destroyed) {
+    if (!taskId || destroyed || streamPaused) {
       setStreamState("未连接", "default");
       return;
     }
 
+    const seq = monitorSeq;
     try {
       closeSse = subscribeEvents(`/api/tasks/${encodeURIComponent(taskId)}/events`, {
         monitor(event) {
-          if (destroyed || selectedTaskId !== taskId) {
+          if (destroyed || streamPaused || selectedTaskId !== taskId || seq !== monitorSeq) {
             return;
           }
           stopFallbackPolling();
@@ -460,7 +506,7 @@ export function mount(container, ctx = {}) {
           }
         },
         deleted() {
-          if (destroyed || selectedTaskId !== taskId) {
+          if (destroyed || streamPaused || selectedTaskId !== taskId || seq !== monitorSeq) {
             return;
           }
           stopStream();
@@ -468,7 +514,7 @@ export function mount(container, ctx = {}) {
           loadTasks();
         },
         error() {
-          if (destroyed || selectedTaskId !== taskId) {
+          if (destroyed || streamPaused || selectedTaskId !== taskId || seq !== monitorSeq) {
             return;
           }
           startFallbackPolling(taskId);
@@ -499,82 +545,95 @@ export function mount(container, ctx = {}) {
   }
 
   function renderBanners(monitor) {
-    bannersHost.replaceChildren();
-    if (!monitor) {
-      return;
+    const bannerSpecs = [];
+    if (monitor) {
+      if (monitor.status === "PAUSED" && monitor.pause_reason === "SERVER_RESTARTED") {
+        bannerSpecs.push({
+          text: "服务重启对账已将该任务安全置为暂停，已提交批次不会重复推理，滞留租约已回池。",
+          tone: "warn",
+          action: "resume",
+        });
+      }
+
+      if (
+        monitor.pause_reason === "LOW_DISK_SPACE" ||
+        monitor.pause_reason === "ENOSPC" ||
+        monitor.system?.disk_warning
+      ) {
+        const isFull =
+          monitor.pause_reason === "ENOSPC" || monitor.system?.disk_warning === "ENOSPC";
+        bannerSpecs.push({
+          text: isFull
+            ? "检测到磁盘已满（ENOSPC），已自动清理暂存并中止派发，请释放空间后再继续。"
+            : `磁盘可用空间不足（当前 ${monitor.system?.disk_free_gb ?? "—"} GB，阈值 ${monitor.system?.min_free_disk_gb ?? "—"} GB），任务已自动暂停。`,
+          tone: "danger",
+          action: null,
+        });
+      }
+
+      if (monitor.status === "PAUSED" && monitor.pause_reason === "ALL_ENDPOINTS_UNAVAILABLE") {
+        bannerSpecs.push({
+          text: "任务内所有模型节点均进入冷却或配置漂移不可用，任务已自动暂停。修复节点后点击“继续”可重置冷却并恢复。",
+          tone: "danger",
+          action: null,
+        });
+      }
+
+      const drifted = (monitor.endpoints || []).filter((ep) => ep.config_drift);
+      if (drifted.length) {
+        const names = drifted.map((ep) => ep.name || ep.endpoint_id).join("、");
+        bannerSpecs.push({
+          text: `检测到节点配置漂移或停用（${names}）：与任务冻结快照不一致，调度器已拒绝向其派发新批次。`,
+          tone: "danger",
+          action: null,
+        });
+      }
+
+      const missingCount = monitor.funnel?.frames_missing_file ?? 0;
+      if (missingCount > 0) {
+        bannerSpecs.push({
+          text: `该任务有 ${missingCount} 张保留帧物理文件缺失或损坏（MISSING_FILE），已自动排除派发与导出。`,
+          tone: "warn",
+          action: null,
+        });
+      }
+
+      if (monitor.error_message) {
+        bannerSpecs.push({
+          text: `任务错误：${monitor.error_message}`,
+          tone: "danger",
+          action: null,
+        });
+      }
     }
 
-    const addBanner = (text, tone = "warn", actionButton = null) => {
+    const bannersKey = JSON.stringify(bannerSpecs);
+    if (bannersKey === lastBannersKey) {
+      return;
+    }
+    lastBannersKey = bannersKey;
+    bannersHost.replaceChildren();
+
+    for (const spec of bannerSpecs) {
       const box = document.createElement("div");
       box.className = "notice fl-banner-row";
-      if (tone === "danger") {
+      if (spec.tone === "danger") {
         box.dataset.tone = "danger";
-      } else if (tone === "info") {
+      } else if (spec.tone === "info") {
         box.dataset.tone = "info";
       }
       const span = document.createElement("span");
-      span.textContent = text;
+      span.textContent = spec.text;
       box.appendChild(span);
-      if (actionButton) {
-        box.appendChild(actionButton);
+      if (spec.action === "resume") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-primary";
+        btn.textContent = "确认并继续任务";
+        btn.addEventListener("click", () => runTaskAction("resume"));
+        box.appendChild(btn);
       }
       bannersHost.appendChild(box);
-    };
-
-    if (monitor.status === "PAUSED" && monitor.pause_reason === "SERVER_RESTARTED") {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn-primary";
-      btn.textContent = "确认并继续任务";
-      btn.addEventListener("click", () => runTaskAction("resume"));
-      addBanner(
-        "服务重启对账已将该任务安全置为暂停，已提交批次不会重复推理，滞留租约已回池。",
-        "warn",
-        btn
-      );
-    }
-
-    if (
-      monitor.pause_reason === "LOW_DISK_SPACE" ||
-      monitor.pause_reason === "ENOSPC" ||
-      monitor.system?.disk_warning
-    ) {
-      const isFull =
-        monitor.pause_reason === "ENOSPC" || monitor.system?.disk_warning === "ENOSPC";
-      addBanner(
-        isFull
-          ? "检测到磁盘已满（ENOSPC），已自动清理暂存并中止派发，请释放空间后再继续。"
-          : `磁盘可用空间不足（当前 ${monitor.system?.disk_free_gb ?? "—"} GB，阈值 ${monitor.system?.min_free_disk_gb ?? "—"} GB），任务已自动暂停。`,
-        "danger"
-      );
-    }
-
-    if (monitor.status === "PAUSED" && monitor.pause_reason === "ALL_ENDPOINTS_UNAVAILABLE") {
-      addBanner(
-        "任务内所有模型节点均进入冷却或配置漂移不可用，任务已自动暂停。修复节点后点击“继续”可重置冷却并恢复。",
-        "danger"
-      );
-    }
-
-    const drifted = (monitor.endpoints || []).filter((ep) => ep.config_drift);
-    if (drifted.length) {
-      const names = drifted.map((ep) => ep.name || ep.endpoint_id).join("、");
-      addBanner(
-        `检测到节点配置漂移或停用（${names}）：与任务冻结快照不一致，调度器已拒绝向其派发新批次。`,
-        "danger"
-      );
-    }
-
-    const missingCount = monitor.funnel?.frames_missing_file ?? 0;
-    if (missingCount > 0) {
-      addBanner(
-        `该任务有 ${missingCount} 张保留帧物理文件缺失或损坏（MISSING_FILE），已自动排除派发与导出。`,
-        "warn"
-      );
-    }
-
-    if (monitor.error_message) {
-      addBanner(`任务错误：${monitor.error_message}`, "danger");
     }
   }
 
@@ -594,25 +653,42 @@ export function mount(container, ctx = {}) {
     appendToggleBtn.disabled = !isQuiescent;
 
     const endpoints = Array.isArray(monitor?.endpoints) ? monitor.endpoints : [];
-    const prevRerunVal = rerunSelect.value;
-    rerunSelect.replaceChildren();
-    if (!endpoints.length) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "无可重跑节点";
-      rerunSelect.appendChild(opt);
+    const rerunOptions = endpoints.map((ep) => ({
+      value: String(ep.endpoint_id),
+      label: `${ep.name || ep.endpoint_id} (${ep.endpoint_id})`,
+    }));
+    const rerunOptionsKey = JSON.stringify(rerunOptions);
+    if (rerunOptionsKey !== lastRerunOptionsKey) {
+      lastRerunOptionsKey = rerunOptionsKey;
+      const prevRerunVal = rerunSelect.value;
+      rerunSelect.replaceChildren();
+      if (!rerunOptions.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "无可重跑节点";
+        rerunSelect.appendChild(opt);
+        rerunSelect.value = "";
+      } else {
+        let matched = false;
+        for (const item of rerunOptions) {
+          const opt = document.createElement("option");
+          opt.value = item.value;
+          opt.textContent = item.label;
+          if (item.value === prevRerunVal) {
+            opt.selected = true;
+            matched = true;
+          }
+          rerunSelect.appendChild(opt);
+        }
+        if (!matched) {
+          rerunSelect.value = rerunOptions[0].value;
+        }
+      }
+    }
+    if (!rerunOptions.length) {
       rerunSelect.disabled = true;
       rerunBtn.disabled = true;
     } else {
-      for (const ep of endpoints) {
-        const opt = document.createElement("option");
-        opt.value = ep.endpoint_id;
-        opt.textContent = `${ep.name || ep.endpoint_id} (${ep.endpoint_id})`;
-        if (ep.endpoint_id === prevRerunVal) {
-          opt.selected = true;
-        }
-        rerunSelect.appendChild(opt);
-      }
       rerunSelect.disabled = !isQuiescent;
       rerunBtn.disabled = !isQuiescent;
     }
@@ -621,10 +697,12 @@ export function mount(container, ctx = {}) {
       steadyHint.textContent = "";
       appendDrawer.hidden = true;
       appendDrawerOpen = false;
+      appendDrawerTaskId = null;
     } else if (isActive) {
       steadyHint.textContent = "任务运行中，需先暂停后才可执行重试、按节点重跑或追加目标。";
       appendDrawer.hidden = true;
       appendDrawerOpen = false;
+      appendDrawerTaskId = null;
     } else if (isQuiescent) {
       steadyHint.textContent = "当前处于停稳态，可执行幂等追加目标与定向重跑。";
     } else {
@@ -781,7 +859,7 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function applyMonitorPayload(monitor) {
+  function applyMonitorPayload(monitor, { skipPreviewSync = false } = {}) {
     currentMonitor = monitor;
     renderBanners(monitor);
     updateControlsState(monitor);
@@ -796,7 +874,9 @@ export function mount(container, ctx = {}) {
     const syncKey = `${monitor.task_id}:${monitor.funnel?.frames_retained ?? 0}:${monitor.funnel?.batches_succeeded ?? 0}:${monitor.funnel?.batches_failed ?? 0}:${monitor.plan_version ?? 1}`;
     if (activeTab === "preview" && syncKey !== lastFrameSyncKey) {
       lastFrameSyncKey = syncKey;
-      loadTaskFrames(monitor.task_id);
+      if (!skipPreviewSync) {
+        loadTaskFrames(monitor.task_id, previewPage);
+      }
     }
   }
 
@@ -862,7 +942,23 @@ export function mount(container, ctx = {}) {
     renderTargetTable(detail);
   }
 
+  function updatePreviewPager() {
+    const showPager = previewTotal > previewPageSize;
+    previewPager.hidden = !showPager;
+    if (!showPager) {
+      return;
+    }
+    const totalPages = Math.max(
+      1,
+      previewTotalPages || Math.ceil(previewTotal / previewPageSize)
+    );
+    previewPageInfo.textContent = `第 ${previewPage} / ${totalPages} 页`;
+    previewPrevBtn.disabled = previewPage <= 1;
+    previewNextBtn.disabled = previewPage >= totalPages;
+  }
+
   async function loadFrameDetail(taskId, frameId) {
+    const seq = ++detailSeq;
     selectedFrameId = frameId;
     for (const btn of frameListEl.querySelectorAll(".frame-item-btn")) {
       if (Number(btn.dataset.frameId) === Number(frameId)) {
@@ -875,31 +971,74 @@ export function mount(container, ctx = {}) {
       const detail = await apiFetch(
         `/api/tasks/${encodeURIComponent(taskId)}/frames/${encodeURIComponent(frameId)}`
       );
-      if (!destroyed && selectedTaskId === taskId) {
-        renderFrameDetail(detail);
+      if (
+        destroyed ||
+        seq !== detailSeq ||
+        selectedTaskId !== taskId ||
+        Number(selectedFrameId) !== Number(frameId)
+      ) {
+        return;
       }
+      renderFrameDetail(detail);
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && seq === detailSeq) {
         showToast(error.message || "加载帧详情失败", "error");
       }
     }
   }
 
-  async function loadTaskFrames(taskId) {
+  async function loadTaskFrames(taskId, requestedPage = previewPage) {
+    const seq = ++framesSeq;
     if (!taskId) {
+      detailSeq += 1;
+      previewPage = 1;
+      previewTotal = 0;
+      previewTotalPages = 0;
       frameListEl.replaceChildren();
-      frameCountEl.textContent = "0 帧";
+      frameCountEl.textContent = "0 / 0 帧";
+      updatePreviewPager();
       renderFrameDetail(null);
       return;
     }
+    const targetPage = Math.max(1, Number(requestedPage) || 1);
     try {
-      const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/frames`);
-      if (destroyed || selectedTaskId !== taskId) {
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        page_size: String(previewPageSize),
+      });
+      const data = await apiFetch(
+        `/api/tasks/${encodeURIComponent(taskId)}/frames?${params.toString()}`
+      );
+      if (destroyed || seq !== framesSeq || selectedTaskId !== taskId) {
         return;
       }
-      const frames = Array.isArray(data.items) ? data.items : [];
+      const frames = Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.frames)
+          ? data.frames
+          : [];
+      const total = Number(data.total ?? frames.length);
+      const effectivePageSize = Number(data.page_size ?? previewPageSize) || previewPageSize;
+      const totalPages =
+        Number(data.total_pages) ||
+        (effectivePageSize > 0 ? Math.ceil(total / effectivePageSize) : 0);
+
+      if (!frames.length && targetPage > 1 && total > 0) {
+        const clampedPage = Math.max(1, totalPages);
+        if (clampedPage !== targetPage) {
+          await loadTaskFrames(taskId, clampedPage);
+          return;
+        }
+      }
+
+      previewPage = Number(data.page ?? targetPage) || targetPage;
+      previewTotal = total;
+      previewTotalPages = totalPages;
+
       frameListEl.replaceChildren();
-      frameCountEl.textContent = `${frames.length} 帧`;
+      frameCountEl.textContent = `${frames.length} / ${data.total ?? frames.length} 帧`;
+      updatePreviewPager();
+
       if (!frames.length) {
         const li = document.createElement("li");
         li.className = "muted-note";
@@ -934,7 +1073,7 @@ export function mount(container, ctx = {}) {
       }
       await loadFrameDetail(taskId, nextFrameId);
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && seq === framesSeq) {
         showToast(error.message || "加载保留帧列表失败", "error");
       }
     }
@@ -942,10 +1081,11 @@ export function mount(container, ctx = {}) {
 
   async function renderAppendDrawer() {
     appendDrawer.replaceChildren();
-    if (!appendDrawerOpen || !selectedTaskId) {
+    if (!appendDrawerOpen || !selectedTaskId || (appendDrawerTaskId && appendDrawerTaskId !== selectedTaskId)) {
       appendDrawer.hidden = true;
       return;
     }
+    const drawerTaskId = appendDrawerTaskId || selectedTaskId;
     appendDrawer.hidden = false;
 
     const head = document.createElement("div");
@@ -958,6 +1098,7 @@ export function mount(container, ctx = {}) {
     closeBtn.textContent = "关闭";
     closeBtn.addEventListener("click", () => {
       appendDrawerOpen = false;
+      appendDrawerTaskId = null;
       renderAppendDrawer();
     });
     head.appendChild(title);
@@ -1007,30 +1148,37 @@ export function mount(container, ctx = {}) {
     submitAppendBtn.textContent = "确认追加所选目标";
     submitAppendBtn.disabled = appendSelectedIds.size === 0;
     submitAppendBtn.addEventListener("click", async () => {
-      if (!selectedTaskId || !appendSelectedIds.size) {
+      const taskId = drawerTaskId;
+      if (!taskId || selectedTaskId !== taskId || !appendSelectedIds.size) {
         return;
       }
       submitAppendBtn.disabled = true;
       try {
         const res = await apiFetch(
-          `/api/tasks/${encodeURIComponent(selectedTaskId)}/append-targets`,
+          `/api/tasks/${encodeURIComponent(taskId)}/append-targets`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ target_ids: [...appendSelectedIds] }),
           }
         );
+        if (destroyed || selectedTaskId !== taskId) {
+          return;
+        }
         showToast(
           `已追加 ${res.added_targets} 个目标，新增 ${res.added_batches} 个待执行批次`,
           "success"
         );
         appendDrawerOpen = false;
+        appendDrawerTaskId = null;
         appendSelectedIds.clear();
         renderAppendDrawer();
-        await selectAndMonitorTask(selectedTaskId);
+        await selectAndMonitorTask(taskId);
       } catch (err) {
-        showToast(err.message || "追加目标失败", "error");
-        submitAppendBtn.disabled = false;
+        if (!destroyed && selectedTaskId === taskId) {
+          showToast(err.message || "追加目标失败", "error");
+          submitAppendBtn.disabled = false;
+        }
       }
     });
     actions.appendChild(submitAppendBtn);
@@ -1041,21 +1189,28 @@ export function mount(container, ctx = {}) {
     if (!selectedTaskId) {
       return;
     }
+    const taskId = selectedTaskId;
     try {
       const [taskDetail, targetsResp] = await Promise.all([
-        apiFetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}`),
+        apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`),
         apiFetch("/api/targets?include_archived=false"),
       ]);
+      if (destroyed || selectedTaskId !== taskId) {
+        return;
+      }
       const existingIds = new Set(
         (taskDetail.snapshot?.targets || []).map((t) => t.target_id)
       );
       const allTargets = Array.isArray(targetsResp.items) ? targetsResp.items : [];
       appendCandidates = allTargets.filter((t) => !t.archived && !existingIds.has(t.target_id));
       appendSelectedIds.clear();
+      appendDrawerTaskId = taskId;
       appendDrawerOpen = true;
       renderAppendDrawer();
     } catch (error) {
-      showToast(error.message || "加载可追加目标失败", "error");
+      if (!destroyed && selectedTaskId === taskId) {
+        showToast(error.message || "加载可追加目标失败", "error");
+      }
     }
   }
 
@@ -1063,6 +1218,7 @@ export function mount(container, ctx = {}) {
     if (!selectedTaskId) {
       return;
     }
+    const taskId = selectedTaskId;
     try {
       const opts = { method: "POST" };
       if (body !== null) {
@@ -1070,9 +1226,12 @@ export function mount(container, ctx = {}) {
         opts.body = JSON.stringify(body);
       }
       const res = await apiFetch(
-        `/api/tasks/${encodeURIComponent(selectedTaskId)}/${action}`,
+        `/api/tasks/${encodeURIComponent(taskId)}/${action}`,
         opts
       );
+      if (destroyed || selectedTaskId !== taskId) {
+        return;
+      }
       if (action === "retry-failed") {
         showToast(`已重置 ${res.retried_batches ?? 0} 个失败批次`, "success");
       } else if (action === "rerun-endpoint") {
@@ -1080,55 +1239,70 @@ export function mount(container, ctx = {}) {
       } else {
         showToast("任务操作已执行", "success");
       }
-      await loadTasks(selectedTaskId);
+      await loadTasks(taskId);
     } catch (error) {
-      showToast(error.message || "任务操作失败", "error");
+      if (!destroyed && selectedTaskId === taskId) {
+        showToast(error.message || "任务操作失败", "error");
+      }
     }
   }
 
   async function selectAndMonitorTask(taskId) {
+    const seq = ++monitorSeq;
+    framesSeq += 1;
+    detailSeq += 1;
+    stopStream();
+
     selectedTaskId = taskId || null;
     selectedFrameId = null;
+    previewPage = 1;
+    previewTotal = 0;
+    previewTotalPages = 0;
     lastFrameSyncKey = "";
     appendDrawerOpen = false;
+    appendDrawerTaskId = null;
     renderAppendDrawer();
+    updatePreviewPager();
 
     if (!selectedTaskId) {
-      stopStream();
       currentMonitor = null;
       renderBanners(null);
       updateControlsState(null);
       renderMonitorTab(null);
       renderFrameDetail(null);
       frameListEl.replaceChildren();
-      frameCountEl.textContent = "0 帧";
+      frameCountEl.textContent = "0 / 0 帧";
       customTabs.get(activeTab)?.onActivate?.(null, null);
       return;
     }
 
     try {
       const monitor = await apiFetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/monitor`);
-      if (destroyed || selectedTaskId !== taskId) {
+      if (destroyed || seq !== monitorSeq || selectedTaskId !== taskId) {
         return;
       }
-      applyMonitorPayload(monitor);
+      applyMonitorPayload(monitor, { skipPreviewSync: activeTab === "preview" });
       if (activeTab === "preview") {
-        await loadTaskFrames(selectedTaskId);
+        await loadTaskFrames(selectedTaskId, 1);
       } else {
         customTabs.get(activeTab)?.onActivate?.(selectedTaskId, currentMonitor);
       }
+      if (destroyed || seq !== monitorSeq || selectedTaskId !== taskId) {
+        return;
+      }
       connectStream(selectedTaskId);
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && seq === monitorSeq) {
         showToast(error.message || "加载任务监控数据失败", "error");
       }
     }
   }
 
   async function loadTasks(requestedTaskId = null) {
+    const seq = ++tasksSeq;
     try {
       const data = await apiFetch("/api/tasks");
-      if (destroyed) {
+      if (destroyed || seq !== tasksSeq) {
         return;
       }
       tasksList = Array.isArray(data.items) ? data.items : [];
@@ -1158,37 +1332,58 @@ export function mount(container, ctx = {}) {
         }
         taskSelect.appendChild(opt);
       }
+      taskSelect.value = nextId;
 
       await selectAndMonitorTask(nextId);
     } catch (error) {
-      if (!destroyed) {
+      if (!destroyed && seq === tasksSeq) {
         showToast(error.message || "加载任务列表失败", "error");
       }
     }
   }
 
   taskSelect.addEventListener("change", () => {
+    tasksSeq += 1;
     selectAndMonitorTask(taskSelect.value || null);
+  });
+  previewPrevBtn.addEventListener("click", () => {
+    if (selectedTaskId && previewPage > 1) {
+      loadTaskFrames(selectedTaskId, previewPage - 1);
+    }
+  });
+  previewNextBtn.addEventListener("click", () => {
+    const totalPages = Math.max(
+      1,
+      previewTotalPages || Math.ceil(previewTotal / previewPageSize)
+    );
+    if (selectedTaskId && previewPage < totalPages) {
+      loadTaskFrames(selectedTaskId, previewPage + 1);
+    }
   });
   refreshBtn.addEventListener("click", () => loadTasks(selectedTaskId));
   startBtn.addEventListener("click", () => runTaskAction("start"));
   pauseBtn.addEventListener("click", () => runTaskAction("pause"));
   resumeBtn.addEventListener("click", () => runTaskAction("resume"));
   cancelBtn.addEventListener("click", async () => {
+    const taskId = selectedTaskId;
+    if (!taskId) {
+      return;
+    }
     const ok = await confirmDialog(
       "取消任务",
       "确定取消当前任务？已提交结果保留，未完成批次将停止执行。",
       "确认取消",
       { danger: true }
     );
-    if (ok) {
+    if (ok && selectedTaskId === taskId) {
       await runTaskAction("cancel");
     }
   });
   retryFailedBtn.addEventListener("click", () => runTaskAction("retry-failed"));
   rerunBtn.addEventListener("click", async () => {
+    const taskId = selectedTaskId;
     const eid = rerunSelect.value;
-    if (!eid) {
+    if (!taskId || !eid) {
       return;
     }
     const ok = await confirmDialog(
@@ -1196,13 +1391,14 @@ export function mount(container, ctx = {}) {
       `确定将节点 ${eid} 在当前任务下产出的活跃批次标为作废并重新排队？受影响帧的跨块 NMS 将在同事务中立即重算。`,
       "确认重跑"
     );
-    if (ok) {
+    if (ok && selectedTaskId === taskId) {
       await runTaskAction("rerun-endpoint", { endpoint_id: eid });
     }
   });
   appendToggleBtn.addEventListener("click", () => {
     if (appendDrawerOpen) {
       appendDrawerOpen = false;
+      appendDrawerTaskId = null;
       renderAppendDrawer();
     } else {
       openAppendTargetsDrawer();
@@ -1249,19 +1445,25 @@ export function mount(container, ctx = {}) {
   registerTab("review", "复核删错", mountReview);
   registerTab("export", "联合导出", mountExport);
 
-  loadTasks();
+  loadTasks(ctx.initialTaskId ?? null);
 
   return {
     refresh: (taskId = null) => loadTasks(taskId),
-    pauseStream: stopStream,
-    resumeStream: () => {
-      if (selectedTaskId) {
+    pauseStream() {
+      streamPaused = true;
+      stopStream();
+      setStreamState("未连接", "default");
+    },
+    resumeStream(connectNow = true) {
+      streamPaused = false;
+      if (connectNow && selectedTaskId && !destroyed) {
         connectStream(selectedTaskId);
       }
     },
     registerTab,
     destroy() {
       destroyed = true;
+      streamPaused = true;
       stopStream();
       for (const entry of customTabs.values()) {
         if (typeof entry.destroy === "function") {

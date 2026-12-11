@@ -86,7 +86,7 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
   const svg = createSvgElement("svg", {
     class: "bbox-overlay",
     viewBox: `0 0 ${width} ${height}`,
-    preserveAspectRatio: "none",
+    preserveAspectRatio: "xMidYMid meet",
     role: "img",
     "aria-label": `检测框叠加层 (${width}x${height})`,
   });
