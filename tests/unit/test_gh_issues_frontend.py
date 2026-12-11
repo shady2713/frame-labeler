@@ -1882,11 +1882,15 @@ def test_e2e_round1_fixes_toast_cap_api_validation_detail_and_ui_polish() -> Non
     ws_src = (WEB_ROOT / "js" / "pages" / "workspace.js").read_text(encoding="utf-8")
     css_src = (WEB_ROOT / "styles" / "app.css").read_text(encoding="utf-8")
 
-    # BUG-03 & BUG-06 CSS/table polish
-    assert ".pg-table-scroll .pg-col-nowrap" in pg_src
-    assert ".pg-table-scroll .pg-col-wrap" in pg_src
+    # BUG-03, BUG-06 & BUG-07 CSS/table polish
+    assert ".pg-table-scroll .data-table td.pg-col-nowrap" in pg_src
+    assert ".pg-table-scroll .data-table td.pg-col-wrap" in pg_src
+    assert "td:nth-child(4)" not in pg_src
     assert "minmax(14.5rem, 1fr)" in css_src
     assert ".fl-review-batch-table" in css_src
+    assert ".fl-history-table" in css_src
+    assert ".fl-sample-judgment-table" in css_src
+    assert ".data-table button" in css_src
 
     # BUG-04 sample test prefers first RETAINED frame
     assert 'f.preprocess_status === "RETAINED"' in tasks_src

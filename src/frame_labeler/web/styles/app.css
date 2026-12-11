@@ -389,12 +389,17 @@ dialog p {
   font-weight: 600;
 }
 
+.data-table button {
+  white-space: nowrap;
+}
+
 .label-pill {
   display: inline-block;
   padding: 0.12rem 0.5rem;
   border-radius: 0.35rem;
   font-weight: 650;
   font-size: 0.84rem;
+  white-space: nowrap;
 }
 
 .label-pill[data-state="PRESENT"] {
@@ -463,8 +468,24 @@ dialog p {
 
 .fl-review-batch-table th,
 .fl-review-batch-table td:nth-child(4),
-.fl-review-batch-table td:nth-child(5) {
+.fl-review-batch-table td:nth-child(5),
+.fl-history-table th {
   white-space: nowrap;
+}
+
+.fl-sample-judgment-table th,
+.fl-sample-judgment-table td {
+  padding: 0.4rem 0.5rem;
+  font-size: 0.84rem;
+}
+
+.fl-sample-judgment-table td:first-child,
+.fl-sample-judgment-table td:nth-child(2) {
+  white-space: nowrap;
+}
+
+.fl-sample-judgment-table td:nth-child(3) {
+  overflow-wrap: anywhere;
 }
 
 .fl-input-field {
@@ -629,6 +650,7 @@ dialog p {
   border-radius: 0.32rem;
   font-size: 0.78rem;
   font-weight: 650;
+  white-space: nowrap;
   background: #ecf1ee;
   color: #344a41;
 }

@@ -260,26 +260,25 @@ const SCOPED_CSS = `
 
 .pg-table-scroll .data-table {
   min-width: 100%;
+  font-size: 0.82rem;
+}
+
+.pg-table-scroll .data-table th,
+.pg-table-scroll .data-table td {
+  padding: 0.38rem 0.46rem;
 }
 
 .pg-table-scroll .data-table th {
   white-space: nowrap;
 }
 
-.pg-table-scroll .data-table td:first-child,
-.pg-table-scroll .data-table td:nth-child(4),
-.pg-table-scroll .data-table td:nth-child(5) {
+.pg-table-scroll .data-table td.pg-col-nowrap {
   white-space: nowrap;
 }
 
-.pg-table-scroll .pg-col-nowrap {
-  white-space: nowrap;
-}
-
-.pg-table-scroll .pg-col-wrap {
+.pg-table-scroll .data-table td.pg-col-wrap {
   white-space: normal;
   overflow-wrap: anywhere;
-  min-width: 9rem;
 }
 `;
 
@@ -872,11 +871,11 @@ export function mount(container, ctx = {}) {
             : "—";
         tbody.appendChild(
           el("tr", {}, [
-            el("td", { textContent: det.target_name || det.target_id }),
-            el("td", { textContent: statusText }),
-            el("td", { textContent: coordText }),
-            el("td", { textContent: confText }),
-            el("td", { textContent: String(det.tile_index ?? 0) }),
+            el("td", { className: "pg-col-nowrap", textContent: det.target_name || det.target_id }),
+            el("td", { className: "pg-col-wrap", textContent: statusText }),
+            el("td", { className: "pg-col-wrap", textContent: coordText }),
+            el("td", { className: "pg-col-nowrap", textContent: confText }),
+            el("td", { className: "pg-col-nowrap", textContent: String(det.tile_index ?? 0) }),
           ])
         );
       }
@@ -908,8 +907,8 @@ export function mount(container, ctx = {}) {
       const cov = `${judged}/${item.total_views ?? 1}${item.partial_coverage ? "（不完整）" : ""}`;
       tbody.appendChild(
         el("tr", {}, [
-          el("td", { textContent: item.name || item.target_id }),
-          el("td", {}, [pill]),
+          el("td", { className: "pg-col-nowrap", textContent: item.name || item.target_id }),
+          el("td", { className: "pg-col-nowrap" }, [pill]),
           el("td", { className: "pg-col-nowrap", textContent: cov }),
           el("td", { className: "pg-col-wrap", textContent: item.reasons?.length ? item.reasons.join("; ") : "—" }),
         ])

@@ -537,7 +537,7 @@ export function mount(container, ctx = {}) {
   const historyTableWrap = document.createElement("div");
   historyTableWrap.className = "fl-table-scroll";
   const historyTable = document.createElement("table");
-  historyTable.className = "data-table";
+  historyTable.className = "data-table fl-history-table";
   const historyThead = document.createElement("thead");
   const headerRow = document.createElement("tr");
   for (const col of ["任务名称", "状态", "配置口径", "帧 / 批次进度", "预估请求", "创建时间", "操作"]) {
@@ -1125,7 +1125,7 @@ export function mount(container, ctx = {}) {
       const judgments = Array.isArray(epRes.judgments) ? epRes.judgments : [];
       if (judgments.length) {
         const table = document.createElement("table");
-        table.className = "data-table";
+        table.className = "data-table fl-sample-judgment-table";
         const tbody = document.createElement("tbody");
         for (const item of judgments) {
           const tr = document.createElement("tr");
