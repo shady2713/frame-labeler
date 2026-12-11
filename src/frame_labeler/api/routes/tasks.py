@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sqlite3
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
+from frame_labeler.api.routes.exports import get_export_lock_state
+from frame_labeler.api.routes.system import is_disk_full
 from frame_labeler.api.schemas import (
     TaskAppendTargetsRequest,
     TaskCreateRequest,
@@ -462,9 +466,15 @@ def get_task(task_id: str, request: Request) -> dict[str, Any]:
 @router.delete("/{task_id}", status_code=204)
 def delete_task(task_id: str, request: Request) -> Response:
     engine = request.app.state.task_engine
-    active_exports = getattr(request.app.state, "active_exports", None)
+    active_exports, active_exports_lock = get_export_lock_state(request.app)
+    has_active_runner = getattr(engine, "has_active_runner", None)
     try:
-        engine.state_machine.delete_task(task_id, active_exports=active_exports)
+        engine.state_machine.delete_task(
+            task_id,
+            active_exports=active_exports,
+            active_exports_lock=active_exports_lock,
+            has_active_runner=has_active_runner,
+        )
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
     return Response(status_code=204)
@@ -563,12 +573,40 @@ async def task_events(
     interval_ms: int = Query(default=1000, ge=100, le=10000),
     max_events: int | None = Query(default=None, ge=1, le=1000),
 ) -> StreamingResponse:
-    initial = _build_monitor_payload(request.app, task_id)
+    app = request.app
+    initial = await asyncio.to_thread(_build_monitor_payload, app, task_id)
     if initial is None:
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
 
-    app = request.app
     interval_sec = interval_ms / 1000.0
+
+    def _format_stream_error(exc: Exception) -> str:
+        if is_disk_full(exc):
+            app.state.enospc = True
+            payload = {
+                "task_id": task_id,
+                "error_code": "ENOSPC",
+                "message": "磁盘已满（ENOSPC）",
+            }
+        else:
+            payload = {
+                "task_id": task_id,
+                "error_code": "STREAM_ERROR",
+                "message": "监控状态读取失败",
+            }
+        return f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    async def _sleep_or_stop() -> bool:
+        deadline = time.monotonic() + interval_sec
+        while True:
+            if getattr(app.state, "shutdown_requested", False):
+                return False
+            if await request.is_disconnected():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(remaining, 0.05))
 
     async def _stream() -> AsyncIterator[str]:
         sent = 0
@@ -580,12 +618,17 @@ async def task_events(
             )
             sent += 1
             while max_events is None or sent < max_events:
+                if getattr(app.state, "shutdown_requested", False):
+                    break
                 if await request.is_disconnected():
                     break
-                await asyncio.sleep(interval_sec)
-                if await request.is_disconnected():
+                if not await _sleep_or_stop():
                     break
-                current = _build_monitor_payload(app, task_id)
+                try:
+                    current = await asyncio.to_thread(_build_monitor_payload, app, task_id)
+                except (OSError, sqlite3.Error) as exc:
+                    yield _format_stream_error(exc)
+                    break
                 if current is None:
                     deleted_payload = json.dumps({"task_id": task_id}, ensure_ascii=False)
                     yield f"event: deleted\ndata: {deleted_payload}\n\n"
@@ -596,6 +639,9 @@ async def task_events(
                 )
                 sent += 1
         except asyncio.CancelledError:
+            return
+        except (OSError, sqlite3.Error) as exc:
+            yield _format_stream_error(exc)
             return
 
     return StreamingResponse(

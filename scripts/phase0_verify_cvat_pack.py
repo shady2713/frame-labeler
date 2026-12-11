@@ -200,8 +200,12 @@ def _validate_box(xywh: XYWH, size: tuple[int, int] | None, context: str) -> Non
     if size is None:
         return
     img_w, img_h = size
+    eps = 1e-9
     _require(
-        0 <= x <= img_w - width and 0 <= y <= img_h - height,
+        0 <= x <= img_w
+        and 0 <= y <= img_h
+        and x + width <= img_w + eps
+        and y + height <= img_h + eps,
         f"{context} has out-of-bounds box {xywh!r} for {size}",
     )
 

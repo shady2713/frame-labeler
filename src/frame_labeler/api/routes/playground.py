@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import errno
 from typing import Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from frame_labeler.api.routes.system import is_disk_full
 from frame_labeler.playground.service import (
     DEFAULT_VIDEO_INTERVAL_SEC,
     DEFAULT_VIDEO_MAX_FRAMES,
@@ -95,8 +96,6 @@ def _translate_playground_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=429, detail=str(exc))
     if isinstance(exc, PlaygroundStorageQuotaError):
         return HTTPException(status_code=507, detail=str(exc))
-    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
-        return HTTPException(status_code=507, detail="磁盘空间不足（ENOSPC）")
     raise exc
 
 
@@ -114,7 +113,7 @@ async def upload_playground_media(
         ge=MIN_VIDEO_MAX_FRAMES,
         le=MAX_VIDEO_MAX_FRAMES,
     ),
-) -> dict[str, Any]:
+) -> Any:
     service = _get_playground_service(request)
     try:
         return await service.upload_media(
@@ -122,6 +121,18 @@ async def upload_playground_media(
             interval_sec=interval_sec,
             max_frames=max_frames,
         )
+    except OSError as exc:
+        if is_disk_full(exc):
+            request.app.state.enospc = True
+            return JSONResponse(
+                {
+                    "error_code": "ENOSPC",
+                    "message": "磁盘空间不足（ENOSPC）",
+                    "detail": str(exc),
+                },
+                status_code=507,
+            )
+        raise
     except Exception as exc:
         raise _translate_playground_error(exc) from exc
     finally:
