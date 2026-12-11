@@ -11,6 +11,8 @@ import {
   confirmDialog as defaultConfirmDialog,
   showToast as defaultShowToast,
 } from "../components/toast.js";
+import { mount as mountExport } from "./workspace_export.js";
+import { mount as mountReview } from "./workspace_review.js";
 
 const ACTIVE_STATUSES = new Set(["PREPROCESSING", "RUNNING"]);
 const QUIESCENT_STATUSES = new Set(["PAUSED", "COMPLETED", "COMPLETED_WITH_FAILURES"]);
@@ -1100,6 +1102,7 @@ export function mount(container, ctx = {}) {
       renderFrameDetail(null);
       frameListEl.replaceChildren();
       frameCountEl.textContent = "0 帧";
+      customTabs.get(activeTab)?.onActivate?.(null, null);
       return;
     }
 
@@ -1111,6 +1114,8 @@ export function mount(container, ctx = {}) {
       applyMonitorPayload(monitor);
       if (activeTab === "preview") {
         await loadTaskFrames(selectedTaskId);
+      } else {
+        customTabs.get(activeTab)?.onActivate?.(selectedTaskId, currentMonitor);
       }
       connectStream(selectedTaskId);
     } catch (error) {
@@ -1240,6 +1245,9 @@ export function mount(container, ctx = {}) {
       destroy: hooks?.destroy,
     });
   }
+
+  registerTab("review", "复核删错", mountReview);
+  registerTab("export", "联合导出", mountExport);
 
   loadTasks();
 

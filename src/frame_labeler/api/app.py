@@ -15,7 +15,9 @@ from starlette.exceptions import HTTPException
 
 from frame_labeler import SERVICE_NAME, __version__
 from frame_labeler.api.routes.endpoints import router as endpoints_router
+from frame_labeler.api.routes.exports import router as exports_router
 from frame_labeler.api.routes.playground import router as playground_router
+from frame_labeler.api.routes.review import router as review_router
 from frame_labeler.api.routes.settings import router as settings_router
 from frame_labeler.api.routes.system import is_disk_full, router
 from frame_labeler.api.routes.targets import router as targets_router
@@ -120,8 +122,10 @@ def create_app(
             app.state.limiter_pool = limiter_pool
             app.state.task_engine = task_engine
             app.state.playground_service = playground_service
-            if not hasattr(app.state, "active_exports"):
+            if getattr(app.state, "active_exports", None) is None:
                 app.state.active_exports = {}
+            if getattr(app.state, "active_exports_lock", None) is None:
+                app.state.active_exports_lock = Lock()
             app.state.enospc = False
             app.state.shutdown_requested = False
             yield
@@ -140,6 +144,7 @@ def create_app(
     app.state.request_shutdown = request_shutdown
     app.state.shutdown_lock = Lock()
     app.state.active_exports = {}
+    app.state.active_exports_lock = Lock()
     app.add_middleware(CSRFMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -176,5 +181,7 @@ def create_app(
     app.include_router(targets_router)
     app.include_router(playground_router)
     app.include_router(tasks_router)
+    app.include_router(review_router)
+    app.include_router(exports_router)
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
