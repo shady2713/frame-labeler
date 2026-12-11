@@ -341,9 +341,17 @@ def _resolve_retained_frame_image_path(
     if not _safe_path_component(file_name):
         raise HTTPException(status_code=404, detail="无效的帧文件名")
 
+    if frames_dir.is_symlink():
+        raise HTTPException(status_code=403, detail="非法的帧根目录路径")
     frames_root = frames_dir.resolve()
-    task_dir = (frames_root / task_id).resolve()
-    if os.path.commonpath([str(task_dir), str(frames_root)]) != str(frames_root):
+    raw_task_dir = frames_root / task_id
+    if raw_task_dir.is_symlink():
+        raise HTTPException(status_code=403, detail="禁止通过符号链接访问任务图像目录")
+    task_dir = raw_task_dir.resolve()
+    if (
+        os.path.commonpath([str(task_dir), str(frames_root)]) != str(frames_root)
+        or task_dir == frames_root
+    ):
         raise HTTPException(status_code=403, detail="非法的任务图像路径")
 
     image_path = task_dir / file_name
@@ -874,7 +882,7 @@ def get_review_frame_image(
             rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             rgb.save(buf, format="JPEG", quality=85, optimize=True)
-    except (OSError, ValueError) as exc:
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
         raise HTTPException(status_code=404, detail="物理帧图像不可读或已损坏") from exc
 
     return Response(

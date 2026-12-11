@@ -247,174 +247,189 @@ class BatchDispatcher:
         if not allowed:
             return None
 
-        frozen_config_ver = int(endpoint_snapshot["config_version"])
-        frozen_spec = (
-            str(endpoint_snapshot["model"]),
-            str(endpoint_snapshot["mode"]),
-            str(endpoint_snapshot["parser_profile"]),
-            int(endpoint_snapshot.get("max_image_edge", 0)),
-        )
-        now = utc_now()
-        attempt_id = uuid.uuid4().hex
+        try:
+            frozen_config_ver = int(endpoint_snapshot["config_version"])
+            frozen_spec = (
+                str(endpoint_snapshot["model"]),
+                str(endpoint_snapshot["mode"]),
+                str(endpoint_snapshot["parser_profile"]),
+                int(endpoint_snapshot.get("max_image_edge", 0)),
+            )
+            now = utc_now()
+            attempt_id = uuid.uuid4().hex
 
-        now_mono = self._monotonic()
-        with self._lock:
-            owned_views = set(self.get_health_state(endpoint_id).owned_views)
-            other_owned_views: set[tuple[int, int]] = set()
-            for other_eid, other_state in self._health.items():
-                if other_eid == endpoint_id:
-                    continue
-                if other_state.config_mismatch:
-                    continue
-                if other_state.cooldown_until is not None and now_mono < other_state.cooldown_until:
-                    continue
-                other_owned_views.update(other_state.owned_views)
+            now_mono = self._monotonic()
+            with self._lock:
+                owned_views = set(self.get_health_state(endpoint_id).owned_views)
+                other_owned_views: set[tuple[int, int]] = set()
+                for other_eid, other_state in self._health.items():
+                    if other_eid == endpoint_id:
+                        continue
+                    if other_state.config_mismatch:
+                        continue
+                    if (
+                        other_state.cooldown_until is not None
+                        and now_mono < other_state.cooldown_until
+                    ):
+                        continue
+                    other_owned_views.update(other_state.owned_views)
 
-        selected_row: dict[str, Any] | None = None
-        new_lease_version: int = 0
-        config_mismatched = False
+            selected_row: dict[str, Any] | None = None
+            new_lease_version: int = 0
+            config_mismatched = False
 
-        with self.database.write_tx() as conn:
-            task_row = conn.execute(
-                "SELECT status, run_epoch FROM tasks WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-            if (
-                task_row is None
-                or task_row["status"] != "RUNNING"
-                or task_row["run_epoch"] != expected_run_epoch
-            ):
+            with self.database.write_tx() as conn:
+                task_row = conn.execute(
+                    "SELECT status, run_epoch FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    task_row is None
+                    or task_row["status"] != "RUNNING"
+                    or task_row["run_epoch"] != expected_run_epoch
+                ):
+                    self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
+                    return None
+
+                ep_row = conn.execute(
+                    """
+                    SELECT endpoint_id, model, mode, parser_profile, max_image_edge,
+                           config_version, enabled, archived
+                    FROM endpoints
+                    WHERE endpoint_id = ?
+                    """,
+                    (endpoint_id,),
+                ).fetchone()
+                if (
+                    ep_row is None
+                    or ep_row["archived"] == 1
+                    or ep_row["enabled"] != 1
+                    or int(ep_row["config_version"]) != frozen_config_ver
+                    or (
+                        ep_row["model"],
+                        ep_row["mode"],
+                        ep_row["parser_profile"],
+                        int(ep_row["max_image_edge"]),
+                    )
+                    != frozen_spec
+                ):
+                    config_mismatched = True
+                else:
+                    candidates = conn.execute(
+                        """
+                        SELECT fb.batch_id, fb.frame_id, fb.tile_index, fb.batch_index,
+                               fb.target_ids_json, fb.result_revision, fb.lease_version,
+                               EXISTS (
+                                   SELECT 1 FROM frame_batches other
+                                   WHERE other.frame_id = fb.frame_id
+                                     AND other.is_active = 1
+                                     AND other.status IN ('SUCCEEDED', 'FAILED')
+                               ) AS frame_has_progress
+                        FROM frame_batches fb
+                        JOIN frames f ON f.frame_id = fb.frame_id
+                        WHERE fb.task_id = ?
+                          AND fb.is_active = 1
+                          AND fb.status = 'PENDING'
+                          AND f.preprocess_status = 'RETAINED'
+                        ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
+                        LIMIT 512
+                        """,
+                        (task_id,),
+                    ).fetchall()
+
+                    if candidates:
+                        chosen = min(
+                            candidates,
+                            key=lambda row: (
+                                0
+                                if (int(row["frame_id"]), int(row["tile_index"])) in owned_views
+                                else 1,
+                                0
+                                if (int(row["frame_id"]), int(row["tile_index"]))
+                                not in other_owned_views
+                                else 1,
+                                0 if int(row["frame_has_progress"]) == 1 else 1,
+                                int(row["frame_id"]),
+                                int(row["tile_index"]),
+                                int(row["batch_index"]),
+                            ),
+                        )
+                        updated = conn.execute(
+                            """
+                            UPDATE frame_batches
+                            SET status = 'RUNNING',
+                                lease_version = lease_version + 1,
+                                attempt_id = ?,
+                                endpoint_id = ?,
+                                endpoint_config_ver = ?,
+                                leased_at = ?,
+                                updated_at = ?
+                            WHERE batch_id = ?
+                              AND is_active = 1
+                              AND status = 'PENDING'
+                            """,
+                            (
+                                attempt_id,
+                                endpoint_id,
+                                frozen_config_ver,
+                                now,
+                                now,
+                                chosen["batch_id"],
+                            ),
+                        ).rowcount
+                        if updated == 1:
+                            selected_row = dict(chosen)
+                            new_lease_version = int(chosen["lease_version"]) + 1
+
+            if config_mismatched:
+                with self._lock:
+                    state = self.get_health_state(endpoint_id)
+                    state.config_mismatch = True
+                    state.config_mismatch_task_id = task_id
+                    state.half_open_in_flight = False
+                    state.last_error = (
+                        "节点配置版本、启停状态或模型规格已变更，与任务冻结快照不一致"
+                    )
+                return None
+
+            if selected_row is None:
                 self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
                 return None
 
-            ep_row = conn.execute(
-                """
-                SELECT endpoint_id, model, mode, parser_profile, max_image_edge,
-                       config_version, enabled, archived
-                FROM endpoints
-                WHERE endpoint_id = ?
-                """,
-                (endpoint_id,),
-            ).fetchone()
-            if (
-                ep_row is None
-                or ep_row["archived"] == 1
-                or ep_row["enabled"] != 1
-                or int(ep_row["config_version"]) != frozen_config_ver
-                or (
-                    ep_row["model"],
-                    ep_row["mode"],
-                    ep_row["parser_profile"],
-                    int(ep_row["max_image_edge"]),
-                )
-                != frozen_spec
-            ):
-                config_mismatched = True
-            else:
-                candidates = conn.execute(
-                    """
-                    SELECT fb.batch_id, fb.frame_id, fb.tile_index, fb.batch_index,
-                           fb.target_ids_json, fb.result_revision, fb.lease_version,
-                           EXISTS (
-                               SELECT 1 FROM frame_batches other
-                               WHERE other.frame_id = fb.frame_id
-                                 AND other.is_active = 1
-                                 AND other.status IN ('SUCCEEDED', 'FAILED')
-                           ) AS frame_has_progress
-                    FROM frame_batches fb
-                    JOIN frames f ON f.frame_id = fb.frame_id
-                    WHERE fb.task_id = ?
-                      AND fb.is_active = 1
-                      AND fb.status = 'PENDING'
-                      AND f.preprocess_status = 'RETAINED'
-                    ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
-                    LIMIT 512
-                    """,
-                    (task_id,),
-                ).fetchall()
-
-                if candidates:
-                    chosen = min(
-                        candidates,
-                        key=lambda row: (
-                            0
-                            if (int(row["frame_id"]), int(row["tile_index"])) in owned_views
-                            else 1,
-                            0
-                            if (int(row["frame_id"]), int(row["tile_index"]))
-                            not in other_owned_views
-                            else 1,
-                            0 if int(row["frame_has_progress"]) == 1 else 1,
-                            int(row["frame_id"]),
-                            int(row["tile_index"]),
-                            int(row["batch_index"]),
-                        ),
-                    )
-                    updated = conn.execute(
-                        """
-                        UPDATE frame_batches
-                        SET status = 'RUNNING',
-                            lease_version = lease_version + 1,
-                            attempt_id = ?,
-                            endpoint_id = ?,
-                            endpoint_config_ver = ?,
-                            leased_at = ?,
-                            updated_at = ?
-                        WHERE batch_id = ?
-                          AND is_active = 1
-                          AND status = 'PENDING'
-                        """,
-                        (
-                            attempt_id,
-                            endpoint_id,
-                            frozen_config_ver,
-                            now,
-                            now,
-                            chosen["batch_id"],
-                        ),
-                    ).rowcount
-                    if updated == 1:
-                        selected_row = dict(chosen)
-                        new_lease_version = int(chosen["lease_version"]) + 1
-
-        if config_mismatched:
+            lease = BatchLease(
+                batch_id=int(selected_row["batch_id"]),
+                task_id=task_id,
+                frame_id=int(selected_row["frame_id"]),
+                tile_index=int(selected_row["tile_index"]),
+                batch_index=int(selected_row["batch_index"]),
+                target_ids=tuple(json.loads(selected_row["target_ids_json"])),
+                result_revision=int(selected_row["result_revision"]),
+                lease_version=new_lease_version,
+                attempt_id=attempt_id,
+                endpoint_id=endpoint_id,
+                endpoint_config_ver=frozen_config_ver,
+                health_epoch=health_epoch,
+                is_half_open_probe=is_probe,
+            )
             with self._lock:
                 state = self.get_health_state(endpoint_id)
-                state.config_mismatch = True
-                state.config_mismatch_task_id = task_id
-                state.half_open_in_flight = False
-                state.last_error = "节点配置版本、启停状态或模型规格已变更，与任务冻结快照不一致"
-            return None
-
-        if selected_row is None:
+                state.in_flight_attempts.add(lease.attempt_id)
+                state.owned_views.add((lease.frame_id, lease.tile_index))
+            return lease
+        except BaseException:
             self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
-            return None
-
-        lease = BatchLease(
-            batch_id=int(selected_row["batch_id"]),
-            task_id=task_id,
-            frame_id=int(selected_row["frame_id"]),
-            tile_index=int(selected_row["tile_index"]),
-            batch_index=int(selected_row["batch_index"]),
-            target_ids=tuple(json.loads(selected_row["target_ids_json"])),
-            result_revision=int(selected_row["result_revision"]),
-            lease_version=new_lease_version,
-            attempt_id=attempt_id,
-            endpoint_id=endpoint_id,
-            endpoint_config_ver=frozen_config_ver,
-            health_epoch=health_epoch,
-            is_half_open_probe=is_probe,
-        )
-        with self._lock:
-            state = self.get_health_state(endpoint_id)
-            state.in_flight_attempts.add(lease.attempt_id)
-            state.owned_views.add((lease.frame_id, lease.tile_index))
-        return lease
+            raise
 
     def _finish_in_flight(self, lease: BatchLease) -> None:
         with self._lock:
             state = self.get_health_state(lease.endpoint_id)
             state.in_flight_attempts.discard(lease.attempt_id)
+
+    def _prune_completed_view(self, frame_id: int, tile_index: int) -> None:
+        view_key = (frame_id, tile_index)
+        with self._lock:
+            for state in self._health.values():
+                state.owned_views.discard(view_key)
 
     def _clear_half_open_if_matching(self, lease: BatchLease) -> None:
         if not lease.is_half_open_probe:
@@ -452,6 +467,7 @@ class BatchDispatcher:
     ) -> bool:
         """All-path CAS success commit: discard completely if (batch_id, lv, aid) is stale."""
         now = utc_now()
+        view_completed = False
         try:
             try:
                 with self.database.write_tx() as conn:
@@ -551,24 +567,49 @@ class BatchDispatcher:
                         )
 
                     recompute_frame_aggregates(conn, lease.frame_id, lease.target_ids)
+                    view_completed = (
+                        conn.execute(
+                            """
+                            SELECT 1 FROM frame_batches
+                            WHERE frame_id = ?
+                              AND tile_index = ?
+                              AND is_active = 1
+                              AND status IN ('PENDING', 'RUNNING')
+                            LIMIT 1
+                            """,
+                            (lease.frame_id, lease.tile_index),
+                        ).fetchone()
+                        is None
+                    )
             except _StaleLeaseRollback:
                 self._clear_half_open_if_matching(lease)
                 return False
+            except BaseException:
+                self._clear_half_open_if_matching(lease)
+                raise
         finally:
             self._finish_in_flight(lease)
 
-        now_mono = self._monotonic()
-        with self._lock:
-            state = self.get_health_state(lease.endpoint_id)
-            state.succeeded_count += 1
-            state.total_latency_ms += max(0, int(latency_ms))
-            self._prune_rate_window(state, now_mono)
-            state.completed_timestamps.append(now_mono)
-            if state.health_epoch == lease.health_epoch:
-                state.consecutive_failures = 0
-                state.cooldown_until = None
-                state.half_open_in_flight = False
-                state.last_error = None
+        try:
+            now_mono = self._monotonic()
+            with self._lock:
+                state = self.get_health_state(lease.endpoint_id)
+                state.succeeded_count += 1
+                state.total_latency_ms += max(0, int(latency_ms))
+                self._prune_rate_window(state, now_mono)
+                state.completed_timestamps.append(now_mono)
+                if state.health_epoch == lease.health_epoch:
+                    state.consecutive_failures = 0
+                    state.cooldown_until = None
+                    state.half_open_in_flight = False
+                    state.last_error = None
+                if view_completed:
+                    view_key = (lease.frame_id, lease.tile_index)
+                    for other_state in self._health.values():
+                        other_state.owned_views.discard(view_key)
+        except BaseException:
+            self._clear_half_open_if_matching(lease)
+            raise
         return True
 
     def commit_failure_or_retry(
@@ -586,6 +627,7 @@ class BatchDispatcher:
         now = utc_now()
         new_status: str | None = None
         applied = False
+        view_completed = False
 
         try:
             try:
@@ -694,40 +736,64 @@ class BatchDispatcher:
                             ],
                         )
                         recompute_frame_aggregates(conn, lease.frame_id, target_ids)
+                        view_completed = (
+                            conn.execute(
+                                """
+                                SELECT 1 FROM frame_batches
+                                WHERE frame_id = ?
+                                  AND tile_index = ?
+                                  AND is_active = 1
+                                  AND status IN ('PENDING', 'RUNNING')
+                                LIMIT 1
+                                """,
+                                (lease.frame_id, lease.tile_index),
+                            ).fetchone()
+                            is None
+                        )
                         new_status = "FAILED"
                         applied = True
             except _StaleLeaseRollback:
                 self._clear_half_open_if_matching(lease)
                 return LeaseCommitResult(applied=False)
+            except BaseException:
+                self._clear_half_open_if_matching(lease)
+                raise
         finally:
             self._finish_in_flight(lease)
 
         if not applied:
             return LeaseCommitResult(applied=False)
 
+        if view_completed:
+            self._prune_completed_view(lease.frame_id, lease.tile_index)
+
         triggered_cooldown = False
         reclaimed_others = 0
         if record_endpoint_failure or lease.is_half_open_probe:
-            with self._lock:
-                state = self.get_health_state(lease.endpoint_id)
-                if state.health_epoch == lease.health_epoch:
-                    if record_endpoint_failure:
-                        state.failed_count += 1
-                        state.consecutive_failures += 1
-                    state.last_error = f"{error_code}: {error_message}"
-                    if lease.is_half_open_probe or (
-                        record_endpoint_failure
-                        and state.consecutive_failures >= self.consecutive_failure_threshold
-                    ):
-                        cd = (
-                            self.default_cooldown_sec
-                            if cooldown_sec is None
-                            else float(cooldown_sec)
-                        )
-                        state.cooldown_until = self._monotonic() + cd
-                        state.half_open_in_flight = False
-                        state.owned_views.clear()
-                        triggered_cooldown = True
+            try:
+                with self._lock:
+                    state = self.get_health_state(lease.endpoint_id)
+                    if state.health_epoch == lease.health_epoch:
+                        if record_endpoint_failure:
+                            state.failed_count += 1
+                            state.consecutive_failures += 1
+                        state.last_error = f"{error_code}: {error_message}"
+                        if lease.is_half_open_probe or (
+                            record_endpoint_failure
+                            and state.consecutive_failures >= self.consecutive_failure_threshold
+                        ):
+                            cd = (
+                                self.default_cooldown_sec
+                                if cooldown_sec is None
+                                else float(cooldown_sec)
+                            )
+                            state.cooldown_until = self._monotonic() + cd
+                            state.half_open_in_flight = False
+                            state.owned_views.clear()
+                            triggered_cooldown = True
+            except BaseException:
+                self._clear_half_open_if_matching(lease)
+                raise
 
             if triggered_cooldown:
                 reclaimed_others = self.reclaim_endpoint_batches(
@@ -803,22 +869,29 @@ class BatchDispatcher:
             except _StaleLeaseRollback:
                 self._clear_half_open_if_matching(lease)
                 return LeaseCommitResult(applied=False)
+            except BaseException:
+                self._clear_half_open_if_matching(lease)
+                raise
         finally:
             self._finish_in_flight(lease)
 
         triggered_cooldown = False
         reclaimed_others = 0
-        with self._lock:
-            state = self.get_health_state(lease.endpoint_id)
-            if state.health_epoch == lease.health_epoch:
-                cd = self.default_cooldown_sec if cooldown_sec is None else float(cooldown_sec)
-                state.failed_count += 1
-                state.consecutive_failures += 1
-                state.cooldown_until = self._monotonic() + cd
-                state.half_open_in_flight = False
-                state.last_error = f"{error_code}: {error_message}"
-                state.owned_views.clear()
-                triggered_cooldown = True
+        try:
+            with self._lock:
+                state = self.get_health_state(lease.endpoint_id)
+                if state.health_epoch == lease.health_epoch:
+                    cd = self.default_cooldown_sec if cooldown_sec is None else float(cooldown_sec)
+                    state.failed_count += 1
+                    state.consecutive_failures += 1
+                    state.cooldown_until = self._monotonic() + cd
+                    state.half_open_in_flight = False
+                    state.last_error = f"{error_code}: {error_message}"
+                    state.owned_views.clear()
+                    triggered_cooldown = True
+        except BaseException:
+            self._clear_half_open_if_matching(lease)
+            raise
 
         if triggered_cooldown:
             reclaimed_others = self.reclaim_endpoint_batches(

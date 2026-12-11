@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
+import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,17 @@ from frame_labeler.scheduler.batching import plan_appended_targets
 ACTIVE_TASK_STATUSES = ("PREPROCESSING", "RUNNING")
 QUIESCENT_TASK_STATUSES = ("PAUSED", "COMPLETED", "COMPLETED_WITH_FAILURES")
 TERMINAL_TASK_STATUSES = ("COMPLETED", "COMPLETED_WITH_FAILURES", "CANCELLED", "FAILED")
+
+
+def _safe_path_component(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in ("", ".", "..")
+        and "/" not in value
+        and "\\" not in value
+        and "\0" not in value
+        and Path(value).name == value
+    )
 
 
 class TaskNotFoundError(LookupError):
@@ -550,7 +564,9 @@ class TaskStateMachine:
                 )
 
             snapshot = json.loads(task["snapshot_json"]) if task["snapshot_json"] else {}
-            existing_ids = {str(t["target_id"]) for t in (snapshot.get("targets") or ())}
+            existing_targets = snapshot.get("targets") or ()
+            existing_ids = {str(t["target_id"]) for t in existing_targets}
+            existing_names = {str(t["name"]).strip() for t in existing_targets}
             db_targets = get_targets_by_ids(conn, unique_ids)
             found_ids = {str(t["target_id"]) for t in db_targets}
             missing = [tid for tid in unique_ids if tid not in found_ids]
@@ -564,6 +580,22 @@ class TaskStateMachine:
             ]
             if archived_new:
                 raise InvalidTaskConfigError(f"已归档目标无法追加至任务: {archived_new}")
+
+            seen_new_names: set[str] = set()
+            duplicate_names: list[str] = []
+            for target_row in db_targets:
+                tid = str(target_row["target_id"])
+                if tid in existing_ids:
+                    continue
+                target_name = str(target_row["name"]).strip()
+                if target_name in existing_names or target_name in seen_new_names:
+                    duplicate_names.append(target_name)
+                else:
+                    seen_new_names.add(target_name)
+            if duplicate_names:
+                raise InvalidTaskConfigError(
+                    f"追加的目标名称与任务已冻结目标重名或重复: {sorted(set(duplicate_names))}"
+                )
 
             updated_snapshot, added_targets, added_batches = plan_appended_targets(
                 snapshot, db_targets
@@ -811,24 +843,47 @@ class TaskStateMachine:
         return summary, rerun_count
 
     def delete_task(
-        self, task_id: str, *, active_exports: Mapping[str, int] | None = None
+        self,
+        task_id: str,
+        *,
+        active_exports: Mapping[str, int] | None = None,
+        active_exports_lock: threading.Lock | None = None,
+        has_active_runner: Callable[[str], bool] | None = None,
     ) -> None:
-        if active_exports and int(active_exports.get(task_id, 0)) > 0:
-            raise TaskConflictError("该任务正在导出快照中，无法删除")
+        if not _safe_path_component(task_id):
+            raise TaskNotFoundError(f"任务不存在: {task_id}")
 
-        with self.database.write_tx() as conn:
+        lock_ctx = active_exports_lock if active_exports_lock is not None else nullcontext()
+        with lock_ctx:
             if active_exports and int(active_exports.get(task_id, 0)) > 0:
                 raise TaskConflictError("该任务正在导出快照中，无法删除")
-            row = conn.execute(
-                "SELECT task_id, status FROM tasks WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-            if row is None:
-                raise TaskNotFoundError(f"任务不存在: {task_id}")
-            if row["status"] in ACTIVE_TASK_STATUSES:
-                raise TaskConflictError("运行中的任务无法删除，请先暂停或取消")
-            conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            if has_active_runner is not None and has_active_runner(task_id):
+                raise TaskConflictError("任务执行器仍在运行或收尾中，请稍后再删除")
 
-        task_frames_dir = self.config.frames_dir / task_id
-        if task_frames_dir.exists() and not task_frames_dir.is_symlink():
-            shutil.rmtree(task_frames_dir, ignore_errors=True)
+            with self.database.write_tx() as conn:
+                if active_exports and int(active_exports.get(task_id, 0)) > 0:
+                    raise TaskConflictError("该任务正在导出快照中，无法删除")
+                if has_active_runner is not None and has_active_runner(task_id):
+                    raise TaskConflictError("任务执行器仍在运行或收尾中，请稍后再删除")
+                row = conn.execute(
+                    "SELECT task_id, status FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    raise TaskNotFoundError(f"任务不存在: {task_id}")
+                if row["status"] in ACTIVE_TASK_STATUSES:
+                    raise TaskConflictError("运行中的任务无法删除，请先暂停或取消")
+                conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+
+        frames_root = self.config.frames_dir
+        if _safe_path_component(task_id) and not frames_root.is_symlink():
+            task_frames_dir = frames_root / task_id
+            if task_frames_dir.exists() and not task_frames_dir.is_symlink():
+                resolved_root = frames_root.resolve()
+                resolved_dir = task_frames_dir.resolve()
+                if (
+                    os.path.commonpath([str(resolved_dir), str(resolved_root)])
+                    == str(resolved_root)
+                    and resolved_dir != resolved_root
+                ):
+                    shutil.rmtree(task_frames_dir, ignore_errors=True)

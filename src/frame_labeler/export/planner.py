@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -241,8 +242,12 @@ def validate_box(xywh: Sequence[float], size: tuple[int, int] | None, context: s
     if size is None:
         return
     img_w, img_h = size
+    eps = 1e-9
     require_contract(
-        0 <= x <= img_w - width and 0 <= y <= img_h - height,
+        0 <= x <= img_w
+        and 0 <= y <= img_h
+        and x + width <= img_w + eps
+        and y + height <= img_h + eps,
         f"{context} has out-of-bounds box {xywh!r} for {size}",
     )
 
@@ -507,7 +512,18 @@ def build_export_plan_from_snapshot(
         for row in video_rows
     }
 
-    task_frames_dir = (config.frames_dir / task_id).resolve()
+    if config.frames_dir.is_symlink():
+        raise ExportIntegrityError(f"帧根目录不能为符号链接: {config.frames_dir}")
+    frames_root = config.frames_dir.resolve()
+    raw_task_frames_dir = config.frames_dir / task_id
+    if raw_task_frames_dir.is_symlink():
+        raise ExportIntegrityError(f"任务帧目录不能为符号链接: {task_id}")
+    task_frames_dir = raw_task_frames_dir.resolve()
+    if (
+        os.path.commonpath([str(task_frames_dir), str(frames_root)]) != str(frames_root)
+        or task_frames_dir == frames_root
+    ):
+        raise ExportIntegrityError(f"非法的任务帧目录路径: {task_id}")
     eligible: list[
         tuple[ExportFrameInput, ExportVideo, str, dict[str, str], tuple[ExportJudgment, ...]]
     ] = []
@@ -806,9 +822,32 @@ def run_task_export(
         raise ExportIntegrityError(f"导出根目录不能为符号链接: {exports_dir}")
     exports_dir.mkdir(parents=True, exist_ok=True)
 
-    # Acquire entity-frame protection lock BEFORE opening the WAL read snapshot.
-    with acquire_export_lock(active_exports, task_id, export_lock):
-        with database.read_snapshot() as conn:
+    def _decrement_active_export() -> None:
+        with export_lock:
+            remaining = int(active_exports.get(task_id, 0)) - 1
+            if remaining <= 0:
+                active_exports.pop(task_id, None)
+            else:
+                active_exports[task_id] = remaining
+
+    # Hold export_lock across BOTH incrementing active_exports[task_id] AND
+    # entering/pinning database.read_snapshot() so export snapshot pinning and
+    # DELETE /api/tasks/{task_id} have a strict total order.
+    with export_lock:
+        active_exports[task_id] = int(active_exports.get(task_id, 0)) + 1
+        try:
+            snapshot_cm = database.read_snapshot()
+            conn = snapshot_cm.__enter__()
+        except BaseException:
+            remaining = int(active_exports.get(task_id, 0)) - 1
+            if remaining <= 0:
+                active_exports.pop(task_id, None)
+            else:
+                active_exports[task_id] = remaining
+            raise
+
+    try:
+        try:
             min_free_disk_gb = float(
                 get_setting(conn, "min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)
             )
@@ -822,6 +861,11 @@ def run_task_export(
                 options,
                 on_page=on_snapshot_page,
             )
+        except BaseException:
+            if not snapshot_cm.__exit__(*sys.exc_info()):
+                raise
+        else:
+            snapshot_cm.__exit__(None, None, None)
 
         now_dt = datetime.now(timezone.utc)
         created_at = utc_now()
@@ -873,6 +917,8 @@ def run_task_export(
         finally:
             if not published:
                 _cleanup_staging_dir(staging_dir)
+    finally:
+        _decrement_active_export()
 
     return ExportResult(
         export_id=export_id,
@@ -913,7 +959,7 @@ def list_task_exports(exports_dir: Path, task_id: str) -> list[dict[str, Any]]:
         if not readme_path.is_symlink() and readme_path.is_file():
             try:
                 readme_text = readme_path.read_text(encoding="utf-8")
-            except OSError:
+            except (OSError, ValueError):
                 readme_text = ""
 
         items.append({**manifest, "readme_text": readme_text})

@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import time
 import uuid
@@ -16,7 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus
 
 from PIL import Image, ImageOps
 
@@ -49,6 +50,7 @@ from frame_labeler.media.extractor import (
 from frame_labeler.media.tiling import NMSBox, run_cross_tile_nms
 from frame_labeler.media.video_probe import VideoProbeError, probe_video
 from frame_labeler.security.paths import VIDEO_EXTENSIONS
+from frame_labeler.security.secrets import SecretStore
 
 logger = logging.getLogger(__name__)
 
@@ -163,75 +165,26 @@ def _is_safe_component(value: str) -> bool:
     return Path(value).name == value
 
 
-def _normalize_base_url(url: str) -> str:
-    raw = url.strip()
-    if not raw:
-        return ""
-    try:
-        parsed = urlsplit(raw)
-    except ValueError:
-        return raw.rstrip("/")
-    if not parsed.scheme or not parsed.netloc:
-        return raw.rstrip("/")
-    host = (parsed.hostname or "").lower()
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-    path = parsed.path.rstrip("/")
-    return f"{parsed.scheme.lower()}://{netloc}{path}"
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bauthorization['\"]?\s*[:=]\s*['\"]?\s*(?:(?:bearer|basic|token|api[-_]?key)\s+)?)([^\s'\",;\]\}]+)"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)(\bbearer\s+)([^\s'\",;\]\}]+)")
 
 
 def _scrub_secret(text: str | None, secret: str | None) -> str | None:
-    if text is None or not secret:
-        return text
-    return text.replace(secret, "***")
-
-
-def _default_read_bound_api_key(
-    data_dir: Path,
-    endpoint_id: str,
-    base_url: str,
-    config_version: int,
-) -> str | None:
-    """Fail-closed fallback reader for <data_dir>/secrets.json."""
-    secrets_path = data_dir / "secrets.json"
-    if not secrets_path.is_file():
+    if text is None:
         return None
-    try:
-        raw_text = secrets_path.read_text(encoding="utf-8")
-        data = json.loads(raw_text)
-    except (OSError, ValueError) as exc:
-        raise PlaygroundCredentialError("无法读取 secrets.json（fail-closed）") from exc
-
-    if not isinstance(data, dict):
-        raise PlaygroundCredentialError("secrets.json 结构无效（fail-closed）")
-    endpoints_map = data.get("endpoints")
-    if endpoints_map is None:
-        return None
-    if not isinstance(endpoints_map, dict):
-        raise PlaygroundCredentialError("secrets.json 缺少合法 endpoints 映射（fail-closed）")
-
-    record = endpoints_map.get(endpoint_id)
-    if record is None:
-        return None
-    if not isinstance(record, dict):
-        raise PlaygroundCredentialError("端点凭据记录结构无效（fail-closed）")
-
-    api_key = record.get("api_key")
-    if not api_key:
-        return None
-    if not isinstance(api_key, str):
-        raise PlaygroundCredentialError("端点凭据格式无效（fail-closed）")
-
-    bound_url = record.get("bound_base_url")
-    bound_ver = record.get("config_version")
-    if not isinstance(bound_url, str) or _normalize_base_url(bound_url) != _normalize_base_url(
-        base_url
-    ):
-        raise PlaygroundCredentialError("端点凭据与当前 base_url 不匹配（fail-closed）")
-    if type(bound_ver) is not int or bound_ver != int(config_version):
-        raise PlaygroundCredentialError("端点凭据与当前 config_version 不匹配（fail-closed）")
-    return api_key
+    scrubbed = _AUTH_HEADER_RE.sub(r"\1***", text)
+    scrubbed = _BEARER_TOKEN_RE.sub(r"\1***", scrubbed)
+    if secret:
+        variants: set[str] = {secret}
+        variants.add(quote(secret, safe=""))
+        variants.add(quote_plus(secret))
+        variants.add(json.dumps(secret)[1:-1])
+        for candidate in sorted((v for v in variants if v), key=len, reverse=True):
+            if candidate in scrubbed:
+                scrubbed = scrubbed.replace(candidate, "***")
+    return scrubbed
 
 
 def _bake_uploaded_image(
@@ -417,11 +370,12 @@ class PlaygroundService:
         self.limiter = limiter or EndpointLimiterPool()
         self._owns_client = openai_client is None
         self.openai_client = openai_client or OpenAIVisionClient()
-        self._api_key_resolver = api_key_resolver or (
-            lambda endpoint_id, base_url, config_version: _default_read_bound_api_key(
-                self.config.data_dir, endpoint_id, base_url, config_version
-            )
-        )
+        self._default_secret_store: SecretStore | None = None
+        if api_key_resolver is not None:
+            self._api_key_resolver = api_key_resolver
+        else:
+            self._default_secret_store = SecretStore(self.config.data_dir / "secrets.json")
+            self._api_key_resolver = self._default_secret_store.get_bound_api_key
         self.max_storage_bytes = int(max_storage_bytes)
         self.max_sessions = int(max_sessions)
         self.ttl_sec = float(ttl_sec)
@@ -509,6 +463,16 @@ class PlaygroundService:
             return None
         return min(idle, key=lambda s: (s.last_accessed_at, s.created_at, s.session_id))
 
+    def _pick_deleting_idle_session(self) -> PlaygroundSession | None:
+        deleting_idle = [
+            session
+            for session in self._sessions.values()
+            if session.deleting and session.active_ops == 0 and session._delete_task is not None
+        ]
+        if not deleting_idle:
+            return None
+        return min(deleting_idle, key=lambda s: (s.last_accessed_at, s.created_at, s.session_id))
+
     def _notify_if_idle(self, session: PlaygroundSession) -> None:
         if session.active_ops != 0:
             return
@@ -525,7 +489,9 @@ class PlaygroundService:
                 waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
                 session._idle_waiters.append(waiter)
                 await waiter
-            if session.session_dir.exists():
+            if session.session_dir.is_symlink():
+                session.session_dir.unlink(missing_ok=True)
+            elif session.session_dir.exists():
                 await asyncio.to_thread(shutil.rmtree, session.session_dir, True)
         finally:
             self._sessions.pop(session.session_id, None)
@@ -568,7 +534,7 @@ class PlaygroundService:
         expired_idle = [
             session
             for session in list(self._sessions.values())
-            if self._is_expired(session, now) and session.active_ops == 0 and not session.deleting
+            if self._is_expired(session, now) and session.active_ops == 0
         ]
         for session in expired_idle:
             task = self._start_session_deletion(session)
@@ -583,6 +549,11 @@ class PlaygroundService:
     async def _ensure_session_slot(self) -> None:
         await self._evict_expired_idle_sessions()
         while len(self._sessions) + len(self._pending_uploads) >= self.max_sessions:
+            deleting_idle = self._pick_deleting_idle_session()
+            if deleting_idle is not None:
+                task = self._start_session_deletion(deleting_idle)
+                await asyncio.shield(task)
+                continue
             evicted = self._pick_oldest_idle_session()
             if evicted is None:
                 raise PlaygroundTooManySessionsError(
@@ -592,7 +563,13 @@ class PlaygroundService:
             await asyncio.shield(task)
 
     async def _ensure_storage_available(self, additional_bytes: int) -> None:
+        await self._evict_expired_idle_sessions()
         while self._current_used_bytes() + additional_bytes > self.max_storage_bytes:
+            deleting_idle = self._pick_deleting_idle_session()
+            if deleting_idle is not None:
+                task = self._start_session_deletion(deleting_idle)
+                await asyncio.shield(task)
+                continue
             evicted = self._pick_oldest_idle_session()
             if evicted is None:
                 raise PlaygroundStorageQuotaError(
@@ -636,6 +613,32 @@ class PlaygroundService:
             "frames": frames,
         }
 
+    def _resolve_safe_frame_file(self, session_dir: Path, file_name: str) -> Path:
+        if self.root_dir.is_symlink():
+            raise PlaygroundForbiddenError("禁止通过符号链接访问暂存根目录")
+        if session_dir.is_symlink():
+            raise PlaygroundForbiddenError("禁止通过符号链接访问测试会话目录")
+        root_resolved = self.root_dir.resolve()
+        resolved_session_dir = session_dir.resolve()
+        if (
+            os.path.commonpath([str(resolved_session_dir), str(root_resolved)])
+            != str(root_resolved)
+            or resolved_session_dir == root_resolved
+        ):
+            raise PlaygroundForbiddenError("非法的测试会话目录路径")
+        candidate = resolved_session_dir / file_name
+        if candidate.is_symlink():
+            raise PlaygroundForbiddenError("禁止通过符号链接访问帧文件")
+        resolved = candidate.resolve()
+        if (
+            os.path.commonpath([str(resolved), str(resolved_session_dir)])
+            != str(resolved_session_dir)
+        ):
+            raise PlaygroundForbiddenError("非法的跨目录帧访问")
+        if not resolved.is_file():
+            raise PlaygroundNotFoundError(f"帧文件不存在: {file_name}")
+        return resolved
+
     def get_frame_path(self, session_id: str, file_name: str) -> Path:
         """Strictly validate session_id and file_name against registered_frames allowlist."""
         if not _is_safe_component(session_id):
@@ -655,16 +658,7 @@ class PlaygroundService:
         if file_name not in session.registered_frames:
             raise PlaygroundNotFoundError(f"帧文件未在该会话中登记: {file_name}")
 
-        session_dir = session.session_dir.resolve()
-        candidate = session_dir / file_name
-        if candidate.is_symlink():
-            raise PlaygroundForbiddenError("禁止通过符号链接访问帧文件")
-        resolved = candidate.resolve()
-        if os.path.commonpath([str(resolved), str(session_dir)]) != str(session_dir):
-            raise PlaygroundForbiddenError("非法的跨目录帧访问")
-        if not resolved.is_file():
-            raise PlaygroundNotFoundError(f"帧文件不存在: {file_name}")
-        return resolved
+        return self._resolve_safe_frame_file(session.session_dir, file_name)
 
     @asynccontextmanager
     async def _hold_session(self, session_id: str) -> AsyncIterator[PlaygroundSession]:
@@ -750,26 +744,27 @@ class PlaygroundService:
         try:
             session_dir.mkdir(parents=True, exist_ok=False)
             total_written = 0
-            try:
-                with raw_path.open("wb") as handle:
-                    while True:
-                        chunk = await upload.read(UPLOAD_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        next_total = total_written + len(chunk)
-                        if next_total > max_file_bytes:
-                            limit_mb = max_file_bytes // (1024 * 1024)
-                            raise PlaygroundPayloadTooLargeError(
-                                f"上传文件超过大小上限（最大 {limit_mb} MB）"
-                            )
-                        await self._ensure_storage_available(len(chunk))
+            with raw_path.open("wb") as handle:
+                while True:
+                    chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    next_total = total_written + len(chunk)
+                    if next_total > max_file_bytes:
+                        limit_mb = max_file_bytes // (1024 * 1024)
+                        raise PlaygroundPayloadTooLargeError(
+                            f"上传文件超过大小上限（最大 {limit_mb} MB）"
+                        )
+                    chunk_len = len(chunk)
+                    await self._ensure_storage_available(chunk_len)
+                    # Reserve quota synchronously BEFORE yielding to thread-pool write.
+                    pending.bytes_written += chunk_len
+                    try:
                         await asyncio.to_thread(handle.write, chunk)
-                        total_written = next_total
-                        pending.bytes_written = total_written
-            except OSError as exc:
-                if exc.errno == errno.ENOSPC:
-                    raise PlaygroundStorageQuotaError("磁盘空间不足（ENOSPC）") from exc
-                raise
+                    except BaseException:
+                        pending.bytes_written = max(0, pending.bytes_written - chunk_len)
+                        raise
+                    total_written = next_total
 
             if total_written == 0:
                 raise PlaygroundValidationError("上传文件为空")
@@ -785,15 +780,12 @@ class PlaygroundService:
                         dest_path,
                         max_image_pixels=self.max_image_pixels,
                     )
-                except OSError as exc:
-                    if exc.errno == errno.ENOSPC:
-                        raise PlaygroundStorageQuotaError("磁盘空间不足（ENOSPC）") from exc
-                    raise
                 finally:
                     raw_path.unlink(missing_ok=True)
-                    pending.bytes_written = 0
 
-                await self._ensure_storage_available(baked_size)
+                extra_bytes = baked_size - pending.bytes_written
+                if extra_bytes > 0:
+                    await self._ensure_storage_available(extra_bytes)
                 pending.bytes_written = baked_size
                 registered_frames[file_name] = FrameMeta(
                     file_name=file_name,
@@ -805,6 +797,7 @@ class PlaygroundService:
                     size_bytes=baked_size,
                 )
             else:
+                extracted_total_bytes = 0
                 try:
                     try:
                         probe = await probe_video(raw_path, semaphore=self._ffmpeg_sem)
@@ -815,7 +808,6 @@ class PlaygroundService:
                         probe.duration_ms, float(interval_sec)
                     )[:max_frames]
 
-                    extracted_total_bytes = 0
                     for idx, target_t_ms in enumerate(timestamps_ms):
                         file_name = f"frame_{idx:03d}.jpg"
                         frame_path = session_dir / file_name
@@ -830,7 +822,7 @@ class PlaygroundService:
                             )
                         except OSError as exc:
                             if exc.errno == errno.ENOSPC:
-                                raise PlaygroundStorageQuotaError("磁盘空间不足（ENOSPC）") from exc
+                                raise
                             raise PlaygroundValidationError(f"视频抽帧失败: {exc}") from exc
                         except FrameExtractionError as exc:
                             raise PlaygroundValidationError(f"视频抽帧失败: {exc}") from exc
@@ -850,13 +842,16 @@ class PlaygroundService:
                         )
                 finally:
                     raw_path.unlink(missing_ok=True)
+                    pending.bytes_written = extracted_total_bytes
 
                 if not registered_frames:
                     raise PlaygroundValidationError("未能从上传视频中抽取任何有效帧")
 
             final_size = sum(meta.size_bytes for meta in registered_frames.values())
-            pending.bytes_written = 0
-            await self._ensure_storage_available(final_size)
+            extra_final = final_size - pending.bytes_written
+            if extra_final > 0:
+                await self._ensure_storage_available(extra_final)
+            pending.bytes_written = final_size
 
             now = self._monotonic()
             session = PlaygroundSession(
@@ -871,12 +866,16 @@ class PlaygroundService:
                 registered_frames=registered_frames,
             )
             self._sessions[session_id] = session
+            self._pending_uploads.pop(session_id, None)
             committed = True
             return self._serialize_session(session)
         finally:
             self._pending_uploads.pop(session_id, None)
-            if not committed and session_dir.exists():
-                await asyncio.to_thread(shutil.rmtree, session_dir, True)
+            if not committed:
+                if session_dir.is_symlink():
+                    session_dir.unlink(missing_ok=True)
+                elif session_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, session_dir, True)
 
     def _resolve_targets_for_simulation(
         self,
@@ -951,9 +950,10 @@ class PlaygroundService:
         timeout_sec = float(endpoint.get("timeout_sec", 60))
         tile = TileRegion(0, 0, 0, frame.width, frame.height, False)
 
+        frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
         image_url, _ = await asyncio.to_thread(
             prepare_tile_image_url,
-            session_dir / frame.file_name,
+            frame_file,
             tile,
             max_image_edge=max_image_edge,
         )
@@ -1023,9 +1023,10 @@ class PlaygroundService:
             tile: TileRegion, batch_index: int, batch_targets: list[dict[str, Any]]
         ) -> dict[str, Any]:
             target_names = [str(t["name"]) for t in batch_targets]
+            frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
             image_url, sent_size = await asyncio.to_thread(
                 prepare_tile_image_url,
-                session_dir / frame.file_name,
+                frame_file,
                 tile,
                 max_image_edge=max_image_edge,
             )

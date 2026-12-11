@@ -102,6 +102,8 @@ def recover_startup(config: Config, database: Database) -> RecoveryReport:
             for entry in task_dir.iterdir():
                 if (task_dir.name, entry.name) not in retained_paths or entry.is_symlink():
                     _remove(entry)
+        else:
+            _remove(task_dir)
 
     missing = [
         row["frame_id"]

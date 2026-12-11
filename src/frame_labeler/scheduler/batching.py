@@ -10,6 +10,13 @@ from typing import Any
 from frame_labeler.db.repositories import TILE_COUNTS
 from frame_labeler.inference.parsers import ParserError, get_parser
 
+DEFAULT_GROUP_NAME = "默认分组"
+
+
+def _normalize_group_name(value: Any) -> str:
+    text = str(value or "").strip()
+    return text if text else DEFAULT_GROUP_NAME
+
 
 class EndpointConfigError(ValueError):
     """Raised when selected task endpoints violate mode or compatibility rules."""
@@ -32,13 +39,16 @@ def build_batch_plan(
 
     ordered = sorted(
         targets,
-        key=lambda target: (str(target.get("group_name") or ""), str(target["target_id"])),
+        key=lambda target: (
+            _normalize_group_name(target.get("group_name")),
+            str(target["target_id"]),
+        ),
     )
 
     plan: list[dict[str, Any]] = []
     batch_index = start_batch_index
     for group_name, group_iter in itertools.groupby(
-        ordered, key=lambda target: str(target.get("group_name") or "")
+        ordered, key=lambda target: _normalize_group_name(target.get("group_name"))
     ):
         group_items = list(group_iter)
         for offset in range(0, len(group_items), batch_size):
@@ -82,7 +92,7 @@ def estimate_task_requests(
             duration_sec = duration_ms / 1000.0
             estimated_raw_frames += max(1, math.floor(duration_sec / frame_interval_sec))
 
-    group_names = {str(target.get("group_name") or "") for target in targets}
+    group_names = {_normalize_group_name(target.get("group_name")) for target in targets}
     return {
         "estimated_raw_frames": estimated_raw_frames,
         "views_per_frame": views_per_frame,
@@ -161,12 +171,15 @@ def build_task_snapshot(
         {
             "target_id": str(t["target_id"]),
             "name": str(t["name"]),
-            "group_name": str(t.get("group_name") or "默认分组"),
+            "group_name": _normalize_group_name(t.get("group_name")),
             "description": str(t.get("description") or ""),
         }
         for t in sorted(
             targets,
-            key=lambda item: (str(item.get("group_name") or "默认分组"), str(item["target_id"])),
+            key=lambda item: (
+                _normalize_group_name(item.get("group_name")),
+                str(item["target_id"]),
+            ),
         )
     ]
     batch_plan = build_batch_plan(frozen_targets, batch_size, plan_version=1)
@@ -229,7 +242,7 @@ def plan_appended_targets(
             {
                 "target_id": tid,
                 "name": str(raw["name"]),
-                "group_name": str(raw.get("group_name") or "默认分组"),
+                "group_name": _normalize_group_name(raw.get("group_name")),
                 "description": str(raw.get("description") or ""),
             }
         )
@@ -252,7 +265,7 @@ def plan_appended_targets(
 
     combined_targets = sorted(
         [*existing_targets, *new_frozen],
-        key=lambda item: (str(item.get("group_name") or "默认分组"), str(item["target_id"])),
+        key=lambda item: (_normalize_group_name(item.get("group_name")), str(item["target_id"])),
     )
 
     updated_snapshot = {

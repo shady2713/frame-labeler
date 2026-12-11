@@ -34,7 +34,7 @@ class TaskExportRequest(BaseModel):
     target_ids: list[str] | None = None
 
 
-def _get_export_lock_state(app: Any) -> tuple[dict[str, int], threading.Lock]:
+def get_export_lock_state(app: Any) -> tuple[dict[str, int], threading.Lock]:
     with _STATE_INIT_LOCK:
         active_exports = getattr(app.state, "active_exports", None)
         if active_exports is None:
@@ -45,6 +45,9 @@ def _get_export_lock_state(app: Any) -> tuple[dict[str, int], threading.Lock]:
             export_lock = threading.Lock()
             app.state.active_exports_lock = export_lock
     return active_exports, export_lock
+
+
+_get_export_lock_state = get_export_lock_state
 
 
 @router.post("/{task_id}/exports", status_code=201)
