@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from frame_labeler.db.migrations import V1_SETTINGS
 from frame_labeler.db.repositories import get_setting, set_setting
+from frame_labeler.media.filters import BLANK_FILTER_PRESETS, DEDUP_PRESETS
 from frame_labeler.security.paths import (
     PathAccessDenied,
     is_supported_video,
@@ -36,6 +37,10 @@ SETTING_KEYS: tuple[str, ...] = (
 PresetName = Literal["loose", "standard", "strict", "custom"]
 DedupScope = Literal["TASK", "GLOBAL"]
 TileMode = Literal["FULL", "GRID_2X2", "GRID_3X3"]
+
+BLANK_FILTER_THRESHOLD_KEYS: frozenset[str] = frozenset(
+    BLANK_FILTER_PRESETS["standard"].keys()
+)
 
 
 def _strict_bool(value: Any) -> bool:
@@ -341,16 +346,31 @@ def update_settings(payload: SettingsUpdateRequest, request: Request) -> Any:
 
         try:
             if "blank_filter" in fields_set and payload.blank_filter is not None:
+                patch_data = payload.blank_filter.model_dump(exclude_unset=True)
+                preset_name = patch_data.get("preset")
+                preset_defaults: dict[str, Any] = {}
+                if (
+                    preset_name in BLANK_FILTER_PRESETS
+                    and not (patch_data.keys() & BLANK_FILTER_THRESHOLD_KEYS)
+                ):
+                    preset_defaults = dict(BLANK_FILTER_PRESETS[preset_name])
                 merged = {
                     **current["blank_filter"],
-                    **payload.blank_filter.model_dump(exclude_unset=True),
+                    **preset_defaults,
+                    **patch_data,
                 }
                 updates["blank_filter"] = BlankFilterConfig.model_validate(merged).model_dump()
 
             if "dedup" in fields_set and payload.dedup is not None:
+                patch_data = payload.dedup.model_dump(exclude_unset=True)
+                preset_name = patch_data.get("preset")
+                preset_defaults = {}
+                if preset_name in DEDUP_PRESETS and "max_hamming" not in patch_data:
+                    preset_defaults = {"max_hamming": DEDUP_PRESETS[preset_name]}
                 merged = {
                     **current["dedup"],
-                    **payload.dedup.model_dump(exclude_unset=True),
+                    **preset_defaults,
+                    **patch_data,
                 }
                 updates["dedup"] = DedupConfig.model_validate(merged).model_dump()
 

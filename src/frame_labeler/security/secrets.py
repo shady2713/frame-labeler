@@ -17,9 +17,26 @@ from urllib.parse import urlsplit
 REDACTED = "***REDACTED***"
 
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bauthorization\s*[:=]\s*['\"]?\s*(?:bearer|basic|token)\s+)([^\s'\",;\]\}]+)"
+    r"(?i)(\bauthorization['\"]?[ \t]*[:=][ \t]*['\"]?[ \t]*"
+    r"(?:(?:bearer|basic|token|api[-_]?key)[ \t]+)?)"
+    r"([^\s'\",;\]\}]+)"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)(\bbearer\s+)([^\s'\",;\]\}]+)")
+_PRINTABLE_ASCII_API_KEY_RE = re.compile(r"^[!-~]+$")
+
+
+def validate_api_key(api_key: str) -> str:
+    """Validate and normalize a non-empty printable ASCII API key."""
+    if not isinstance(api_key, str):
+        raise ValueError("api_key 必须为字符串")
+    if any(ch in api_key for ch in ("\r", "\n", "\x00")):
+        raise ValueError("api_key 不能包含换行符或空字符")
+    cleaned = api_key.strip()
+    if not cleaned:
+        raise ValueError("api_key 不能为空")
+    if not _PRINTABLE_ASCII_API_KEY_RE.fullmatch(cleaned):
+        raise ValueError("api_key 仅允许可见 ASCII 字符且不能包含空白或控制字符")
+    return cleaned
 
 
 class SecretBindingError(RuntimeError):
@@ -204,11 +221,9 @@ class SecretStore:
         """Bind and atomically persist an endpoint API key with 0600 permissions."""
         if not isinstance(endpoint_id, str) or not endpoint_id.strip():
             raise ValueError("endpoint_id 不能为空")
-        if not isinstance(api_key, str) or not api_key.strip():
-            raise ValueError("api_key 不能为空")
+        cleaned_key = validate_api_key(api_key)
         normalized_url = normalize_base_url(base_url)
         version = _validate_config_version(config_version)
-        cleaned_key = api_key.strip()
 
         with self._lock:
             payload = self._load_payload(strict=True)

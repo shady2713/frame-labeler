@@ -605,8 +605,12 @@ def build_task_labels_csv_rows(
         return [], []
     snapshot = json.loads(task_row["snapshot_json"]) if task_row["snapshot_json"] else {}
     frozen_targets = snapshot.get("targets") or []
-    target_names = [str(t["name"]) for t in frozen_targets]
-    columns = ["file_name", "video_id", "partial_coverage", *target_names]
+    metadata_columns = ("file_name", "video_id", "partial_coverage")
+    metadata_set = frozenset(metadata_columns)
+    target_names = [
+        str(t["name"]) for t in frozen_targets if str(t["name"]) not in metadata_set
+    ]
+    columns = [*metadata_columns, *target_names]
 
     frame_rows = conn.execute(
         """
@@ -627,7 +631,9 @@ def build_task_labels_csv_rows(
             "partial_coverage": "1" if partial else "0",
         }
         for target_summary in per_target:
-            row_dict[target_summary["name"]] = target_summary["csv_value"]
+            target_name = str(target_summary["name"])
+            if target_name not in metadata_set:
+                row_dict[target_name] = target_summary["csv_value"]
         output_rows.append(row_dict)
 
     return columns, output_rows
