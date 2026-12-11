@@ -18,15 +18,27 @@ _REQUIRED_RECORD_KEYS = frozenset({"target", "bbox"})
 
 
 class JsonBboxParser:
-    """Parse strict JSON arrays of {"target": str, "bbox": [x1, y1, x2, y2]}."""
+    """Parse strict JSON arrays of {"target": str, "bbox": [x1, y1, x2, y2]}.
+
+    Rejects malformed JSON, duplicate keys, non-standard JSON constants
+    (NaN/Infinity), non-list roots, malformed records, wrong-length bboxes,
+    boolean coordinates, null/nested bbox entries, and invalid confidence values.
+
+    String coordinate values and IEEE-754 float overflows (e.g. 1e309) remain in
+    RawDetection.bbox so downstream guardrails classify the record as
+    INVALID_COORDS (FILTERED_ONLY:INVALID_COORDS), matching Phase 0 fixtures.
+    Unknown target names are preserved for downstream UNKNOWN_TARGET auditing.
+    """
 
     profile = "json_bbox"
     mode = "DETECTION"
+    version = "json_bbox:v1"
 
     def parse(self, content: str, expected_target_names: Sequence[str]) -> ParsedBatchResult:
         del expected_target_names  # Target membership is audited in guardrails as UNKNOWN_TARGET.
         if not isinstance(content, str):
             raise ParserError("检测输出必须为字符串")
+
         stripped = strip_markdown_code_fence(content)
         if not stripped:
             raise ParserError("检测输出为空")
@@ -50,6 +62,12 @@ class JsonBboxParser:
             if not isinstance(bbox, list) or len(bbox) != 4:
                 raise ParserError("检测记录 bbox 必须为长度为 4 的数组")
 
+            for coord in bbox:
+                if isinstance(coord, bool):
+                    raise ParserError("检测记录 bbox 坐标不允许布尔值")
+                if coord is None or isinstance(coord, (dict, list)):
+                    raise ParserError("检测记录 bbox 坐标不允许空值或嵌套结构")
+
             confidence_raw = item.get("confidence")
             confidence: float | None = None
             if confidence_raw is not None:
@@ -67,4 +85,8 @@ class JsonBboxParser:
                 )
             )
 
-        return ParsedBatchResult(mode=self.mode, detections=tuple(detections))
+        return ParsedBatchResult(
+            mode=self.mode,
+            detections=tuple(detections),
+            parser_version=self.version,
+        )
