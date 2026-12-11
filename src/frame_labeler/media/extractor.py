@@ -32,9 +32,14 @@ class ExtractedFrame:
 
 def compute_sample_timestamps_ms(duration_ms: int, frame_interval_sec: float) -> list[int]:
     """Compute uniform mid-bucket sample timestamps: count = max(1, floor(D / interval))."""
-    if duration_ms <= 0:
-        raise ValueError("duration_ms must be positive")
-    if frame_interval_sec <= 0 or not math.isfinite(frame_interval_sec):
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise ValueError("duration_ms must be a positive integer")
+    if (
+        isinstance(frame_interval_sec, bool)
+        or not isinstance(frame_interval_sec, (int, float))
+        or frame_interval_sec <= 0
+        or not math.isfinite(frame_interval_sec)
+    ):
         raise ValueError("frame_interval_sec must be positive and finite")
     duration_sec = duration_ms / 1000.0
     count = max(1, math.floor(duration_sec / frame_interval_sec))
@@ -93,6 +98,10 @@ async def extract_frame_to_tmp(
     semaphore: asyncio.Semaphore | None = None,
 ) -> ExtractedFrame:
     """Extract one upright JPEG to tmp_jpg_path, baking rotation and measuring real size."""
+    if isinstance(stream_index, bool) or not isinstance(stream_index, int) or stream_index < 0:
+        raise ValueError("stream_index must be a non-negative integer")
+    if isinstance(target_t_ms, bool) or not isinstance(target_t_ms, int) or target_t_ms < 0:
+        raise ValueError("target_t_ms must be a non-negative integer")
     tmp_jpg_path.parent.mkdir(parents=True, exist_ok=True)
     target_t_sec = target_t_ms / 1000.0
     cmd = [
@@ -163,7 +172,7 @@ async def extract_frame_to_tmp(
     stderr_text = stderr.decode("utf-8", errors="replace")
     if returncode != 0:
         tmp_jpg_path.unlink(missing_ok=True)
-        if "No space left on device" in stderr_text:
+        if "no space left on device" in stderr_text.lower():
             raise OSError(errno.ENOSPC, "No space left on device")
         raise FrameExtractionError(
             f"ffmpeg 抽帧失败（退出码 {returncode}）: {stderr_text[-300:]}"
@@ -186,9 +195,14 @@ async def extract_frame_to_tmp(
 
 def persist_frame_immutable(tmp_jpg_path: Path, dest_path: Path) -> Path:
     """fsync + chmod 0o444 + atomic same-filesystem os.replace into frames/<task_id>/."""
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    with tmp_jpg_path.open("r+b") as handle:
-        os.fsync(handle.fileno())
-    os.chmod(tmp_jpg_path, 0o444)
-    os.replace(tmp_jpg_path, dest_path)
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with tmp_jpg_path.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        os.chmod(tmp_jpg_path, 0o444)
+        os.replace(tmp_jpg_path, dest_path)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            tmp_jpg_path.unlink(missing_ok=True)
+        raise
     return dest_path
