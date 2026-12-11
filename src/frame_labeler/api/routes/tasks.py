@@ -1,17 +1,15 @@
-"""Task estimation, creation, lifecycle control, monitoring, and frame preview routes."""
+"""Task estimation, creation, lifecycle control, and monitoring routes."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from frame_labeler.api.schemas import (
     TaskAppendTargetsRequest,
@@ -24,11 +22,9 @@ from frame_labeler.config import BYTES_PER_GB, DEFAULT_MIN_FREE_DISK_GB
 from frame_labeler.db.repositories import (
     build_task_labels_csv_rows,
     get_endpoints_by_ids,
-    get_frame_detail,
     get_setting,
     get_targets_by_ids,
     get_task_summary,
-    list_task_frames,
     list_tasks,
 )
 from frame_labeler.media.filters import BlankFilterConfig, DedupConfig
@@ -68,10 +64,6 @@ def _translate_domain_error(exc: Exception) -> HTTPException:
 
 def _unique_preserve_order(values: list[str]) -> list[str]:
     return list(dict.fromkeys(values))
-
-
-def _safe_path_component(value: str) -> bool:
-    return value not in ("", ".", "..") and Path(value).name == value and "\0" not in value
 
 
 def _build_monitor_payload(app: Any, task_id: str) -> dict[str, Any] | None:
@@ -615,64 +607,6 @@ async def task_events(
             "X-Accel-Buffering": "no",
         },
     )
-
-
-@router.get("/{task_id}/frames")
-def task_frames(
-    task_id: str,
-    request: Request,
-    limit: int = Query(default=200, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
-) -> dict[str, Any]:
-    db = request.app.state.database
-    with db.read_snapshot() as conn:
-        summary = get_task_summary(conn, task_id)
-        if summary is None:
-            raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
-        items = list_task_frames(conn, task_id, limit=limit, offset=offset)
-    return {"task_id": task_id, "items": items}
-
-
-@router.get("/{task_id}/frames/{frame_id}")
-def frame_detail(task_id: str, frame_id: int, request: Request) -> dict[str, Any]:
-    db = request.app.state.database
-    with db.read_snapshot() as conn:
-        detail = get_frame_detail(conn, task_id, frame_id)
-    if detail is None:
-        raise HTTPException(status_code=404, detail=f"帧不存在: {frame_id}")
-    return detail
-
-
-@router.get("/{task_id}/frames/{frame_id}/image")
-def frame_image(task_id: str, frame_id: int, request: Request) -> FileResponse:
-    if not _safe_path_component(task_id):
-        raise HTTPException(status_code=404, detail="无效的任务路径")
-
-    db = request.app.state.database
-    config = request.app.state.config
-    with db.read_snapshot() as conn:
-        row = conn.execute(
-            """
-            SELECT file_name, preprocess_status
-            FROM frames
-            WHERE task_id = ? AND frame_id = ?
-            """,
-            (task_id, frame_id),
-        ).fetchone()
-    if row is None or row["preprocess_status"] != "RETAINED":
-        raise HTTPException(status_code=404, detail="保留帧图像不存在")
-
-    file_name = str(row["file_name"])
-    if not _safe_path_component(file_name):
-        raise HTTPException(status_code=404, detail="无效的帧文件名")
-
-    task_dir = (config.frames_dir / task_id).resolve()
-    image_path = task_dir / file_name
-    if image_path.is_symlink() or not image_path.is_file():
-        raise HTTPException(status_code=404, detail="物理帧文件缺失")
-    if os.path.commonpath([str(image_path.resolve()), str(task_dir)]) != str(task_dir):
-        raise HTTPException(status_code=403, detail="非法的帧图像访问")
-    return FileResponse(image_path, media_type="image/jpeg")
 
 
 @router.get("/{task_id}/labels-preview")
