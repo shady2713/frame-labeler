@@ -1198,7 +1198,9 @@ export function mount(container, ctx = {}) {
         return;
       }
       lastSampleData = data;
-      selectedSampleIdx = 0;
+      const sampleFrames = Array.isArray(data?.frames) ? data.frames : [];
+      const firstRetainedIdx = sampleFrames.findIndex((f) => f.preprocess_status === "RETAINED");
+      selectedSampleIdx = firstRetainedIdx >= 0 ? firstRetainedIdx : 0;
       renderSampleResults();
       showToast(`小样试测完成：共 ${data.extracted_count} 帧`, "success");
     } catch (error) {

@@ -257,6 +257,30 @@ const SCOPED_CSS = `
 .pg-table-scroll {
   overflow-x: auto;
 }
+
+.pg-table-scroll .data-table {
+  min-width: 100%;
+}
+
+.pg-table-scroll .data-table th {
+  white-space: nowrap;
+}
+
+.pg-table-scroll .data-table td:first-child,
+.pg-table-scroll .data-table td:nth-child(4),
+.pg-table-scroll .data-table td:nth-child(5) {
+  white-space: nowrap;
+}
+
+.pg-table-scroll .pg-col-nowrap {
+  white-space: nowrap;
+}
+
+.pg-table-scroll .pg-col-wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 9rem;
+}
 `;
 
 function ensureStyles() {
@@ -886,8 +910,8 @@ export function mount(container, ctx = {}) {
         el("tr", {}, [
           el("td", { textContent: item.name || item.target_id }),
           el("td", {}, [pill]),
-          el("td", { textContent: cov }),
-          el("td", { textContent: item.reasons?.length ? item.reasons.join("; ") : "—" }),
+          el("td", { className: "pg-col-nowrap", textContent: cov }),
+          el("td", { className: "pg-col-wrap", textContent: item.reasons?.length ? item.reasons.join("; ") : "—" }),
         ])
       );
     }

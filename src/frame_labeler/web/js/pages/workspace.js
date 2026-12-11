@@ -553,6 +553,24 @@ export function mount(container, ctx = {}) {
           tone: "warn",
           action: "resume",
         });
+      } else if (monitor.status === "PAUSED" && monitor.pause_reason === "SERVER_SHUTDOWN") {
+        bannerSpecs.push({
+          text: "服务优雅停服已将该任务安全置为暂停，可一键继续无损恢复未完成批次。",
+          tone: "warn",
+          action: "resume",
+        });
+      } else if (monitor.status === "PAUSED" && monitor.pause_reason === "SOURCE_IO_ERROR") {
+        bannerSpecs.push({
+          text: "源视频目录出现瞬时 I/O 读取失败，任务已安全暂停且未丢弃该视频，确认存储恢复后可点击“继续”。",
+          tone: "danger",
+          action: "resume",
+        });
+      } else if (monitor.status === "PAUSED" && monitor.pause_reason === "BATCH_WRITE_ERROR") {
+        bannerSpecs.push({
+          text: "批次结果写回数据库连续异常，任务已自动暂停并回收租约，排查后可点击“继续”恢复。",
+          tone: "danger",
+          action: "resume",
+        });
       }
 
       if (

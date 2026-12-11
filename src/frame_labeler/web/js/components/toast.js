@@ -1,5 +1,7 @@
 const TOAST_STYLE_ID = "fl-toast-styles";
 const TOAST_REGION_ID = "fl-toast-region";
+const MAX_VISIBLE_TOASTS = 3;
+const activeToastDismissers = [];
 
 function ensureToastStyles() {
   if (document.getElementById(TOAST_STYLE_ID)) {
@@ -69,10 +71,17 @@ export function showToast(message, type = "info", options = {}) {
     typeof options.durationMs === "number"
       ? options.durationMs
       : normalizedType === "error"
-        ? 6000
-        : 3500;
+        ? 5500
+        : 3200;
 
   const region = getToastRegion();
+  while (activeToastDismissers.length >= MAX_VISIBLE_TOASTS) {
+    const oldest = activeToastDismissers.shift();
+    if (typeof oldest === "function") {
+      oldest();
+    }
+  }
+
   const item = document.createElement("div");
   item.className = "fl-toast";
   item.dataset.type = normalizedType;
@@ -90,6 +99,10 @@ export function showToast(message, type = "info", options = {}) {
       return;
     }
     dismissed = true;
+    const idx = activeToastDismissers.indexOf(dismiss);
+    if (idx >= 0) {
+      activeToastDismissers.splice(idx, 1);
+    }
     if (timerId !== null) {
       window.clearTimeout(timerId);
       timerId = null;
@@ -104,6 +117,7 @@ export function showToast(message, type = "info", options = {}) {
   closeBtn.addEventListener("click", dismiss);
   item.appendChild(closeBtn);
 
+  activeToastDismissers.push(dismiss);
   region.appendChild(item);
 
   if (durationMs > 0) {

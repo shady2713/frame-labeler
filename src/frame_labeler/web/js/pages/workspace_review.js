@@ -740,12 +740,13 @@ export function mount(container, ctx = {}) {
   const batchTableWrap = document.createElement("div");
   batchTableWrap.className = "fl-table-scroll";
   const batchTable = document.createElement("table");
-  batchTable.className = "data-table";
+  batchTable.className = "data-table fl-review-batch-table";
   const batchThead = document.createElement("thead");
   const batchHeadTr = document.createElement("tr");
   for (const col of ["批次 / 切片", "执行节点", "模型 / 解析器", "状态", "耗时", "错误码 / 原始输出摘要"]) {
     const th = document.createElement("th");
     th.textContent = col;
+    th.style.whiteSpace = "nowrap";
     batchHeadTr.appendChild(th);
   }
   batchThead.appendChild(batchHeadTr);

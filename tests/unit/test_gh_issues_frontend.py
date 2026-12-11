@@ -1871,3 +1871,67 @@ def test_issue31_tasks_delete_shows_warning_toast_when_physical_cleanup_fails() 
     assert "Permission denied" in warn_toast["msg"]
     assert ok_toast["type"] == "success"
     assert "CleanupOkTask" in ok_toast["msg"]
+
+
+def test_e2e_round1_fixes_toast_cap_api_validation_detail_and_ui_polish() -> None:
+    """Regression coverage for Round 1 E2E visual/UX findings (BUG-01..BUG-06)."""
+    toast_src = (WEB_ROOT / "js" / "components" / "toast.js").read_text(encoding="utf-8")
+    api_src = (WEB_ROOT / "js" / "api.js").read_text(encoding="utf-8")
+    pg_src = (WEB_ROOT / "js" / "pages" / "playground.js").read_text(encoding="utf-8")
+    tasks_src = (WEB_ROOT / "js" / "pages" / "tasks.js").read_text(encoding="utf-8")
+    ws_src = (WEB_ROOT / "js" / "pages" / "workspace.js").read_text(encoding="utf-8")
+    css_src = (WEB_ROOT / "styles" / "app.css").read_text(encoding="utf-8")
+
+    # BUG-03 & BUG-06 CSS/table polish
+    assert ".pg-table-scroll .pg-col-nowrap" in pg_src
+    assert ".pg-table-scroll .pg-col-wrap" in pg_src
+    assert "minmax(14.5rem, 1fr)" in css_src
+    assert ".fl-review-batch-table" in css_src
+
+    # BUG-04 sample test prefers first RETAINED frame
+    assert 'f.preprocess_status === "RETAINED"' in tasks_src
+
+    # BUG-05 workspace renders resume banners for shutdown/IO/write pause reasons
+    for reason in ("SERVER_SHUTDOWN", "SOURCE_IO_ERROR", "BATCH_WRITE_ERROR"):
+        assert reason in ws_src
+
+    # BUG-01 & BUG-02 runtime Node verification for toast cap and 422 detail extraction
+    val_msg = "Value error, 目标名称不可使用系统导出保留列名: file_name"
+    result = _run_node_test(
+        f"""
+        createMockEnv();
+        const {{ showToast }} = await import(`${{WEB_JS_DIR}}/components/toast.js`);
+        const {{ apiFetch }} = await import(`${{WEB_JS_DIR}}/api.js`);
+
+        // BUG-01: firing 6 toasts keeps at most 3 visible in DOM (oldest evicted)
+        for (let i = 1; i <= 6; i++) {{
+          showToast(`msg-${{i}}`, "success", {{ durationMs: 0 }});
+        }}
+        const region = document.getElementById("fl-toast-region");
+        const visibleTexts = region.children.map((node) => node.textContent);
+
+        // BUG-02: apiFetch surfaces specific 422 VALIDATION_ERROR msg
+        globalThis.fetch = async () => ({{
+          ok: false,
+          status: 422,
+          json: async () => ({{
+            error_code: "VALIDATION_ERROR",
+            message: "请求参数校验失败",
+            detail: [{{ loc: ["body", "name"], msg: {json.dumps(val_msg)} }}],
+          }}),
+        }});
+        let errMessage = "";
+        try {{
+          await apiFetch("/api/targets", {{ method: "POST", body: "{{}}" }});
+        }} catch (err) {{
+          errMessage = err.message;
+        }}
+        console.log(JSON.stringify({{ count: visibleTexts.length, visibleTexts, errMessage }}));
+        """
+    )
+
+    assert toast_src and api_src
+    assert result["count"] == 3
+    assert all(f"msg-{i}" in result["visibleTexts"][idx] for idx, i in enumerate((4, 5, 6)))
+    assert "目标名称不可使用系统导出保留列名: file_name" in result["errMessage"]
+    assert not result["errMessage"].startswith("Value error,")
