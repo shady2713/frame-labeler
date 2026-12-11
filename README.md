@@ -9,6 +9,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| `docs/REQUIREMENTS.md` | 需求规格（唯一权威基线，v1.1） |
-| `docs/TECHNICAL_DESIGN.md` | 详细技术方案（架构、SQLite 9 表 DDL、调度与接口契约） |
-| `docs/FEATURE_LIST.md` | 详细功能单与阶段验收清单 |
+| `docs/REQUIREMENTS.md` | 需求规格（唯一权威基线，v1.2） |
+| `docs/TECHNICAL_DESIGN.md` | 详细技术方案（v1.2 对应设计：架构、SQLite 9 表 DDL、状态机与契约） |
+| `docs/FEATURE_LIST.md` | 详细功能单与阶段验收清单（v1.2） |
+| `docs/IMPLEMENTATION_PLAN.md` | 实施计划、核心数据契约真值表与首批可领取工单（v1.2） |
