@@ -1,0 +1,269 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, "Noto Sans CJK SC", sans-serif;
+  color: #192a26;
+  background: #f3f5f1;
+  --paper: #fff;
+  --line: #d7dfd7;
+  --muted: #506158;
+  --side: #182e28;
+  --side-text: #dcebe3;
+  --accent: #24654e;
+  --danger: #9c3027;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  min-height: 100vh;
+  margin: 0;
+  line-height: 1.55;
+}
+
+.sidebar {
+  padding: 2.75rem 1.25rem;
+  background: var(--side);
+}
+
+.brand {
+  display: block;
+  margin: 0 0 2.75rem 0.85rem;
+  color: #f4fbf7;
+  font-size: 1.27rem;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  text-decoration: none;
+}
+
+nav {
+  display: grid;
+  gap: 0.35rem;
+}
+
+nav a {
+  padding: 0.72rem 0.85rem;
+  border-radius: 0.42rem;
+  color: var(--side-text);
+  text-decoration: none;
+}
+
+nav a:hover {
+  background: #253e35;
+}
+
+nav a[aria-current="page"] {
+  background: #304b3f;
+  color: #fff;
+  font-weight: 650;
+}
+
+.main {
+  width: min(100%, 75rem);
+  padding: 3.25rem clamp(1.25rem, 5vw, 4.75rem);
+}
+
+.page-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  margin-bottom: 1.8rem;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(1.65rem, 4vw, 2.35rem);
+  line-height: 1.25;
+  letter-spacing: -0.035em;
+}
+
+h2 {
+  font-size: 1.15rem;
+}
+
+.connection {
+  color: var(--muted);
+  font-size: 0.88rem;
+  font-weight: 650;
+}
+
+.connection[data-status="running"] {
+  color: var(--accent);
+}
+
+.connection[data-status="offline"] {
+  color: var(--danger);
+}
+
+.alerts {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.alerts:has(.notice:not([hidden])) {
+  margin-bottom: 1rem;
+}
+
+.notice {
+  padding: 0.8rem 1rem;
+  border: 1px solid #e2cea4;
+  border-radius: 0.5rem;
+  background: #fff8e9;
+  color: #613e12;
+  overflow-wrap: anywhere;
+}
+
+.panel {
+  padding: 1.45rem clamp(1rem, 4vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: var(--paper);
+}
+
+.empty-panel {
+  color: var(--muted);
+}
+
+.system-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 1.15rem 0 0;
+}
+
+.system-details div {
+  min-width: 0;
+  padding: 1rem 1rem 1rem 0;
+  border-top: 1px solid var(--line);
+}
+
+dt {
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+dd {
+  margin: 0.22rem 0 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.panel-footer,
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+}
+
+.panel-footer {
+  padding-top: 1.15rem;
+  border-top: 1px solid var(--line);
+}
+
+.panel-footer p {
+  flex: 1;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+button {
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: 0.42rem;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+button:hover:enabled {
+  background: #edf1ec;
+}
+
+.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.danger:hover:enabled {
+  background: #fbedea;
+}
+
+button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
+dialog {
+  width: min(29rem, calc(100% - 2rem));
+  padding: 1.45rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  color: inherit;
+  background: var(--paper);
+}
+
+dialog::backdrop {
+  background: rgb(16 35 28 / 48%);
+}
+
+dialog p {
+  margin: 0.7rem 0 1.5rem;
+  color: var(--muted);
+}
+
+@media (max-width: 760px) {
+  body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: max-content 1fr;
+  }
+
+  .sidebar {
+    padding: 1.15rem 1.25rem;
+  }
+
+  .brand {
+    margin: 0 0 0.65rem;
+  }
+
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  nav a {
+    padding: 0.45rem 0.65rem;
+  }
+
+  .main {
+    padding-block: 1.55rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .system-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
