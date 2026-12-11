@@ -66,8 +66,13 @@ nav a[aria-current="page"] {
 }
 
 .main {
-  width: min(100%, 75rem);
+  width: min(100%, 82rem);
   padding: 3.25rem clamp(1.25rem, 5vw, 4.75rem);
+}
+
+.page-slot {
+  display: grid;
+  gap: 1.25rem;
 }
 
 .page-heading {
@@ -223,7 +228,9 @@ button:disabled {
 
 a:focus-visible,
 button:focus-visible,
-select:focus-visible {
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 3px;
 }

@@ -4,15 +4,22 @@ import {
   formatTargetLabel,
   renderBboxViewer,
 } from "./components/bbox_viewer.js";
+import { confirmDialog, showToast } from "./components/toast.js";
+import { mount as mountPlayground } from "./pages/playground.js";
+import { mount as mountSettings } from "./pages/settings.js";
+import { mount as mountTargets } from "./pages/targets.js";
 
 const byId = (id) => document.getElementById(id);
 const navLinks = [...document.querySelectorAll("nav a")];
 const pageTitle = byId("page-title");
 const connection = byId("connection");
-const shutdownButton = byId("shutdown-button");
-const shutdownDialog = byId("shutdown-dialog");
-const shutdownStatus = byId("shutdown-status");
 const diskFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+
+const settingsPanel = byId("settings-panel");
+const targetsPanel = byId("targets-panel");
+const playgroundPanel = byId("playground-panel");
+const workspacePanel = byId("workspace-panel");
+const placeholderPanel = byId("placeholder-panel");
 
 const wsTaskSelect = byId("ws-task-select");
 const wsRefreshButton = byId("ws-refresh-button");
@@ -26,14 +33,24 @@ const wsFrameList = byId("ws-frame-list");
 const wsBboxContainer = byId("ws-bbox-container");
 const wsTargetTbody = byId("ws-target-tbody");
 
-let shutdownPending = false;
-let shutdownAccepted = false;
-let serviceRunning = false;
+let shutdownObserved = false;
 let servicePid = null;
+
+let settingsController = null;
+let targetsController = null;
+let playgroundController = null;
 
 let selectedTaskId = null;
 let selectedFrameId = null;
 let currentFrameDetail = null;
+
+const toastBridge = { showToast, confirmDialog };
+const pageContext = {
+  apiFetch,
+  showToast,
+  confirmDialog,
+  toast: toastBridge,
+};
 
 function renderPage() {
   const selectedLink = navLinks.find((link) => link.hash === window.location.hash) ?? navLinks[0];
@@ -47,12 +64,38 @@ function renderPage() {
   const title = selectedLink.textContent;
   pageTitle.textContent = title;
   document.title = `${title} · frame-labeler`;
-  const showSettings = selectedLink.hash === "#settings";
-  const showWorkspace = selectedLink.hash === "#workspace";
-  byId("settings-panel").hidden = !showSettings;
-  byId("workspace-panel").hidden = !showWorkspace;
-  byId("placeholder-panel").hidden = showSettings || showWorkspace;
-  if (showWorkspace) {
+
+  const hash = selectedLink.hash;
+  const showSettings = hash === "#settings";
+  const showTargets = hash === "#targets";
+  const showPlayground = hash === "#playground";
+  const showWorkspace = hash === "#workspace";
+
+  settingsPanel.hidden = !showSettings;
+  targetsPanel.hidden = !showTargets;
+  playgroundPanel.hidden = !showPlayground;
+  workspacePanel.hidden = !showWorkspace;
+  placeholderPanel.hidden = showSettings || showTargets || showPlayground || showWorkspace;
+
+  if (showSettings) {
+    if (!settingsController) {
+      settingsController = mountSettings(settingsPanel, pageContext);
+    } else {
+      settingsController.refresh();
+    }
+  } else if (showTargets) {
+    if (!targetsController) {
+      targetsController = mountTargets(targetsPanel, pageContext);
+    } else {
+      targetsController.refresh();
+    }
+  } else if (showPlayground) {
+    if (!playgroundController) {
+      playgroundController = mountPlayground(playgroundPanel, pageContext);
+    } else {
+      playgroundController.refresh();
+    }
+  } else if (showWorkspace) {
     loadWorkspaceTasks();
   }
 }
@@ -66,22 +109,15 @@ function renderNotice(id, message) {
 function setConnection(status, label) {
   connection.dataset.status = status;
   connection.textContent = label;
-  serviceRunning = status === "running";
-  shutdownButton.disabled = !serviceRunning || shutdownPending || shutdownAccepted;
 }
 
 function renderStatus(status) {
   if (servicePid !== null && servicePid !== status.pid) {
-    shutdownAccepted = false;
-    shutdownStatus.textContent = "";
+    shutdownObserved = false;
   }
   servicePid = status.pid;
-  const host = status.host.includes(":") ? `[${status.host}]` : status.host;
-  byId("binding").textContent = `${host}:${status.port}`;
-  byId("disk-space").textContent = `${diskFormat.format(status.disk_free_gb)} GB`;
-  byId("data-dir").textContent = status.data_dir;
-  byId("active-task").textContent = status.active_task?.name ?? "无";
-  if (shutdownAccepted || status.status === "shutting_down") {
+  if (status.status === "shutting_down") {
+    shutdownObserved = true;
     setConnection("stopping", "正在停止");
   } else {
     setConnection("running", "运行中");
@@ -114,7 +150,7 @@ async function pollStatus() {
   try {
     renderStatus(await apiFetch("/api/system/status", { signal: AbortSignal.timeout(4500) }));
   } catch {
-    setConnection("offline", shutdownAccepted ? "服务已停止" : "服务连接中断");
+    setConnection("offline", shutdownObserved ? "服务已停止" : "服务连接中断");
   }
   window.setTimeout(pollStatus, 3000);
 }
@@ -383,34 +419,6 @@ wsShowFiltered.addEventListener("change", () => {
     renderBboxViewer(wsBboxContainer, currentFrameDetail, {
       showFiltered: wsShowFiltered.checked,
     });
-  }
-});
-
-shutdownButton.addEventListener("click", () => {
-  shutdownDialog.returnValue = "cancel";
-  shutdownDialog.showModal();
-});
-
-shutdownDialog.addEventListener("close", async () => {
-  if (shutdownDialog.returnValue !== "confirm" || !serviceRunning || shutdownPending) {
-    return;
-  }
-  shutdownPending = true;
-  shutdownButton.disabled = true;
-  shutdownStatus.textContent = "正在提交停服请求";
-  try {
-    await apiFetch("/api/system/shutdown", {
-      method: "POST",
-      signal: AbortSignal.timeout(15000),
-    });
-    shutdownAccepted = true;
-    shutdownStatus.textContent = "停服请求已受理";
-    setConnection("stopping", "正在停止");
-  } catch (error) {
-    shutdownStatus.textContent = error.message;
-  } finally {
-    shutdownPending = false;
-    shutdownButton.disabled = !serviceRunning || shutdownAccepted;
   }
 });
 

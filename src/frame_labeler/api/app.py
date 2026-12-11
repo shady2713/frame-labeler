@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
 from threading import Lock
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -13,14 +14,21 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
 from frame_labeler import SERVICE_NAME, __version__
+from frame_labeler.api.routes.endpoints import router as endpoints_router
+from frame_labeler.api.routes.playground import router as playground_router
+from frame_labeler.api.routes.settings import router as settings_router
 from frame_labeler.api.routes.system import is_disk_full, router
+from frame_labeler.api.routes.targets import router as targets_router
 from frame_labeler.api.routes.tasks import router as tasks_router
 from frame_labeler.config import Config
 from frame_labeler.db.connection import Database
 from frame_labeler.db.migrations import migrate
+from frame_labeler.inference.limiter import EndpointLimiterPool
+from frame_labeler.playground.service import PlaygroundService
 from frame_labeler.scheduler.engine import TaskEngine
 from frame_labeler.scheduler.recovery import recover_startup
 from frame_labeler.security.csrf import CSRFMiddleware
+from frame_labeler.security.secrets import SecretScrubFilter, SecretStore
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 logger = logging.getLogger(__name__)
@@ -45,21 +53,83 @@ def create_app(
     async def lifespan(app: FastAPI):
         config.prepare_directories()
         database = Database(config.database_path)
-        task_engine = TaskEngine(
-            config,
-            database,
-            on_enospc=lambda: setattr(app.state, "enospc", True),
-        )
+        task_engine: TaskEngine | None = None
+        playground_service: PlaygroundService | None = None
+        scrub_filter: SecretScrubFilter | None = None
+        attached_filter_targets: list[logging.Filterer] = []
         try:
             migrate(database)
             recover_startup(config, database)
+
+            existing_store = getattr(app.state, "secret_store", None)
+            secret_store = (
+                existing_store
+                if existing_store is not None
+                else SecretStore(config.data_dir / "secrets.json")
+            )
+            scrub_filter = SecretScrubFilter(secret_store)
+            seen_targets: set[int] = set()
+            for candidate_logger in (
+                logging.getLogger(),
+                logging.getLogger("frame_labeler"),
+                logging.getLogger("uvicorn"),
+                logging.getLogger("uvicorn.error"),
+                logging.getLogger("uvicorn.access"),
+            ):
+                if id(candidate_logger) not in seen_targets:
+                    seen_targets.add(id(candidate_logger))
+                    candidate_logger.addFilter(scrub_filter)
+                    attached_filter_targets.append(candidate_logger)
+                for handler in list(candidate_logger.handlers):
+                    if id(handler) not in seen_targets:
+                        seen_targets.add(id(handler))
+                        handler.addFilter(scrub_filter)
+                        attached_filter_targets.append(handler)
+
+            existing_limiter = getattr(app.state, "limiter_pool", None)
+            limiter_pool = (
+                existing_limiter if existing_limiter is not None else EndpointLimiterPool()
+            )
+
+            def _resolve_task_api_key(endpoint: dict[str, Any]) -> str | None:
+                return secret_store.get_bound_api_key(
+                    str(endpoint["endpoint_id"]),
+                    str(endpoint["base_url"]),
+                    int(endpoint.get("config_version", 1)),
+                )
+
+            task_engine = TaskEngine(
+                config,
+                database,
+                on_enospc=lambda: setattr(app.state, "enospc", True),
+                limiter_pool=limiter_pool,
+                api_key_provider=_resolve_task_api_key,
+            )
+
+            playground_service = PlaygroundService(
+                config,
+                database,
+                limiter=limiter_pool,
+                api_key_resolver=secret_store.get_bound_api_key,
+            )
+            playground_service.start_cleanup_loop()
+
             app.state.database = database
+            app.state.secret_store = secret_store
+            app.state.limiter_pool = limiter_pool
             app.state.task_engine = task_engine
+            app.state.playground_service = playground_service
             app.state.enospc = False
             app.state.shutdown_requested = False
             yield
         finally:
-            await task_engine.shutdown()
+            if playground_service is not None:
+                await playground_service.aclose()
+            if task_engine is not None:
+                await task_engine.shutdown()
+            if scrub_filter is not None:
+                for target in attached_filter_targets:
+                    target.removeFilter(scrub_filter)
             database.close()
 
     app = FastAPI(title=SERVICE_NAME, version=__version__, lifespan=lifespan)
@@ -97,6 +167,10 @@ def create_app(
         return error_response(500, "INTERNAL_SERVER_ERROR", "服务处理请求失败")
 
     app.include_router(router)
+    app.include_router(settings_router)
+    app.include_router(endpoints_router)
+    app.include_router(targets_router)
+    app.include_router(playground_router)
     app.include_router(tasks_router)
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app

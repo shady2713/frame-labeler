@@ -21,6 +21,7 @@ from frame_labeler.inference.guardrails import (
     build_tile_regions,
     evaluate_detection_batch,
 )
+from frame_labeler.inference.limiter import EndpointLimiterPool, TrafficClass
 from frame_labeler.inference.openai_client import (
     OpenAIVisionClient,
     prepare_tile_image_url,
@@ -45,6 +46,7 @@ from frame_labeler.media.video_probe import (
 from frame_labeler.scheduler.dispatcher import BatchDispatcher, BatchLease
 from frame_labeler.scheduler.state_machine import TaskConflictError, TaskStateMachine
 from frame_labeler.security.paths import PathAccessDenied, validate_video_file
+from frame_labeler.security.secrets import SecretStore
 
 logger = logging.getLogger(__name__)
 MAX_FAILED_FRAMES_PER_VIDEO = 3
@@ -64,30 +66,13 @@ def _clear_tmp_dir(tmp_dir: Path) -> None:
 
 
 def _read_bound_api_key(config: Config, endpoint: dict[str, Any]) -> str | None:
-    """Optional safe reader for secrets.json when present; returns None if no key configured."""
-    secrets_path = config.data_dir / "secrets.json"
-    if not secrets_path.is_file():
-        return None
-    try:
-        data = json.loads(secrets_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    endpoints_map = data.get("endpoints") if isinstance(data, dict) else None
-    if not isinstance(endpoints_map, dict):
-        return None
-    record = endpoints_map.get(str(endpoint["endpoint_id"]))
-    if not isinstance(record, dict):
-        return None
-    api_key = record.get("api_key")
-    if not api_key:
-        return None
-    bound_url = str(record.get("bound_base_url") or "").rstrip("/")
-    target_url = str(endpoint["base_url"]).rstrip("/")
-    if bound_url != target_url or int(record.get("config_version", -1)) != int(
-        endpoint.get("config_version", 1)
-    ):
-        raise RuntimeError("端点凭据与当前 base_url 或 config_version 不匹配（fail-closed）")
-    return str(api_key)
+    """Fail-closed bound reader for secrets.json when present; returns None if no key configured."""
+    store = SecretStore(config.data_dir / "secrets.json")
+    return store.get_bound_api_key(
+        str(endpoint["endpoint_id"]),
+        str(endpoint["base_url"]),
+        int(endpoint.get("config_version", 1)),
+    )
 
 
 class TaskEngine:
@@ -102,6 +87,7 @@ class TaskEngine:
         dispatcher: BatchDispatcher | None = None,
         on_enospc: Callable[[], None] | None = None,
         api_key_provider: Callable[[dict[str, Any]], str | None] | None = None,
+        limiter_pool: EndpointLimiterPool | None = None,
         ffmpeg_concurrency: int = 2,
     ) -> None:
         self.config = config
@@ -114,6 +100,7 @@ class TaskEngine:
         self._api_key_provider = api_key_provider or (
             lambda endpoint: _read_bound_api_key(self.config, endpoint)
         )
+        self.limiter_pool = limiter_pool
         self._ffmpeg_sem = asyncio.Semaphore(max(1, ffmpeg_concurrency))
         self._runner_task: asyncio.Task[None] | None = None
         self._active_task_id: str | None = None
@@ -747,7 +734,16 @@ class TaskEngine:
             finally:
                 self.dispatcher.release_lease_tracking(lease)
 
+        active_limiter_eids: list[str] = []
         try:
+            if self.limiter_pool is not None:
+                for eid in endpoint_ids:
+                    ep = endpoint_by_id[eid]
+                    max_conc = max(1, int(ep.get("max_concurrency", 4)))
+                    self.limiter_pool.set_limit(eid, max_conc)
+                    self.limiter_pool.set_main_task_active(True, endpoint_id=eid)
+                    active_limiter_eids.append(eid)
+
             while self._is_epoch_active(task_id, run_epoch, ("RUNNING",)):
                 if self._pause_for_low_disk_if_needed(task_id, run_epoch):
                     return
@@ -815,6 +811,9 @@ class TaskEngine:
                 for task in list(in_flight):
                     task.cancel()
                 await asyncio.gather(*in_flight, return_exceptions=True)
+            if self.limiter_pool is not None:
+                for eid in active_limiter_eids:
+                    self.limiter_pool.set_main_task_active(False, endpoint_id=eid)
 
     async def _execute_single_lease(
         self,
@@ -893,14 +892,27 @@ class TaskEngine:
             coord_space=guardrail_config.coord_space,
         )
 
-        call_result = await self.openai_client.call_vision(
-            base_url=str(endpoint["base_url"]),
-            model=str(endpoint["model"]),
-            image_url=image_url,
-            prompt=prompt,
-            timeout_sec=timeout_sec,
-            api_key=api_key,
-        )
+        endpoint_id = str(endpoint["endpoint_id"])
+        max_conc = max(1, int(endpoint.get("max_concurrency", 4)))
+        if self.limiter_pool is not None:
+            async with self.limiter_pool.acquire(endpoint_id, max_conc, TrafficClass.MAIN_TASK):
+                call_result = await self.openai_client.call_vision(
+                    base_url=str(endpoint["base_url"]),
+                    model=str(endpoint["model"]),
+                    image_url=image_url,
+                    prompt=prompt,
+                    timeout_sec=timeout_sec,
+                    api_key=api_key,
+                )
+        else:
+            call_result = await self.openai_client.call_vision(
+                base_url=str(endpoint["base_url"]),
+                model=str(endpoint["model"]),
+                image_url=image_url,
+                prompt=prompt,
+                timeout_sec=timeout_sec,
+                api_key=api_key,
+            )
 
         if not call_result.ok:
             err_code = call_result.error_code or "REQUEST_ERROR"
