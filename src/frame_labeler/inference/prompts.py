@@ -6,6 +6,10 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from frame_labeler.inference.parsers import default_profile_for_mode, get_parser
+
+_VALID_COORD_SPACES = frozenset({"normalized", "pixels"})
+
 
 def _format_target_lines(targets: Sequence[Mapping[str, Any]]) -> tuple[list[str], str]:
     names = [str(target["name"]) for target in targets]
@@ -26,6 +30,10 @@ def build_detection_prompt(
     coord_space: str = "normalized",
 ) -> str:
     """Build a deterministic detection prompt for a target batch."""
+    parser = get_parser(parser_profile, mode="DETECTION")
+    if coord_space not in _VALID_COORD_SPACES:
+        raise ValueError(f"不支持的坐标空间: {coord_space}")
+
     names, hint_block = _format_target_lines(targets)
     target_list = json.dumps(names, ensure_ascii=False)
     units = "normalized to 0-1000" if coord_space == "normalized" else "in sent-image pixels"
@@ -35,7 +43,7 @@ def build_detection_prompt(
         "Use the exact target names and [x1, y1, x2, y2] top-left, "
         f"bottom-right coordinates {units}. "
     )
-    if parser_profile == "wevisone_token":
+    if parser.profile == "wevisone_token":
         return base + (
             "Return only <|object_ref_start|>{target}<|object_ref_end|>"
             "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|> records, "
@@ -54,7 +62,7 @@ def build_classification_prompt(targets: Sequence[Mapping[str, Any]]) -> str:
     return (
         f"Targets: {target_list}{hint_block}\n"
         "Return only one JSON object mapping every listed target name to true or false, "
-        "using the exact target names with no omissions."
+        "using the exact target names with no omissions or extra keys."
     )
 
 
@@ -62,13 +70,18 @@ def build_batch_prompt(
     targets: Sequence[Mapping[str, Any]],
     *,
     mode: str,
-    parser_profile: str = "json_bbox",
+    parser_profile: str | None = None,
     coord_space: str = "normalized",
 ) -> str:
-    if mode == "CLASSIFICATION" or parser_profile == "json_cls":
+    """Build a batch prompt after validating mode and parser_profile compatibility."""
+    resolved_profile = (
+        default_profile_for_mode(mode) if parser_profile is None else parser_profile
+    )
+    parser = get_parser(resolved_profile, mode=mode)
+    if parser.mode == "CLASSIFICATION":
         return build_classification_prompt(targets)
     return build_detection_prompt(
-        targets, parser_profile=parser_profile, coord_space=coord_space
+        targets, parser_profile=parser.profile, coord_space=coord_space
     )
 
 
