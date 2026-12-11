@@ -725,6 +725,9 @@ export function mount(container, ctx = {}) {
         `导出成功：共导出 ${created.frame_count ?? 0} 帧（${EXPORT_MODE_LABELS[created.mode] || created.mode}）`,
         "success"
       );
+      if (currentTaskId !== taskId) {
+        return;
+      }
       selectedExport = created;
       historyItems = [
         created,

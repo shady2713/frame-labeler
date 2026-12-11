@@ -739,12 +739,12 @@ def build_export_plan_from_snapshot(
 def _handle_rmtree_error(func: Any, path: str, exc_info: Any) -> None:
     try:
         parent = os.path.dirname(path)
-        if parent and os.path.isdir(parent):
+        if parent and os.path.isdir(parent) and not os.path.islink(parent):
             os.chmod(parent, 0o755)
         if os.path.isdir(path) and not os.path.islink(path):
             os.chmod(path, 0o755)
-        elif os.path.exists(path) and not os.path.islink(path):
-            os.chmod(path, 0o644)
+        # Never chmod regular files: images/ holds hardlinks to immutable 0o444 source frames,
+        # and unlinking on Linux only requires write/exec permission on the parent directory.
         func(path)
     except OSError:
         pass

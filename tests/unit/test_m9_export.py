@@ -1974,3 +1974,45 @@ async def test_m9_low_disk_507_csrf_403_integrity_and_empty_strict_pack(
     # Verify ExportIntegrityError class directly
     assert issubclass(ExportIntegrityError, ValueError)
     db.close()
+
+
+def test_c14_staging_cleanup_preserves_0444_hardlinked_source_frame(tmp_path: Path) -> None:
+    """Cleanup of a 0o555 staging tree must never chmod hardlinked 0o444 source frames."""
+    from frame_labeler.export.planner import _cleanup_staging_dir
+
+    config = Config(data_dir=tmp_path / "data")
+    config.prepare_directories()
+
+    fname = frame_file_name(SHA_TRAIN, 1, 0)
+    source_frame = _create_immutable_jpeg(config.frames_dir / "task_perm" / fname)
+    assert stat.S_IMODE(source_frame.stat().st_mode) == 0o444
+
+    staging = config.exports_dir / ".staging-export-perm-test"
+    images_dir = staging / "images"
+    yolo_train_dir = staging / "yolo" / "images" / "train"
+    images_dir.mkdir(parents=True)
+    yolo_train_dir.mkdir(parents=True)
+
+    linked_img = images_dir / fname
+    linked_yolo = yolo_train_dir / fname
+    os.link(source_frame, linked_img)
+    os.link(source_frame, linked_yolo)
+    meta_file = staging / "labels.csv"
+    meta_file.write_text("file_name\n", encoding="utf-8")
+    os.chmod(meta_file, 0o444)
+
+    assert source_frame.stat().st_nlink == 3
+
+    # Force 0o555 on staging directories so shutil.rmtree MUST invoke _handle_rmtree_error
+    os.chmod(images_dir, 0o555)
+    os.chmod(yolo_train_dir, 0o555)
+    os.chmod(staging / "yolo" / "images", 0o555)
+    os.chmod(staging / "yolo", 0o555)
+    os.chmod(staging, 0o555)
+
+    _cleanup_staging_dir(staging)
+
+    assert not staging.exists()
+    assert source_frame.is_file()
+    assert stat.S_IMODE(source_frame.stat().st_mode) == 0o444
+    assert source_frame.stat().st_nlink == 1
