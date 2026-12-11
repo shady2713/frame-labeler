@@ -499,11 +499,12 @@ def list_review_frames(
                 continue
 
             active_statuses = active_batch_statuses_by_frame.get(fid, [])
-            if review_ready_only and not _is_frame_review_ready(
+            review_ready = _is_frame_review_ready(
                 inference_status=inf_status,
                 active_batch_statuses=active_statuses,
                 expected_batches=expected_batches,
-            ):
+            )
+            if review_ready_only and not review_ready:
                 continue
 
             frame_ep_ids = sorted(active_endpoints_by_frame.get(fid, set()))
@@ -566,6 +567,7 @@ def list_review_frames(
                     "result_rev": result_rev,
                     "reviewed_rev": reviewed_rev,
                     "re_review": re_review,
+                    "review_ready": review_ready,
                     "endpoint_ids": frame_ep_ids,
                 }
             )
@@ -603,6 +605,7 @@ def list_review_frames(
                 "reviewed_revision": rec["reviewed_rev"],
                 "reviewed_at": row["reviewed_at"],
                 "needs_re_review": rec["re_review"],
+                "review_ready": rec["review_ready"],
                 "has_partial_coverage": rec["is_incomplete"],
                 "coverage_status": "INCOMPLETE" if rec["is_incomplete"] else "COMPLETE",
                 "hit_target_count": rec["hit_cnt"],
@@ -674,15 +677,15 @@ def _toggle_frames_deleted(
         placeholders = ",".join("?" for _ in frame_ids)
         existing_rows = conn.execute(
             f"""
-            SELECT frame_id
+            SELECT frame_id, deleted_by_user
             FROM frames
             WHERE task_id = ? AND frame_id IN ({placeholders})
             ORDER BY frame_id ASC
             """,
             (task_id, *frame_ids),
         ).fetchall()
-        found_ids = {int(r["frame_id"]) for r in existing_rows}
-        missing = [fid for fid in frame_ids if fid not in found_ids]
+        found_by_id = {int(r["frame_id"]): int(r["deleted_by_user"]) for r in existing_rows}
+        missing = [fid for fid in frame_ids if fid not in found_by_id]
         if missing:
             raise HTTPException(
                 status_code=404,
@@ -690,23 +693,30 @@ def _toggle_frames_deleted(
             )
 
         deleted_val = 1 if deleted else 0
-        deleted_at_val = now if deleted else None
-        cursor = conn.execute(
-            f"""
-            UPDATE frames
-            SET deleted_by_user = ?,
-                deleted_at = ?,
-                updated_at = ?
-            WHERE task_id = ? AND frame_id IN ({placeholders})
-            """,
-            (deleted_val, deleted_at_val, now, task_id, *frame_ids),
-        )
-        updated_count = int(cursor.rowcount)
+        changed_ids = [fid for fid in frame_ids if found_by_id[fid] != deleted_val]
+        if changed_ids:
+            changed_placeholders = ",".join("?" for _ in changed_ids)
+            deleted_at_val = now if deleted else None
+            cursor = conn.execute(
+                f"""
+                UPDATE frames
+                SET deleted_by_user = ?,
+                    deleted_at = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                  AND frame_id IN ({changed_placeholders})
+                  AND deleted_by_user != ?
+                """,
+                (deleted_val, deleted_at_val, now, task_id, *changed_ids, deleted_val),
+            )
+            updated_count = int(cursor.rowcount)
+        else:
+            updated_count = 0
 
     return {
         "task_id": task_id,
         "updated_count": updated_count,
-        "frame_ids": frame_ids,
+        "frame_ids": changed_ids,
         "deleted_by_user": deleted,
     }
 
@@ -811,6 +821,13 @@ def get_review_frame_detail(
         int(row["reviewed_revision"]) if row["reviewed_revision"] is not None else None
     )
     inf_status = str(row["inference_status"])
+    tile_mode = str(snapshot.get("tile_mode", "FULL"))
+    expected_batches = TILE_COUNTS.get(tile_mode, 1) * len(snapshot.get("batch_plan") or [])
+    review_ready = _is_frame_review_ready(
+        inference_status=inf_status,
+        active_batch_statuses=[str(b["status"]) for b in batch_rows],
+        expected_batches=expected_batches,
+    )
     is_incomplete = _is_frame_incomplete(
         db_has_partial_coverage=row["has_partial_coverage"],
         computed_partial=computed_partial,
@@ -838,6 +855,7 @@ def get_review_frame_detail(
         "reviewed_revision": reviewed_rev,
         "reviewed_at": row["reviewed_at"],
         "needs_re_review": _needs_re_review(reviewed_rev, result_rev),
+        "review_ready": review_ready,
         "has_partial_coverage": is_incomplete,
         "coverage_status": "INCOMPLETE" if is_incomplete else "COMPLETE",
         "hit_target_count": hit_cnt,
@@ -907,14 +925,73 @@ def mark_frame_reviewed(
     with db.write_tx() as conn:
         row = conn.execute(
             """
-            SELECT frame_id, result_revision, reviewed_revision, deleted_by_user
-            FROM frames
-            WHERE task_id = ? AND frame_id = ?
+            SELECT f.frame_id, f.result_revision, f.reviewed_revision, f.deleted_by_user,
+                   f.inference_status, f.preprocess_status, t.snapshot_json
+            FROM frames f
+            JOIN tasks t ON t.task_id = f.task_id
+            WHERE f.task_id = ? AND f.frame_id = ?
             """,
             (task_id, frame_id),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"帧不存在: {frame_id}")
+
+        current_revision = int(row["result_revision"])
+        if current_revision != expected_revision:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error_code": "CONFLICT",
+                    "message": (
+                        f"该帧结果已更新至修订 v{current_revision}"
+                        f"（页面所见为 v{expected_revision}），请刷新后再确认复核。"
+                    ),
+                    "detail": {
+                        "frame_id": frame_id,
+                        "expected_revision": expected_revision,
+                        "current_revision": current_revision,
+                    },
+                },
+            )
+
+        snapshot = json.loads(row["snapshot_json"]) if row["snapshot_json"] else {}
+        tile_mode = str(snapshot.get("tile_mode", "FULL"))
+        expected_batches = TILE_COUNTS.get(tile_mode, 1) * len(snapshot.get("batch_plan") or [])
+        active_batch_statuses = [
+            str(b["status"])
+            for b in conn.execute(
+                """
+                SELECT status
+                FROM frame_batches
+                WHERE task_id = ? AND frame_id = ? AND is_active = 1
+                """,
+                (task_id, frame_id),
+            ).fetchall()
+        ]
+        review_ready = str(row["preprocess_status"]) == "RETAINED" and _is_frame_review_ready(
+            inference_status=str(row["inference_status"]),
+            active_batch_statuses=active_batch_statuses,
+            expected_batches=expected_batches,
+        )
+        if not review_ready:
+            pending_or_running = sum(
+                1 for status in active_batch_statuses if status not in TERMINAL_BATCH_STATUSES
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error_code": "CONFLICT",
+                    "message": "该帧仍有未完成的推理批次，待全部计划批次进入终态后才可确认复核",
+                    "detail": {
+                        "frame_id": frame_id,
+                        "expected_revision": expected_revision,
+                        "current_revision": current_revision,
+                        "review_ready": False,
+                        "inference_status": str(row["inference_status"]),
+                        "pending_or_running_batches": pending_or_running,
+                    },
+                },
+            )
 
         cursor = conn.execute(
             """
@@ -927,7 +1004,6 @@ def mark_frame_reviewed(
             (now, now, task_id, frame_id, expected_revision),
         )
         if cursor.rowcount == 0:
-            current_revision = int(row["result_revision"])
             return JSONResponse(
                 status_code=409,
                 content={

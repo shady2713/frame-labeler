@@ -28,6 +28,21 @@ from frame_labeler.export.writers import (
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"})
 
 
+def _yaml_quote(value: str) -> str:
+    """Encode a single-line YAML double-quoted scalar escaping Unicode line separators."""
+    return (
+        json_compact(value)
+        .replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _split_lines_lf(text: str) -> list[str]:
+    """Split text on standard CR/LF line breaks only (never Unicode U+0085/U+2028/U+2029)."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
 def yolo_image_path(file_name: str, split: str) -> PurePosixPath:
     """CVAT Ultralytics YOLO 1.0 expects images/<subset>/ even when split_mode is NONE."""
     return PurePosixPath("images", "train" if split == "all" else split, file_name)
@@ -89,7 +104,7 @@ def write_yolo(yolo_dir: Path, plan: ExportPlan, images_dir: Path) -> None:
     yaml_lines.append(f"nc: {len(class_ids)}")
     yaml_lines.append("names:" if class_ids else "names: {}")
     yaml_lines.extend(
-        f"  {index}: {json_compact(target.name)}"
+        f"  {index}: {_yaml_quote(target.name)}"
         for index, target in enumerate(plan.targets)
     )
     write_text_fsync(yolo_dir / "data.yaml", "\n".join(yaml_lines) + "\n")
@@ -132,7 +147,7 @@ def _read_yolo_yaml(text: str) -> tuple[dict[str, str], dict[int, str]]:
     names: dict[int, str] = {}
     reading_names = False
 
-    for line in text.splitlines():
+    for line in _split_lines_lf(text):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         line = re.sub(
@@ -207,7 +222,7 @@ def _parse_yolo_boxes(
 ) -> list[tuple[int, XYWH]]:
     boxes: list[tuple[int, XYWH]] = []
     width, height = size
-    for row in text.splitlines():
+    for row in _split_lines_lf(text):
         if not row.strip():
             continue
         parts = row.split()
@@ -325,7 +340,7 @@ def _read_yolo_tree(
         manifests.add(reference)
         paths = [
             root / _safe_posix_path(line.strip())
-            for line in read_text(reference).splitlines()
+            for line in _split_lines_lf(read_text(reference))
             if line.strip()
         ]
         require_contract(

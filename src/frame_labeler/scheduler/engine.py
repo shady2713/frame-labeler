@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import hashlib
 import inspect
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote, quote_plus
 
 from PIL import Image
@@ -78,6 +82,7 @@ from frame_labeler.scheduler.batching import (
 from frame_labeler.scheduler.dispatcher import BatchDispatcher, BatchLease
 from frame_labeler.scheduler.state_machine import (
     InvalidTaskConfigError,
+    ServiceShuttingDownError,
     TaskConflictError,
     TaskStateMachine,
 )
@@ -91,6 +96,367 @@ from frame_labeler.security.secrets import SecretStore
 logger = logging.getLogger(__name__)
 MAX_FAILED_FRAMES_PER_VIDEO = 3
 DEFAULT_DISK_CHECK_INTERVAL_SEC = 10.0
+DEFAULT_SOURCE_IO_RETRY_DELAYS: tuple[float, ...] = (0.15, 0.3)
+
+_T = TypeVar("_T")
+_ORIG_VERIFY_SOURCE_AND_SNAPSHOT = getattr(video_probe, "verify_source_and_snapshot", None)
+_ORIG_VERIFY_SOURCE_UNCHANGED = verify_source_unchanged
+_ORIG_TAKE_STAT_SNAPSHOT = take_stat_snapshot
+_ORIG_VERIFY_POST_EXTRACT_STAT = verify_post_extract_stat
+
+
+@dataclass(frozen=True)
+class _SourceCheckOutcome:
+    status: str  # "UNCHANGED", "CHANGED", or "IO_ERROR"
+    snapshot: Any = None
+    error: str | None = None
+
+
+def _is_confirmed_missing_oserror(exc: OSError) -> bool:
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return True
+    return exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
+def _fallback_lstat_regular_snapshot(path: Path) -> Any | None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return video_probe.FileStatSnapshot(
+        file_dev=st.st_dev,
+        file_ino=st.st_ino,
+        file_size_bytes=st.st_size,
+        mtime_ns=st.st_mtime_ns,
+    )
+
+
+def _fallback_open_regular_nofollow(path: Path) -> Any:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(path), flags)
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _fallback_sample_sha256_from_handle(handle: Any, file_size: int) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(str(file_size).encode("ascii"))
+    hasher.update(b":")
+    if file_size <= 0:
+        return hasher.hexdigest()
+    chunk_bytes = getattr(video_probe, "SAMPLE_CHUNK_BYTES", 64 * 1024)
+    offsets = (
+        0,
+        max(0, (file_size - chunk_bytes) // 2),
+        max(0, file_size - chunk_bytes),
+    )
+    for offset in offsets:
+        handle.seek(offset)
+        hasher.update(handle.read(chunk_bytes))
+    return hasher.hexdigest()
+
+
+def _fallback_verify_source_status(
+    path: Path,
+    *,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    expected_size: int | None,
+    expected_mtime_ns: int | None,
+    expected_sample_sha256: str | None,
+    expected_sha256: str | None,
+) -> _SourceCheckOutcome:
+    target_path = Path(path)
+    hash_chunk = getattr(video_probe, "HASH_CHUNK_BYTES", 1024 * 1024)
+    try:
+        if _fallback_lstat_regular_snapshot(target_path) is None:
+            return _SourceCheckOutcome("CHANGED", None, "源视频为符号链接或非常规文件")
+        with _fallback_open_regular_nofollow(target_path) as handle:
+            fstat_before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fstat_before.st_mode):
+                return _SourceCheckOutcome("CHANGED", None, "源视频非常规文件")
+            st_before = video_probe.FileStatSnapshot(
+                file_dev=fstat_before.st_dev,
+                file_ino=fstat_before.st_ino,
+                file_size_bytes=fstat_before.st_size,
+                mtime_ns=fstat_before.st_mtime_ns,
+            )
+            if _fallback_lstat_regular_snapshot(target_path) != st_before:
+                return _SourceCheckOutcome("CHANGED", None, "源视频在校验期间发生变更")
+
+            current_sample = _fallback_sample_sha256_from_handle(handle, st_before.file_size_bytes)
+            fstat_mid = os.fstat(handle.fileno())
+            st_mid = video_probe.FileStatSnapshot(
+                file_dev=fstat_mid.st_dev,
+                file_ino=fstat_mid.st_ino,
+                file_size_bytes=fstat_mid.st_size,
+                mtime_ns=fstat_mid.st_mtime_ns,
+            )
+            if st_mid != st_before or _fallback_lstat_regular_snapshot(target_path) != st_before:
+                return _SourceCheckOutcome("CHANGED", None, "源视频在抽样校验期间发生变更")
+
+            if (
+                video_probe.stat_matches(
+                    st_before, expected_dev, expected_ino, expected_size, expected_mtime_ns
+                )
+                and expected_sample_sha256 is not None
+                and current_sample == expected_sample_sha256
+            ):
+                return _SourceCheckOutcome("UNCHANGED", st_before, None)
+
+            if expected_sha256 is None:
+                return _SourceCheckOutcome("CHANGED", None, "源视频指纹不匹配")
+
+            handle.seek(0)
+            hasher = hashlib.sha256()
+            while True:
+                chunk = handle.read(hash_chunk)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            fstat_after = os.fstat(handle.fileno())
+            st_after = video_probe.FileStatSnapshot(
+                file_dev=fstat_after.st_dev,
+                file_ino=fstat_after.st_ino,
+                file_size_bytes=fstat_after.st_size,
+                mtime_ns=fstat_after.st_mtime_ns,
+            )
+            if st_after != st_before or _fallback_lstat_regular_snapshot(target_path) != st_before:
+                return _SourceCheckOutcome("CHANGED", None, "源视频在哈希校验期间发生变更")
+            if hasher.hexdigest() == expected_sha256:
+                return _SourceCheckOutcome("UNCHANGED", st_before, None)
+            return _SourceCheckOutcome("CHANGED", None, "源视频内容哈希已变更")
+    except OSError as exc:
+        if _is_confirmed_missing_oserror(exc):
+            return _SourceCheckOutcome("CHANGED", None, str(exc))
+        return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+
+
+def _fallback_verify_post_extract_status(
+    path: Path,
+    pre_stat: Any,
+    *,
+    expected_sample_sha256: str | None = None,
+) -> _SourceCheckOutcome:
+    try:
+        post_stat = _fallback_lstat_regular_snapshot(path)
+    except OSError as exc:
+        if _is_confirmed_missing_oserror(exc):
+            return _SourceCheckOutcome("CHANGED", None, str(exc))
+        return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+    if post_stat is None or not video_probe.stat_matches(
+        post_stat,
+        pre_stat.file_dev,
+        pre_stat.file_ino,
+        pre_stat.file_size_bytes,
+        pre_stat.mtime_ns,
+    ):
+        return _SourceCheckOutcome("CHANGED", None, "抽帧期间源视频状态已变更")
+    if expected_sample_sha256 is not None:
+        try:
+            with _fallback_open_regular_nofollow(path) as handle:
+                fstat_before = os.fstat(handle.fileno())
+                if not stat.S_ISREG(fstat_before.st_mode):
+                    return _SourceCheckOutcome("CHANGED", None, "源视频非常规文件")
+                fd_stat = video_probe.FileStatSnapshot(
+                    file_dev=fstat_before.st_dev,
+                    file_ino=fstat_before.st_ino,
+                    file_size_bytes=fstat_before.st_size,
+                    mtime_ns=fstat_before.st_mtime_ns,
+                )
+                if fd_stat != pre_stat:
+                    return _SourceCheckOutcome("CHANGED", None, "抽帧期间源视频句柄状态已变更")
+                sample_digest = _fallback_sample_sha256_from_handle(handle, fd_stat.file_size_bytes)
+                fstat_after = os.fstat(handle.fileno())
+                fd_after = video_probe.FileStatSnapshot(
+                    file_dev=fstat_after.st_dev,
+                    file_ino=fstat_after.st_ino,
+                    file_size_bytes=fstat_after.st_size,
+                    mtime_ns=fstat_after.st_mtime_ns,
+                )
+                if fd_after != pre_stat:
+                    return _SourceCheckOutcome("CHANGED", None, "抽帧后校验期间源视频发生变化")
+            if _fallback_lstat_regular_snapshot(path) != pre_stat:
+                return _SourceCheckOutcome("CHANGED", None, "抽帧后路径状态发生变化")
+        except OSError as exc:
+            if _is_confirmed_missing_oserror(exc):
+                return _SourceCheckOutcome("CHANGED", None, str(exc))
+            return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+        if sample_digest != expected_sample_sha256:
+            return _SourceCheckOutcome("CHANGED", None, "抽帧期间源视频内容已被替换")
+    return _SourceCheckOutcome("UNCHANGED", post_stat, None)
+
+
+def _verify_source_status_compat(
+    path: Path,
+    *,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    expected_size: int | None,
+    expected_mtime_ns: int | None,
+    expected_sample_sha256: str | None,
+    expected_sha256: str | None,
+) -> _SourceCheckOutcome:
+    if (
+        take_stat_snapshot is not _ORIG_TAKE_STAT_SNAPSHOT
+        or verify_source_unchanged is not _ORIG_VERIFY_SOURCE_UNCHANGED
+    ):
+        try:
+            unchanged = verify_source_unchanged(
+                path,
+                expected_dev=expected_dev,
+                expected_ino=expected_ino,
+                expected_size=expected_size,
+                expected_mtime_ns=expected_mtime_ns,
+                expected_sample_sha256=expected_sample_sha256,
+                expected_sha256=expected_sha256,
+            )
+        except OSError as exc:
+            if _is_confirmed_missing_oserror(exc):
+                return _SourceCheckOutcome("CHANGED", None, str(exc))
+            return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+        if not unchanged:
+            return _SourceCheckOutcome("CHANGED", None, "源视频文件已变更")
+        try:
+            snap = take_stat_snapshot(path)
+        except OSError as exc:
+            if _is_confirmed_missing_oserror(exc):
+                return _SourceCheckOutcome("CHANGED", None, f"抽帧前读取源视频状态失败: {exc}")
+            return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+        return _SourceCheckOutcome("UNCHANGED", snap, None)
+
+    verify_status_fn = getattr(video_probe, "verify_source_status", None)
+    verify_and_snap_fn = getattr(video_probe, "verify_source_and_snapshot", None)
+    if callable(verify_status_fn) and verify_and_snap_fn is _ORIG_VERIFY_SOURCE_AND_SNAPSHOT:
+        res = verify_status_fn(
+            path,
+            expected_dev=expected_dev,
+            expected_ino=expected_ino,
+            expected_size=expected_size,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_sample_sha256=expected_sample_sha256,
+            expected_sha256=expected_sha256,
+        )
+        return _SourceCheckOutcome(
+            status=str(res.status),
+            snapshot=getattr(res, "snapshot", None),
+            error=getattr(res, "error", None),
+        )
+
+    if callable(verify_and_snap_fn) and verify_and_snap_fn is not _ORIG_VERIFY_SOURCE_AND_SNAPSHOT:
+        try:
+            snap = verify_and_snap_fn(
+                path,
+                expected_dev=expected_dev,
+                expected_ino=expected_ino,
+                expected_size=expected_size,
+                expected_mtime_ns=expected_mtime_ns,
+                expected_sample_sha256=expected_sample_sha256,
+                expected_sha256=expected_sha256,
+            )
+        except OSError as exc:
+            if _is_confirmed_missing_oserror(exc):
+                return _SourceCheckOutcome("CHANGED", None, str(exc))
+            return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+        if snap is None:
+            return _SourceCheckOutcome("CHANGED", None, "源视频文件已变更")
+        return _SourceCheckOutcome("UNCHANGED", snap, None)
+
+    return _fallback_verify_source_status(
+        path,
+        expected_dev=expected_dev,
+        expected_ino=expected_ino,
+        expected_size=expected_size,
+        expected_mtime_ns=expected_mtime_ns,
+        expected_sample_sha256=expected_sample_sha256,
+        expected_sha256=expected_sha256,
+    )
+
+
+def _verify_post_extract_status_compat(
+    path: Path,
+    pre_stat: Any,
+    *,
+    expected_sample_sha256: str | None = None,
+) -> _SourceCheckOutcome:
+    if verify_post_extract_stat is not _ORIG_VERIFY_POST_EXTRACT_STAT:
+        try:
+            ok = verify_post_extract_stat(
+                path,
+                pre_stat,
+                expected_sample_sha256=expected_sample_sha256,
+            )
+        except OSError as exc:
+            if _is_confirmed_missing_oserror(exc):
+                return _SourceCheckOutcome("CHANGED", None, str(exc))
+            return _SourceCheckOutcome("IO_ERROR", None, str(exc))
+        return _SourceCheckOutcome("UNCHANGED", pre_stat, None) if ok else _SourceCheckOutcome(
+            "CHANGED", None, "抽帧期间源视频被替换"
+        )
+
+    post_status_fn = getattr(video_probe, "verify_post_extract_status", None)
+    if callable(post_status_fn):
+        accepts_sample = False
+        try:
+            sig = inspect.signature(post_status_fn)
+            accepts_sample = "expected_sample_sha256" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_sample = False
+        if accepts_sample:
+            res = post_status_fn(
+                path,
+                pre_stat,
+                expected_sample_sha256=expected_sample_sha256,
+            )
+            return _SourceCheckOutcome(
+                status=str(res.status),
+                snapshot=getattr(res, "snapshot", None),
+                error=getattr(res, "error", None),
+            )
+        res = post_status_fn(path, pre_stat)
+        outcome = _SourceCheckOutcome(
+            status=str(res.status),
+            snapshot=getattr(res, "snapshot", None),
+            error=getattr(res, "error", None),
+        )
+        if outcome.status != "UNCHANGED" or expected_sample_sha256 is None:
+            return outcome
+        return _fallback_verify_post_extract_status(
+            path,
+            pre_stat,
+            expected_sample_sha256=expected_sample_sha256,
+        )
+
+    return _fallback_verify_post_extract_status(
+        path,
+        pre_stat,
+        expected_sample_sha256=expected_sample_sha256,
+    )
+
+
+async def _gather_structured(coros: Sequence[Awaitable[_T]]) -> list[_T]:
+    """Run coroutines concurrently, cancelling and draining all siblings before aborting."""
+    tasks: list[asyncio.Task[_T]] = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        pending = [task for task in tasks if not task.done()]
+        while pending:
+            try:
+                await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+            pending = [task for task in tasks if not task.done()]
+        raise
 
 
 def _is_disk_full_error(exc: BaseException) -> bool:
@@ -287,6 +653,7 @@ class TaskEngine:
         limiter_pool: EndpointLimiterPool | None = None,
         ffmpeg_concurrency: int = 2,
         disk_check_interval_sec: float = DEFAULT_DISK_CHECK_INTERVAL_SEC,
+        source_io_retry_delays: Sequence[float] = DEFAULT_SOURCE_IO_RETRY_DELAYS,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
@@ -303,6 +670,7 @@ class TaskEngine:
         self.limiter_pool = limiter_pool
         self._ffmpeg_sem = asyncio.Semaphore(max(1, ffmpeg_concurrency))
         self.disk_check_interval_sec = max(0.01, float(disk_check_interval_sec))
+        self.source_io_retry_delays = tuple(max(0.0, float(d)) for d in source_io_retry_delays)
         self._monotonic = monotonic_fn
         self._runner_task: asyncio.Task[None] | None = None
         self._active_task_id: str | None = None
@@ -311,6 +679,7 @@ class TaskEngine:
         self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
         self._runner_state_lock = threading.Lock()
         self._runners_by_task: dict[str, set[asyncio.Task[None]]] = {}
+        self._shutting_down = False
 
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -358,8 +727,18 @@ class TaskEngine:
     def _is_enospc_flagged(self) -> bool:
         return bool(self._enospc_provider()) if self._enospc_provider is not None else False
 
+    @property
+    def is_shutting_down(self) -> bool:
+        with self._runner_state_lock:
+            return self._shutting_down
+
+    def _ensure_not_shutting_down(self) -> None:
+        if self.is_shutting_down:
+            raise ServiceShuttingDownError("服务正在停服，拒绝启动或继续任务")
+
     async def start_task(self, task_id: str) -> dict[str, Any]:
         async with self._get_lifecycle_lock():
+            self._ensure_not_shutting_down()
             summary, reset_cooldowns = self.state_machine.start_or_resume_task(
                 task_id, action="start", enospc_active=self._is_enospc_flagged()
             )
@@ -373,6 +752,7 @@ class TaskEngine:
 
     async def resume_task(self, task_id: str) -> dict[str, Any]:
         async with self._get_lifecycle_lock():
+            self._ensure_not_shutting_down()
             summary, reset_cooldowns = self.state_machine.start_or_resume_task(
                 task_id, action="resume", enospc_active=self._is_enospc_flagged()
             )
@@ -450,8 +830,23 @@ class TaskEngine:
         if runner is not None and not runner.done():
             await asyncio.wait_for(asyncio.shield(runner), timeout=timeout)
 
+    async def begin_shutdown(
+        self, *, pause_fn: Callable[[], Any] | None = None
+    ) -> Any:
+        """Atomically gate start/resume, pause active work, and drain runners under lock."""
+        async with self._get_lifecycle_lock():
+            with self._runner_state_lock:
+                self._shutting_down = True
+            try:
+                report = pause_fn() if pause_fn is not None else None
+            finally:
+                await self.stop_active_runner()
+            return report
+
     async def shutdown(self) -> None:
         async with self._get_lifecycle_lock():
+            with self._runner_state_lock:
+                self._shutting_down = True
             await self.stop_active_runner()
             if self._owns_client:
                 await self.openai_client.aclose()
@@ -534,6 +929,48 @@ class TaskEngine:
                     self._active_task_id = None
                     self._active_run_epoch = None
 
+    def _pause_for_reason(self, task_id: str, run_epoch: int, reason: str) -> None:
+        try:
+            self.state_machine.pause_task(task_id, reason=reason, expected_run_epoch=run_epoch)
+        except TaskConflictError:
+            pass
+
+    async def _run_source_check_with_retry(
+        self,
+        check_fn: Callable[[], _SourceCheckOutcome],
+        *,
+        task_id: str,
+        run_epoch: int,
+    ) -> _SourceCheckOutcome:
+        outcome = await asyncio.to_thread(check_fn)
+        if outcome.status != "IO_ERROR":
+            return outcome
+        for delay in self.source_io_retry_delays:
+            if not self._is_epoch_active(task_id, run_epoch, ("PREPROCESSING",)):
+                return outcome
+            if delay > 0:
+                await asyncio.sleep(delay)
+            outcome = await asyncio.to_thread(check_fn)
+            if outcome.status != "IO_ERROR":
+                return outcome
+        return outcome
+
+    def _pause_for_source_io_error(
+        self,
+        task_id: str,
+        run_epoch: int,
+        video_id: str,
+        *,
+        keep_status: str,
+        error_message: str | None,
+    ) -> None:
+        self._mark_video_status(
+            video_id,
+            keep_status,
+            f"源视频瞬时读取失败（可修复后继续任务）: {error_message or 'I/O error'}",
+        )
+        self._pause_for_reason(task_id, run_epoch, "SOURCE_IO_ERROR")
+
     async def _run_preprocessing(
         self, task_id: str, run_epoch: int, snapshot: dict[str, Any]
     ) -> bool:
@@ -582,24 +1019,99 @@ class TaskEngine:
 
             video_id = str(video["video_id"])
             source_path = Path(video["source_path"])
+            keep_io_status = (
+                "EXTRACTING"
+                if video["sha256"] is not None and video["duration_ms"] is not None
+                else "PENDING"
+            )
 
-            try:
-                real_video_path = validate_video_file(source_path, allowed_roots)
-            except (PathAccessDenied, FileNotFoundError, ValueError) as exc:
-                self._mark_video_status(
+            real_video_path: Path | None = None
+            val_io_error: str | None = None
+            for attempt_idx in range(len(self.source_io_retry_delays) + 1):
+                try:
+                    real_video_path = validate_video_file(source_path, allowed_roots)
+                    val_io_error = None
+                    break
+                except (PathAccessDenied, FileNotFoundError, NotADirectoryError, ValueError) as exc:
+                    self._mark_video_status(
+                        video_id,
+                        "SOURCE_CHANGED" if video["sha256"] else "PROBE_FAILED",
+                        str(exc),
+                    )
+                    real_video_path = None
+                    val_io_error = None
+                    break
+                except OSError as exc:
+                    if _is_disk_full_error(exc):
+                        raise
+                    if _is_confirmed_missing_oserror(exc):
+                        self._mark_video_status(
+                            video_id,
+                            "SOURCE_CHANGED" if video["sha256"] else "PROBE_FAILED",
+                            str(exc),
+                        )
+                        real_video_path = None
+                        val_io_error = None
+                        break
+                    val_io_error = str(exc)
+                    if attempt_idx < len(self.source_io_retry_delays):
+                        delay = self.source_io_retry_delays[attempt_idx]
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+
+            if val_io_error is not None:
+                self._pause_for_source_io_error(
+                    task_id,
+                    run_epoch,
                     video_id,
-                    "SOURCE_CHANGED" if video["sha256"] else "PROBE_FAILED",
-                    str(exc),
+                    keep_status=keep_io_status,
+                    error_message=val_io_error,
                 )
+                return False
+            if real_video_path is None:
                 continue
 
             # Probe if not probed yet; verify unchanged if resuming an EXTRACTING video.
             if video["sha256"] is None or video["duration_ms"] is None:
                 self._mark_video_status(video_id, "PROBING", None)
-                try:
-                    fingerprint = await asyncio.to_thread(compute_file_fingerprint, real_video_path)
-                except (OSError, VideoProbeError) as exc:
-                    self._mark_video_status(video_id, "PROBE_FAILED", str(exc))
+                fingerprint = None
+                fp_io_error: str | None = None
+                for attempt_idx in range(len(self.source_io_retry_delays) + 1):
+                    try:
+                        fingerprint = await asyncio.to_thread(
+                            compute_file_fingerprint, real_video_path
+                        )
+                        fp_io_error = None
+                        break
+                    except VideoProbeError as exc:
+                        self._mark_video_status(video_id, "PROBE_FAILED", str(exc))
+                        fingerprint = None
+                        fp_io_error = None
+                        break
+                    except OSError as exc:
+                        if _is_disk_full_error(exc):
+                            raise
+                        if _is_confirmed_missing_oserror(exc):
+                            self._mark_video_status(video_id, "PROBE_FAILED", str(exc))
+                            fingerprint = None
+                            fp_io_error = None
+                            break
+                        fp_io_error = str(exc)
+                        if attempt_idx < len(self.source_io_retry_delays):
+                            delay = self.source_io_retry_delays[attempt_idx]
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+
+                if fp_io_error is not None:
+                    self._pause_for_source_io_error(
+                        task_id,
+                        run_epoch,
+                        video_id,
+                        keep_status="PENDING",
+                        error_message=fp_io_error,
+                    )
+                    return False
+                if fingerprint is None:
                     continue
 
                 if fingerprint.sha256 in seen_sha256:
@@ -635,18 +1147,34 @@ class TaskEngine:
                     "status": "EXTRACTING",
                 }
             else:
-                unchanged = await asyncio.to_thread(
-                    verify_source_unchanged,
-                    real_video_path,
-                    expected_dev=video["file_dev"],
-                    expected_ino=video["file_ino"],
-                    expected_size=video["file_size_bytes"],
-                    expected_mtime_ns=video["mtime_ns"],
-                    expected_sample_sha256=video["sample_sha256"],
-                    expected_sha256=video["sha256"],
+                resume_check = await self._run_source_check_with_retry(
+                    lambda p=real_video_path, v=video: _verify_source_status_compat(
+                        p,
+                        expected_dev=v["file_dev"],
+                        expected_ino=v["file_ino"],
+                        expected_size=v["file_size_bytes"],
+                        expected_mtime_ns=v["mtime_ns"],
+                        expected_sample_sha256=v["sample_sha256"],
+                        expected_sha256=v["sha256"],
+                    ),
+                    task_id=task_id,
+                    run_epoch=run_epoch,
                 )
-                if not unchanged:
-                    self._mark_video_status(video_id, "SOURCE_CHANGED", "源视频文件已变更")
+                if resume_check.status == "IO_ERROR":
+                    self._pause_for_source_io_error(
+                        task_id,
+                        run_epoch,
+                        video_id,
+                        keep_status="EXTRACTING",
+                        error_message=resume_check.error,
+                    )
+                    return False
+                if resume_check.status != "UNCHANGED":
+                    self._mark_video_status(
+                        video_id,
+                        "SOURCE_CHANGED",
+                        resume_check.error or "源视频文件已变更",
+                    )
                     continue
 
             timestamps_ms = compute_sample_timestamps_ms(
@@ -671,54 +1199,37 @@ class TaskEngine:
                 if existing_status in ("RETAINED", "SKIPPED_BLANK", "DUPLICATE", "MISSING_FILE"):
                     continue
 
-                verify_and_snap = getattr(video_probe, "verify_source_and_snapshot", None)
-                if (
-                    callable(verify_and_snap)
-                    and take_stat_snapshot is video_probe.take_stat_snapshot
-                    and verify_source_unchanged is video_probe.verify_source_unchanged
-                ):
-                    pre_stat = await asyncio.to_thread(
-                        verify_and_snap,
-                        real_video_path,
-                        expected_dev=video["file_dev"],
-                        expected_ino=video["file_ino"],
-                        expected_size=video["file_size_bytes"],
-                        expected_mtime_ns=video["mtime_ns"],
-                        expected_sample_sha256=video["sample_sha256"],
-                        expected_sha256=video["sha256"],
+                pre_check = await self._run_source_check_with_retry(
+                    lambda p=real_video_path, v=video: _verify_source_status_compat(
+                        p,
+                        expected_dev=v["file_dev"],
+                        expected_ino=v["file_ino"],
+                        expected_size=v["file_size_bytes"],
+                        expected_mtime_ns=v["mtime_ns"],
+                        expected_sample_sha256=v["sample_sha256"],
+                        expected_sha256=v["sha256"],
+                    ),
+                    task_id=task_id,
+                    run_epoch=run_epoch,
+                )
+                if pre_check.status == "IO_ERROR":
+                    self._pause_for_source_io_error(
+                        task_id,
+                        run_epoch,
+                        video_id,
+                        keep_status="EXTRACTING",
+                        error_message=pre_check.error,
                     )
-                    if pre_stat is None:
-                        self._mark_video_status(
-                            video_id, "SOURCE_CHANGED", "抽帧前校验源视频已变更"
-                        )
-                        video_aborted = True
-                        break
-                else:
-                    pre_unchanged = await asyncio.to_thread(
-                        verify_source_unchanged,
-                        real_video_path,
-                        expected_dev=video["file_dev"],
-                        expected_ino=video["file_ino"],
-                        expected_size=video["file_size_bytes"],
-                        expected_mtime_ns=video["mtime_ns"],
-                        expected_sample_sha256=video["sample_sha256"],
-                        expected_sha256=video["sha256"],
+                    return False
+                if pre_check.status != "UNCHANGED" or pre_check.snapshot is None:
+                    self._mark_video_status(
+                        video_id,
+                        "SOURCE_CHANGED",
+                        pre_check.error or "抽帧前校验源视频已变更",
                     )
-                    if not pre_unchanged:
-                        self._mark_video_status(
-                            video_id, "SOURCE_CHANGED", "抽帧前校验源视频已变更"
-                        )
-                        video_aborted = True
-                        break
-
-                    try:
-                        pre_stat = take_stat_snapshot(real_video_path)
-                    except OSError as exc:
-                        self._mark_video_status(
-                            video_id, "SOURCE_CHANGED", f"抽帧前读取源视频状态失败: {exc}"
-                        )
-                        video_aborted = True
-                        break
+                    video_aborted = True
+                    break
+                pre_stat = pre_check.snapshot
 
                 tmp_jpg = self.config.tmp_dir / f"{task_id}_{frame_id}_{uuid.uuid4().hex[:8]}.jpg"
                 extracted_tmp_path: Path | None = None
@@ -756,14 +1267,32 @@ class TaskEngine:
                     extracted_tmp_path = extracted.tmp_path
 
                     # Post-extraction stat + sample-hash verification against in-place replacement.
-                    post_ok = await asyncio.to_thread(
-                        verify_post_extract_stat,
-                        real_video_path,
-                        pre_stat,
-                        expected_sample_sha256=video["sample_sha256"],
+                    post_check = await self._run_source_check_with_retry(
+                        lambda p=real_video_path, s=pre_stat, v=video: (
+                            _verify_post_extract_status_compat(
+                                p,
+                                s,
+                                expected_sample_sha256=v["sample_sha256"],
+                            )
+                        ),
+                        task_id=task_id,
+                        run_epoch=run_epoch,
                     )
-                    if not post_ok:
-                        self._mark_video_status(video_id, "SOURCE_CHANGED", "抽帧期间源视频被替换")
+                    if post_check.status == "IO_ERROR":
+                        self._pause_for_source_io_error(
+                            task_id,
+                            run_epoch,
+                            video_id,
+                            keep_status="EXTRACTING",
+                            error_message=post_check.error,
+                        )
+                        return False
+                    if post_check.status != "UNCHANGED":
+                        self._mark_video_status(
+                            video_id,
+                            "SOURCE_CHANGED",
+                            post_check.error or "抽帧期间源视频被替换",
+                        )
                         video_aborted = True
                         break
 
@@ -1190,10 +1719,22 @@ class TaskEngine:
             wake_event.set()
 
         enospc_hit = False
+        batch_write_error = False
+
+        live_max_conc_by_id: dict[str, int] = {}
+        with self.database.read_snapshot() as conn:
+            for live_ep in get_endpoints_by_ids(conn, endpoint_ids):
+                live_max_conc_by_id[str(live_ep["endpoint_id"])] = max(
+                    1, int(live_ep.get("max_concurrency", 4))
+                )
 
         async def _execute_attempt(lease: BatchLease, endpoint: dict[str, Any]) -> None:
-            nonlocal enospc_hit
+            nonlocal enospc_hit, batch_write_error
             attempt_secrets: list[str] = []
+            ep_id = str(endpoint["endpoint_id"])
+            limiter_conc = live_max_conc_by_id.get(
+                ep_id, max(1, int(endpoint.get("max_concurrency", 4)))
+            )
             try:
                 await self._execute_single_lease(
                     lease=lease,
@@ -1204,6 +1745,7 @@ class TaskEngine:
                     guardrail_config=guardrail_config,
                     max_retries=max_retries,
                     cooldown_sec=cooldown_sec,
+                    limiter_max_concurrency=limiter_conc,
                     _secret_sink=attempt_secrets,
                 )
             except asyncio.CancelledError:
@@ -1238,12 +1780,51 @@ class TaskEngine:
                         enospc_hit = True
                         self._handle_enospc(task_id, run_epoch)
                         wake_event.set()
-                    else:
-                        logger.error(
-                            "Failed to commit INTERNAL_ERROR for batch %s: %s",
-                            lease.batch_id,
-                            _scrub_secret_text(str(commit_exc), secret_val),
-                        )
+                        return
+                    logger.error(
+                        "Failed to commit INTERNAL_ERROR for batch %s: %s",
+                        lease.batch_id,
+                        _scrub_secret_text(str(commit_exc), secret_val),
+                    )
+                    reclaimed = False
+                    for reclaim_try in range(2):
+                        if reclaim_try > 0:
+                            await asyncio.sleep(0.05)
+                        try:
+                            self.dispatcher.reclaim_single_lease(lease)
+                            reclaimed = True
+                            break
+                        except Exception as reclaim_exc:
+                            if _is_disk_full_error(reclaim_exc):
+                                enospc_hit = True
+                                self._handle_enospc(task_id, run_epoch)
+                                wake_event.set()
+                                return
+                            logger.error(
+                                "Failed CAS reclaim for batch %s (attempt %d): %s",
+                                lease.batch_id,
+                                reclaim_try + 1,
+                                _scrub_secret_text(str(reclaim_exc), secret_val),
+                            )
+                    if not reclaimed:
+                        batch_write_error = True
+                        try:
+                            self.state_machine.pause_task(
+                                task_id,
+                                reason="BATCH_WRITE_ERROR",
+                                expected_run_epoch=run_epoch,
+                            )
+                        except Exception as pause_exc:
+                            if _is_disk_full_error(pause_exc):
+                                enospc_hit = True
+                                self._handle_enospc(task_id, run_epoch)
+                            else:
+                                logger.error(
+                                    "Failed to pause task %s on BATCH_WRITE_ERROR: %s",
+                                    task_id,
+                                    _scrub_secret_text(str(pause_exc), secret_val),
+                                )
+                        wake_event.set()
             finally:
                 self.dispatcher.release_lease_tracking(lease)
 
@@ -1252,10 +1833,11 @@ class TaskEngine:
         last_disk_check = -1e9
         try:
             if self.limiter_pool is not None:
+                snap_fn = getattr(self.limiter_pool, "snapshot", None)
                 for eid in endpoint_ids:
-                    ep = endpoint_by_id[eid]
-                    max_conc = max(1, int(ep.get("max_concurrency", 4)))
-                    self.limiter_pool.set_limit(eid, max_conc)
+                    if eid in live_max_conc_by_id and callable(snap_fn):
+                        if snap_fn(eid).max_concurrency == 0:
+                            self.limiter_pool.set_limit(eid, live_max_conc_by_id[eid])
                     self._set_limiter_main_active(True, endpoint_id=eid, owner=owner_token)
                     active_limiter_eids.append(eid)
 
@@ -1265,6 +1847,17 @@ class TaskEngine:
                         self._handle_enospc(task_id, run_epoch)
                     return
 
+                if batch_write_error:
+                    try:
+                        self.state_machine.pause_task(
+                            task_id,
+                            reason="BATCH_WRITE_ERROR",
+                            expected_run_epoch=run_epoch,
+                        )
+                    except TaskConflictError:
+                        pass
+                    return
+
                 now_mono = self._monotonic()
                 if now_mono - last_disk_check >= self.disk_check_interval_sec:
                     last_disk_check = now_mono
@@ -1272,9 +1865,24 @@ class TaskEngine:
                         return
 
                 dispatched_any = False
+                snap_fn = (
+                    getattr(self.limiter_pool, "snapshot", None)
+                    if self.limiter_pool is not None
+                    else None
+                )
                 for eid in endpoint_ids:
                     ep = endpoint_by_id[eid]
-                    max_conc = max(1, int(ep.get("max_concurrency", 4)))
+                    snapshot_max_conc = max(1, int(ep.get("max_concurrency", 4)))
+                    live_max_conc = live_max_conc_by_id.get(eid)
+                    max_conc = (
+                        min(snapshot_max_conc, live_max_conc)
+                        if live_max_conc is not None
+                        else snapshot_max_conc
+                    )
+                    if callable(snap_fn):
+                        pool_cap = int(snap_fn(eid).max_concurrency)
+                        if pool_cap > 0:
+                            max_conc = min(max_conc, pool_cap)
                     while per_endpoint_in_flight[eid] < max_conc:
                         lease = self.dispatcher.acquire_lease(
                             task_id=task_id,
@@ -1320,6 +1928,40 @@ class TaskEngine:
                     if final is not None:
                         return
 
+                    with self.database.read_snapshot() as conn:
+                        status_counts = dict(
+                            conn.execute(
+                                """
+                                SELECT fb.status, COUNT(*)
+                                FROM frame_batches fb
+                                JOIN frames f ON f.frame_id = fb.frame_id
+                                WHERE fb.task_id = ?
+                                  AND fb.is_active = 1
+                                  AND f.preprocess_status = 'RETAINED'
+                                  AND fb.status IN ('PENDING', 'RUNNING')
+                                GROUP BY fb.status
+                                """,
+                                (task_id,),
+                            ).fetchall()
+                        )
+                    running_orphans = int(status_counts.get("RUNNING", 0))
+                    if running_orphans > 0:
+                        logger.error(
+                            "Detected %d orphaned RUNNING batches for task %s with no live "
+                            "coroutines; pausing with BATCH_WRITE_ERROR",
+                            running_orphans,
+                            task_id,
+                        )
+                        try:
+                            self.state_machine.pause_task(
+                                task_id,
+                                reason="BATCH_WRITE_ERROR",
+                                expected_run_epoch=run_epoch,
+                            )
+                        except TaskConflictError:
+                            pass
+                        return
+
                     # Remaining pending batches wait briefly (e.g. half-open probe completing).
                     await asyncio.sleep(0.05)
                     continue
@@ -1355,6 +1997,7 @@ class TaskEngine:
         guardrail_config: GuardrailConfig,
         max_retries: int,
         cooldown_sec: float,
+        limiter_max_concurrency: int | None = None,
         _secret_sink: list[str] | None = None,
     ) -> None:
         with self.database.read_snapshot() as conn:
@@ -1429,7 +2072,14 @@ class TaskEngine:
         )
 
         endpoint_id = str(endpoint["endpoint_id"])
-        max_conc = max(1, int(endpoint.get("max_concurrency", 4)))
+        max_conc = max(
+            1,
+            int(
+                limiter_max_concurrency
+                if limiter_max_concurrency is not None
+                else endpoint.get("max_concurrency", 4)
+            ),
+        )
         if self.limiter_pool is not None:
             async with self.limiter_pool.acquire(endpoint_id, max_conc, TrafficClass.MAIN_TASK):
                 call_result = await self.openai_client.call_vision(
@@ -1682,60 +2332,34 @@ class TaskEngine:
                     targets_by_id[tid] for tid in entry["target_ids"] if tid in targets_by_id
                 ]
                 t_names = [str(t["name"]) for t in b_targets]
-                image_url, sent_size = await asyncio.to_thread(
-                    _prepare_tile_data_url,
-                    frame_path,
-                    tile,
-                    max_image_edge=max_image_edge,
-                )
-                prompt = build_batch_prompt(
-                    b_targets,
-                    mode=ep_mode,
-                    parser_profile=parser_profile,
-                    coord_space=guardrail_config.coord_space,
-                )
-                if self.limiter_pool is not None:
-                    async with self.limiter_pool.acquire(
-                        ep_id, max_conc, TrafficClass.SAMPLE_TEST
-                    ):
-                        call_res = await self.openai_client.call_vision(
-                            base_url=str(endpoint["base_url"]),
-                            model=ep_model,
-                            image_url=image_url,
-                            prompt=prompt,
-                            timeout_sec=timeout_sec,
-                            api_key=api_key,
-                        )
-                else:
-                    call_res = await self.openai_client.call_vision(
-                        base_url=str(endpoint["base_url"]),
-                        model=ep_model,
-                        image_url=image_url,
-                        prompt=prompt,
-                        timeout_sec=timeout_sec,
-                        api_key=api_key,
-                    )
+                batch_start = self._monotonic()
 
-                raw_text = (
-                    call_res.content
-                    if call_res.ok and call_res.content is not None
-                    else (call_res.raw_response_excerpt or "")
-                )
-                raw_text = _scrub_secret_text(raw_text, api_key) or ""
-                if not call_res.ok:
-                    err_code = call_res.error_code or "REQUEST_ERROR"
-                    err_msg = _scrub_secret_text(call_res.error_message, api_key) or "请求失败"
+                def _batch_error_result(
+                    *,
+                    err_code: str,
+                    err_msg: str,
+                    finish_reason: str | None = None,
+                    latency_ms: int | None = None,
+                    prompt_tokens: int | None = None,
+                    completion_tokens: int | None = None,
+                    raw_text: str = "",
+                ) -> dict[str, Any]:
+                    safe_msg = _scrub_secret_text(err_msg, api_key) or err_code
                     return {
                         "tile_index": tile.tile_index,
                         "batch_index": int(entry["batch_index"]),
                         "ok": False,
-                        "finish_reason": call_res.finish_reason,
+                        "finish_reason": finish_reason,
                         "error_code": err_code,
-                        "error_message": err_msg,
-                        "latency_ms": call_res.latency_ms,
-                        "prompt_tokens": call_res.prompt_tokens,
-                        "completion_tokens": call_res.completion_tokens,
-                        "raw_text": raw_text,
+                        "error_message": safe_msg,
+                        "latency_ms": (
+                            latency_ms
+                            if latency_ms is not None
+                            else max(0, round((self._monotonic() - batch_start) * 1000))
+                        ),
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "raw_text": _scrub_secret_text(raw_text, api_key) or "",
                         "evaluated_detections": [],
                         "judgments": [
                             ViewJudgment(
@@ -1748,50 +2372,141 @@ class TaskEngine:
                     }
 
                 try:
+                    image_url, sent_size = await asyncio.to_thread(
+                        _prepare_tile_data_url,
+                        frame_path,
+                        tile,
+                        max_image_edge=max_image_edge,
+                    )
+                except (
+                    OSError,
+                    SyntaxError,
+                    ValueError,
+                    Image.DecompressionBombError,
+                ) as exc:
+                    if _is_disk_full_error(exc):
+                        raise
+                    return _batch_error_result(
+                        err_code="FRAME_READ_ERROR",
+                        err_msg=f"读取或解码试测帧失败: {exc}",
+                    )
+                except Exception as exc:
+                    if _is_disk_full_error(exc):
+                        raise
+                    return _batch_error_result(
+                        err_code="INTERNAL_ERROR",
+                        err_msg=f"准备试测图像失败: {exc}",
+                    )
+
+                try:
+                    prompt = build_batch_prompt(
+                        b_targets,
+                        mode=ep_mode,
+                        parser_profile=parser_profile,
+                        coord_space=guardrail_config.coord_space,
+                    )
+                    if self.limiter_pool is not None:
+                        async with self.limiter_pool.acquire(
+                            ep_id, max_conc, TrafficClass.SAMPLE_TEST
+                        ):
+                            call_res = await self.openai_client.call_vision(
+                                base_url=str(endpoint["base_url"]),
+                                model=ep_model,
+                                image_url=image_url,
+                                prompt=prompt,
+                                timeout_sec=timeout_sec,
+                                api_key=api_key,
+                            )
+                    else:
+                        call_res = await self.openai_client.call_vision(
+                            base_url=str(endpoint["base_url"]),
+                            model=ep_model,
+                            image_url=image_url,
+                            prompt=prompt,
+                            timeout_sec=timeout_sec,
+                            api_key=api_key,
+                        )
+                except Exception as exc:
+                    if _is_disk_full_error(exc):
+                        raise
+                    return _batch_error_result(
+                        err_code="REQUEST_ERROR",
+                        err_msg=f"试测推理调用异常: {exc}",
+                    )
+
+                raw_text = (
+                    call_res.content
+                    if call_res.ok and call_res.content is not None
+                    else (call_res.raw_response_excerpt or "")
+                )
+                raw_text = _scrub_secret_text(raw_text, api_key) or ""
+                if not call_res.ok:
+                    err_code = call_res.error_code or "REQUEST_ERROR"
+                    err_msg = _scrub_secret_text(call_res.error_message, api_key) or "请求失败"
+                    return _batch_error_result(
+                        err_code=err_code,
+                        err_msg=err_msg,
+                        finish_reason=call_res.finish_reason,
+                        latency_ms=call_res.latency_ms,
+                        prompt_tokens=call_res.prompt_tokens,
+                        completion_tokens=call_res.completion_tokens,
+                        raw_text=raw_text,
+                    )
+
+                try:
                     parser = get_parser(parser_profile, mode=ep_mode)
                     parsed = parser.parse(call_res.content or "", t_names)
                 except ParserError as exc:
-                    return {
-                        "tile_index": tile.tile_index,
-                        "batch_index": int(entry["batch_index"]),
-                        "ok": False,
-                        "finish_reason": call_res.finish_reason,
-                        "error_code": "PARSE_ERROR",
-                        "error_message": _scrub_secret_text(str(exc), api_key) or "解析失败",
-                        "latency_ms": call_res.latency_ms,
-                        "prompt_tokens": call_res.prompt_tokens,
-                        "completion_tokens": call_res.completion_tokens,
-                        "raw_text": raw_text,
-                        "evaluated_detections": [],
-                        "judgments": [
-                            ViewJudgment(
-                                target_id=str(t["target_id"]),
-                                status="UNJUDGED",
-                                reason="PARSE_ERROR",
-                            )
-                            for t in b_targets
-                        ],
-                    }
+                    return _batch_error_result(
+                        err_code="PARSE_ERROR",
+                        err_msg=str(exc) or "解析失败",
+                        finish_reason=call_res.finish_reason,
+                        latency_ms=call_res.latency_ms,
+                        prompt_tokens=call_res.prompt_tokens,
+                        completion_tokens=call_res.completion_tokens,
+                        raw_text=raw_text,
+                    )
+                except Exception as exc:
+                    return _batch_error_result(
+                        err_code="INTERNAL_ERROR",
+                        err_msg=f"试测解析异常: {exc}",
+                        finish_reason=call_res.finish_reason,
+                        latency_ms=call_res.latency_ms,
+                        prompt_tokens=call_res.prompt_tokens,
+                        completion_tokens=call_res.completion_tokens,
+                        raw_text=raw_text,
+                    )
 
-                if parsed.mode == "CLASSIFICATION":
-                    name_to_id = {str(t["name"]): str(t["target_id"]) for t in b_targets}
-                    judgments = [
-                        ViewJudgment(
-                            target_id=name_to_id[name],
-                            status="POSITIVE" if present else "NEGATIVE",
-                            reason=None,
+                try:
+                    if parsed.mode == "CLASSIFICATION":
+                        name_to_id = {str(t["name"]): str(t["target_id"]) for t in b_targets}
+                        judgments = [
+                            ViewJudgment(
+                                target_id=name_to_id[name],
+                                status="POSITIVE" if present else "NEGATIVE",
+                                reason=None,
+                            )
+                            for name, present in (parsed.classifications or {}).items()
+                        ]
+                        eval_dets = []
+                    else:
+                        eval_dets, judgments = evaluate_detection_batch(
+                            parsed.detections,
+                            batch_targets=b_targets,
+                            tile=tile,
+                            sent_size=sent_size,
+                            frame_size=(width, height),
+                            config=guardrail_config,
                         )
-                        for name, present in (parsed.classifications or {}).items()
-                    ]
-                    eval_dets = []
-                else:
-                    eval_dets, judgments = evaluate_detection_batch(
-                        parsed.detections,
-                        batch_targets=b_targets,
-                        tile=tile,
-                        sent_size=sent_size,
-                        frame_size=(width, height),
-                        config=guardrail_config,
+                except Exception as exc:
+                    return _batch_error_result(
+                        err_code="INTERNAL_ERROR",
+                        err_msg=f"试测护栏评估异常: {exc}",
+                        finish_reason=call_res.finish_reason,
+                        latency_ms=call_res.latency_ms,
+                        prompt_tokens=call_res.prompt_tokens,
+                        completion_tokens=call_res.completion_tokens,
+                        raw_text=raw_text,
                     )
 
                 return {
@@ -1809,8 +2524,8 @@ class TaskEngine:
                     "judgments": judgments,
                 }
 
-            batch_outcomes = await asyncio.gather(
-                *(_run_batch(tile, entry) for tile in tiles for entry in batch_plan)
+            batch_outcomes = await _gather_structured(
+                [_run_batch(tile, entry) for tile in tiles for entry in batch_plan]
             )
             batch_outcomes.sort(key=lambda item: (item["tile_index"], item["batch_index"]))
 
@@ -2000,8 +2715,8 @@ class TaskEngine:
                     continue
 
                 retained_count += 1
-                ep_results = await asyncio.gather(
-                    *(
+                ep_results = await _gather_structured(
+                    [
                         _eval_endpoint_on_frame(
                             extracted.tmp_path,
                             extracted.width,
@@ -2009,7 +2724,7 @@ class TaskEngine:
                             ep,
                         )
                         for ep in endpoints
-                    )
+                    ]
                 )
                 extracted.tmp_path.unlink(missing_ok=True)
                 frames_out.append(

@@ -12,11 +12,11 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.parse import quote, quote_plus
 
 from PIL import Image, ImageOps
@@ -53,6 +53,32 @@ from frame_labeler.security.paths import VIDEO_EXTENSIONS
 from frame_labeler.security.secrets import SecretStore
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+
+
+async def _gather_structured(coros: Sequence[Awaitable[_T]]) -> list[_T]:
+    """Run coroutines concurrently, cancelling and draining all siblings before aborting."""
+    tasks: list[asyncio.Task[_T]] = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        pending = [task for task in tasks if not task.done()]
+        while pending:
+            try:
+                await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+            pending = [task for task in tasks if not task.done()]
+        raise
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 DEFAULT_MAX_IMAGE_BYTES = 30 * 1024 * 1024
@@ -949,24 +975,59 @@ class PlaygroundService:
         max_image_edge = int(endpoint.get("max_image_edge", 0))
         timeout_sec = float(endpoint.get("timeout_sec", 60))
         tile = TileRegion(0, 0, 0, frame.width, frame.height, False)
+        frame_start = time.monotonic()
 
-        frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
-        image_url, _ = await asyncio.to_thread(
-            prepare_tile_image_url,
-            frame_file,
-            tile,
-            max_image_edge=max_image_edge,
-        )
-        async with self.limiter.acquire(endpoint_id, max_concurrency, TrafficClass.PLAYGROUND):
-            call_result = await self.openai_client.call_vision(
-                base_url=str(endpoint["base_url"]),
-                model=str(endpoint["model"]),
-                image_url=image_url,
-                prompt=prompt,
-                timeout_sec=timeout_sec,
-                api_key=api_key,
-                system_prompt=system_prompt,
+        def _free_prompt_error(err_code: str, err_msg: str) -> dict[str, Any]:
+            return {
+                **self._serialize_frame(session_id, frame),
+                "ok": False,
+                "finish_reason": None,
+                "error_code": err_code,
+                "error_message": _scrub_secret(err_msg, api_key) or err_code,
+                "latency_ms": max(0, round((time.monotonic() - frame_start) * 1000)),
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "raw_text": "",
+            }
+
+        try:
+            frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
+            image_url, _ = await asyncio.to_thread(
+                prepare_tile_image_url,
+                frame_file,
+                tile,
+                max_image_edge=max_image_edge,
             )
+        except (
+            OSError,
+            SyntaxError,
+            ValueError,
+            Image.DecompressionBombError,
+            PlaygroundError,
+        ) as exc:
+            if _is_disk_full_error(exc):
+                raise
+            return _free_prompt_error("FRAME_READ_ERROR", f"读取或解码测试图像失败: {exc}")
+        except Exception as exc:
+            if _is_disk_full_error(exc):
+                raise
+            return _free_prompt_error("INTERNAL_ERROR", f"准备测试图像失败: {exc}")
+
+        try:
+            async with self.limiter.acquire(endpoint_id, max_concurrency, TrafficClass.PLAYGROUND):
+                call_result = await self.openai_client.call_vision(
+                    base_url=str(endpoint["base_url"]),
+                    model=str(endpoint["model"]),
+                    image_url=image_url,
+                    prompt=prompt,
+                    timeout_sec=timeout_sec,
+                    api_key=api_key,
+                    system_prompt=system_prompt,
+                )
+        except Exception as exc:
+            if _is_disk_full_error(exc):
+                raise
+            return _free_prompt_error("REQUEST_ERROR", f"模型推理调用异常: {exc}")
 
         raw_text = (
             call_result.content
@@ -1023,28 +1084,99 @@ class PlaygroundService:
             tile: TileRegion, batch_index: int, batch_targets: list[dict[str, Any]]
         ) -> dict[str, Any]:
             target_names = [str(t["name"]) for t in batch_targets]
-            frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
-            image_url, sent_size = await asyncio.to_thread(
-                prepare_tile_image_url,
-                frame_file,
-                tile,
-                max_image_edge=max_image_edge,
-            )
-            prompt = build_batch_prompt(
-                batch_targets,
-                mode=ep_mode,
-                parser_profile=parser_profile,
-                coord_space=guardrail_config.coord_space,
-            )
+            batch_start = time.monotonic()
 
-            async with self.limiter.acquire(endpoint_id, max_concurrency, TrafficClass.PLAYGROUND):
-                call_result = await self.openai_client.call_vision(
-                    base_url=str(endpoint["base_url"]),
-                    model=str(endpoint["model"]),
-                    image_url=image_url,
-                    prompt=prompt,
-                    timeout_sec=timeout_sec,
-                    api_key=api_key,
+            def _batch_error(
+                *,
+                err_code: str,
+                err_msg: str,
+                finish_reason: str | None = None,
+                latency_ms: int | None = None,
+                prompt_tokens: int | None = None,
+                completion_tokens: int | None = None,
+                raw_text: str = "",
+            ) -> dict[str, Any]:
+                safe_msg = _scrub_secret(err_msg, api_key) or err_code
+                return {
+                    "tile_index": tile.tile_index,
+                    "batch_index": batch_index,
+                    "ok": False,
+                    "finish_reason": finish_reason,
+                    "error_code": err_code,
+                    "error_message": safe_msg,
+                    "latency_ms": (
+                        latency_ms
+                        if latency_ms is not None
+                        else max(0, round((time.monotonic() - batch_start) * 1000))
+                    ),
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "raw_text": _scrub_secret(raw_text, api_key) or "",
+                    "evaluated_detections": [],
+                    "judgments": [
+                        ViewJudgment(
+                            target_id=str(t["target_id"]),
+                            status="UNJUDGED",
+                            reason=err_code,
+                        )
+                        for t in batch_targets
+                    ],
+                }
+
+            try:
+                frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
+                image_url, sent_size = await asyncio.to_thread(
+                    prepare_tile_image_url,
+                    frame_file,
+                    tile,
+                    max_image_edge=max_image_edge,
+                )
+            except (
+                OSError,
+                SyntaxError,
+                ValueError,
+                Image.DecompressionBombError,
+                PlaygroundError,
+            ) as exc:
+                if _is_disk_full_error(exc):
+                    raise
+                return _batch_error(
+                    err_code="FRAME_READ_ERROR",
+                    err_msg=f"读取或解码测试图像失败: {exc}",
+                )
+            except Exception as exc:
+                if _is_disk_full_error(exc):
+                    raise
+                return _batch_error(
+                    err_code="INTERNAL_ERROR",
+                    err_msg=f"准备测试切片图像失败: {exc}",
+                )
+
+            try:
+                prompt = build_batch_prompt(
+                    batch_targets,
+                    mode=ep_mode,
+                    parser_profile=parser_profile,
+                    coord_space=guardrail_config.coord_space,
+                )
+
+                async with self.limiter.acquire(
+                    endpoint_id, max_concurrency, TrafficClass.PLAYGROUND
+                ):
+                    call_result = await self.openai_client.call_vision(
+                        base_url=str(endpoint["base_url"]),
+                        model=str(endpoint["model"]),
+                        image_url=image_url,
+                        prompt=prompt,
+                        timeout_sec=timeout_sec,
+                        api_key=api_key,
+                    )
+            except Exception as exc:
+                if _is_disk_full_error(exc):
+                    raise
+                return _batch_error(
+                    err_code="REQUEST_ERROR",
+                    err_msg=f"模型推理调用异常: {exc}",
                 )
 
             raw_text = (
@@ -1057,70 +1189,70 @@ class PlaygroundService:
             if not call_result.ok:
                 err_code = call_result.error_code or "REQUEST_ERROR"
                 err_msg = _scrub_secret(call_result.error_message, api_key) or "请求失败"
-                judgments = [
-                    ViewJudgment(target_id=str(t["target_id"]), status="UNJUDGED", reason=err_code)
-                    for t in batch_targets
-                ]
-                return {
-                    "tile_index": tile.tile_index,
-                    "batch_index": batch_index,
-                    "ok": False,
-                    "finish_reason": call_result.finish_reason,
-                    "error_code": err_code,
-                    "error_message": err_msg,
-                    "latency_ms": call_result.latency_ms,
-                    "prompt_tokens": call_result.prompt_tokens,
-                    "completion_tokens": call_result.completion_tokens,
-                    "raw_text": raw_text,
-                    "evaluated_detections": [],
-                    "judgments": judgments,
-                }
+                return _batch_error(
+                    err_code=err_code,
+                    err_msg=err_msg,
+                    finish_reason=call_result.finish_reason,
+                    latency_ms=call_result.latency_ms,
+                    prompt_tokens=call_result.prompt_tokens,
+                    completion_tokens=call_result.completion_tokens,
+                    raw_text=raw_text,
+                )
 
             try:
                 parser = get_parser(parser_profile, mode=ep_mode)
                 parsed = parser.parse(call_result.content or "", target_names)
             except ParserError as exc:
-                err_msg = _scrub_secret(str(exc), api_key) or "响应解析失败"
-                judgments = [
-                    ViewJudgment(
-                        target_id=str(t["target_id"]), status="UNJUDGED", reason="PARSE_ERROR"
-                    )
-                    for t in batch_targets
-                ]
-                return {
-                    "tile_index": tile.tile_index,
-                    "batch_index": batch_index,
-                    "ok": False,
-                    "finish_reason": call_result.finish_reason,
-                    "error_code": "PARSE_ERROR",
-                    "error_message": err_msg,
-                    "latency_ms": call_result.latency_ms,
-                    "prompt_tokens": call_result.prompt_tokens,
-                    "completion_tokens": call_result.completion_tokens,
-                    "raw_text": raw_text,
-                    "evaluated_detections": [],
-                    "judgments": judgments,
-                }
+                return _batch_error(
+                    err_code="PARSE_ERROR",
+                    err_msg=str(exc) or "响应解析失败",
+                    finish_reason=call_result.finish_reason,
+                    latency_ms=call_result.latency_ms,
+                    prompt_tokens=call_result.prompt_tokens,
+                    completion_tokens=call_result.completion_tokens,
+                    raw_text=raw_text,
+                )
+            except Exception as exc:
+                return _batch_error(
+                    err_code="INTERNAL_ERROR",
+                    err_msg=f"响应解析异常: {exc}",
+                    finish_reason=call_result.finish_reason,
+                    latency_ms=call_result.latency_ms,
+                    prompt_tokens=call_result.prompt_tokens,
+                    completion_tokens=call_result.completion_tokens,
+                    raw_text=raw_text,
+                )
 
-            if parsed.mode == "CLASSIFICATION":
-                name_to_id = {str(t["name"]): str(t["target_id"]) for t in batch_targets}
-                judgments = [
-                    ViewJudgment(
-                        target_id=name_to_id[name],
-                        status="POSITIVE" if present else "NEGATIVE",
-                        reason=None,
+            try:
+                if parsed.mode == "CLASSIFICATION":
+                    name_to_id = {str(t["name"]): str(t["target_id"]) for t in batch_targets}
+                    judgments = [
+                        ViewJudgment(
+                            target_id=name_to_id[name],
+                            status="POSITIVE" if present else "NEGATIVE",
+                            reason=None,
+                        )
+                        for name, present in (parsed.classifications or {}).items()
+                    ]
+                    evaluated_dets = []
+                else:
+                    evaluated_dets, judgments = evaluate_detection_batch(
+                        parsed.detections,
+                        batch_targets=batch_targets,
+                        tile=tile,
+                        sent_size=sent_size,
+                        frame_size=(frame.width, frame.height),
+                        config=guardrail_config,
                     )
-                    for name, present in (parsed.classifications or {}).items()
-                ]
-                evaluated_dets = []
-            else:
-                evaluated_dets, judgments = evaluate_detection_batch(
-                    parsed.detections,
-                    batch_targets=batch_targets,
-                    tile=tile,
-                    sent_size=sent_size,
-                    frame_size=(frame.width, frame.height),
-                    config=guardrail_config,
+            except Exception as exc:
+                return _batch_error(
+                    err_code="INTERNAL_ERROR",
+                    err_msg=f"护栏评估异常: {exc}",
+                    finish_reason=call_result.finish_reason,
+                    latency_ms=call_result.latency_ms,
+                    prompt_tokens=call_result.prompt_tokens,
+                    completion_tokens=call_result.completion_tokens,
+                    raw_text=raw_text,
                 )
 
             return {
@@ -1143,7 +1275,7 @@ class PlaygroundService:
             for tile in tiles
             for batch_idx, batch_targets in enumerate(target_batches)
         ]
-        batch_outcomes = await asyncio.gather(*batch_jobs)
+        batch_outcomes = await _gather_structured(batch_jobs)
         batch_outcomes.sort(key=lambda item: (item["tile_index"], item["batch_index"]))
 
         all_detections: list[dict[str, Any]] = []
@@ -1307,8 +1439,8 @@ class PlaygroundService:
 
         if mode == "FREE_PROMPT":
             assert prompt is not None
-            frame_results = await asyncio.gather(
-                *(
+            frame_results = await _gather_structured(
+                [
                     self._run_free_prompt_frame(
                         session_id=session_id,
                         session_dir=session_dir,
@@ -1319,11 +1451,11 @@ class PlaygroundService:
                         system_prompt=system_prompt,
                     )
                     for frame in frames
-                )
+                ]
             )
         else:
-            frame_results = await asyncio.gather(
-                *(
+            frame_results = await _gather_structured(
+                [
                     self._run_target_simulation_frame(
                         session_id=session_id,
                         session_dir=session_dir,
@@ -1338,7 +1470,7 @@ class PlaygroundService:
                         batch_size=batch_size,
                     )
                     for frame in frames
-                )
+                ]
             )
 
         frame_list = list(frame_results)
@@ -1467,8 +1599,8 @@ class PlaygroundService:
             )
             effective_batch_size = max(1, effective_batch_size)
 
-            results = await asyncio.gather(
-                *(
+            results = await _gather_structured(
+                [
                     self._run_single_endpoint(
                         session_id=session_id,
                         session_dir=session.session_dir,
@@ -1485,7 +1617,7 @@ class PlaygroundService:
                         batch_size=effective_batch_size,
                     )
                     for endpoint in endpoints
-                )
+                ]
             )
 
             return {

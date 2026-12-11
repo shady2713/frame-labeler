@@ -11,10 +11,16 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from frame_labeler.api.routes.exports import get_export_lock_state
-from frame_labeler.api.routes.system import is_disk_full, mark_enospc
+from frame_labeler.api.routes.system import (
+    clear_pending_frame_cleanup,
+    get_pending_frame_cleanups,
+    is_disk_full,
+    mark_enospc,
+    record_pending_frame_cleanup,
+)
 from frame_labeler.api.schemas import (
     TaskAppendTargetsRequest,
     TaskCreateRequest,
@@ -42,6 +48,7 @@ from frame_labeler.scheduler.batching import (
 from frame_labeler.scheduler.state_machine import (
     InvalidTaskConfigError,
     LowDiskSpaceError,
+    ServiceShuttingDownError,
     TaskConflictError,
     TaskNotFoundError,
 )
@@ -57,6 +64,8 @@ def _translate_domain_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, TaskConflictError):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ServiceShuttingDownError):
+        return HTTPException(status_code=503, detail=str(exc))
     if isinstance(exc, LowDiskSpaceError):
         return HTTPException(status_code=507, detail=str(exc))
     if isinstance(
@@ -305,7 +314,11 @@ async def sample_test_task(payload: TaskSampleTestRequest, request: Request) -> 
             allow_mixed_endpoints=payload.allow_mixed_endpoints,
             coord_space=payload.coord_space,
             blank_filter=payload.blank_filter,
-            guardrails=payload.guardrails.model_dump() if payload.guardrails is not None else None,
+            guardrails=(
+                payload.guardrails.model_dump(exclude_unset=True)
+                if payload.guardrails is not None
+                else None
+            ),
         )
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
@@ -379,7 +392,9 @@ async def create_task(payload: TaskCreateRequest, request: Request) -> dict[str,
         "nms_iou": inference_defaults.get("nms_iou", 0.50),
     }
     guardrails = (
-        payload.guardrails.model_dump() if payload.guardrails is not None else default_guardrails
+        {**default_guardrails, **payload.guardrails.model_dump(exclude_unset=True)}
+        if payload.guardrails is not None
+        else default_guardrails
     )
     max_retries = (
         payload.max_retries
@@ -463,26 +478,63 @@ def get_task(task_id: str, request: Request) -> dict[str, Any]:
     return summary
 
 
-@router.delete("/{task_id}", status_code=204)
+@router.delete("/{task_id}", response_model=None)
 def delete_task(task_id: str, request: Request) -> Response:
     engine = request.app.state.task_engine
+    state = request.app.state
     active_exports, active_exports_lock = get_export_lock_state(request.app)
     has_active_runner = getattr(engine, "has_active_runner", None)
     try:
-        engine.state_machine.delete_task(
+        cleanup_result = engine.state_machine.delete_task(
             task_id,
             active_exports=active_exports,
             active_exports_lock=active_exports_lock,
             has_active_runner=has_active_runner,
         )
+    except TaskNotFoundError as exc:
+        pending, lock = get_pending_frame_cleanups(state)
+        with lock:
+            is_pending_cleanup = task_id in pending
+        if not is_pending_cleanup:
+            raise _translate_domain_error(exc) from exc
+        cleanup_result = engine.state_machine.cleanup_task_frames_dir(task_id)
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
-    return Response(status_code=204)
+
+    if cleanup_result.cleanup_status == "CLEANED":
+        clear_pending_frame_cleanup(state, task_id)
+        return Response(status_code=204)
+
+    record_pending_frame_cleanup(
+        state,
+        task_id=task_id,
+        remaining_path=cleanup_result.remaining_path,
+        error=cleanup_result.error,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "task_id": task_id,
+            "deleted": True,
+            "cleanup_status": cleanup_result.cleanup_status,
+            "remaining_path": cleanup_result.remaining_path,
+            "error": cleanup_result.error,
+            "message": (
+                f"任务记录已删除，但物理帧目录清理失败（{cleanup_result.remaining_path}）："
+                f"{cleanup_result.error}。排除故障后可重试删除或调用清理接口释放空间。"
+            ),
+        },
+    )
 
 
 @router.post("/{task_id}/start")
 async def start_task(task_id: str, request: Request) -> dict[str, Any]:
-    engine = request.app.state.task_engine
+    state = request.app.state
+    if getattr(state, "shutdown_requested", False) or getattr(
+        state, "shutdown_in_progress", False
+    ):
+        raise HTTPException(status_code=503, detail="服务正在停服，拒绝启动或继续任务")
+    engine = state.task_engine
     try:
         return await engine.start_task(task_id)
     except Exception as exc:
@@ -500,7 +552,12 @@ async def pause_task(task_id: str, request: Request) -> dict[str, Any]:
 
 @router.post("/{task_id}/resume")
 async def resume_task(task_id: str, request: Request) -> dict[str, Any]:
-    engine = request.app.state.task_engine
+    state = request.app.state
+    if getattr(state, "shutdown_requested", False) or getattr(
+        state, "shutdown_in_progress", False
+    ):
+        raise HTTPException(status_code=503, detail="服务正在停服，拒绝启动或继续任务")
+    engine = state.task_engine
     try:
         return await engine.resume_task(task_id)
     except Exception as exc:
