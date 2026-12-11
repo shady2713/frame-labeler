@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
+from threading import Lock
 from typing import Any, Literal
 
 import httpx
@@ -21,9 +22,11 @@ from frame_labeler.security.secrets import (
     SecretBindingError,
     SecretStore,
     normalize_base_url,
+    validate_api_key,
 )
 
 router = APIRouter(prefix="/api", tags=["endpoints"])
+_ENDPOINT_MUTATION_LOCK_INIT_GUARD = Lock()
 
 EndpointMode = Literal["DETECTION", "CLASSIFICATION"]
 
@@ -117,8 +120,12 @@ class EndpointCreateRequest(BaseModel):
             return None
         if not isinstance(v, str):
             raise ValueError("api_key 必须为字符串")
+        if any(ch in v for ch in ("\r", "\n", "\x00")):
+            raise ValueError("api_key 不能包含换行符或空字符")
         cleaned = v.strip()
-        return cleaned or None
+        if not cleaned:
+            return None
+        return validate_api_key(cleaned)
 
     @model_validator(mode="after")
     def _finalize_parser(self) -> "EndpointCreateRequest":
@@ -179,8 +186,12 @@ class EndpointUpdateRequest(BaseModel):
             return None
         if not isinstance(v, str):
             raise ValueError("api_key 必须为字符串")
+        if any(ch in v for ch in ("\r", "\n", "\x00")):
+            raise ValueError("api_key 不能包含换行符或空字符")
         cleaned = v.strip()
-        return cleaned or None
+        if not cleaned:
+            return None
+        return validate_api_key(cleaned)
 
     @model_validator(mode="after")
     def _validate_combination(self) -> "EndpointUpdateRequest":
@@ -210,6 +221,17 @@ def get_secret_store(request: Request) -> SecretStore:
         store = SecretStore(request.app.state.config.data_dir / "secrets.json")
         request.app.state.secret_store = store
     return store
+
+
+def _get_endpoint_mutation_lock(request: Request) -> Lock:
+    lock = getattr(request.app.state, "endpoint_mutation_lock", None)
+    if lock is None:
+        with _ENDPOINT_MUTATION_LOCK_INIT_GUARD:
+            lock = getattr(request.app.state, "endpoint_mutation_lock", None)
+            if lock is None:
+                lock = Lock()
+                request.app.state.endpoint_mutation_lock = lock
+    return lock
 
 
 def _serialize_endpoint(
@@ -390,142 +412,160 @@ def update_endpoint(
     db = request.app.state.database
     secret_store = get_secret_store(request)
 
-    with db.read_snapshot() as conn:
-        existing_row = _fetch_endpoint_row(conn, endpoint_id)
-        if existing_row is None:
-            raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
-        existing = dict(existing_row)
+    with _get_endpoint_mutation_lock(request):
+        with db.read_snapshot() as conn:
+            existing_row = _fetch_endpoint_row(conn, endpoint_id)
+            if existing_row is None:
+                raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
+            existing = dict(existing_row)
 
-        new_name = payload.name if payload.name is not None else str(existing["name"])
-        new_url = (
-            payload.base_url
-            if payload.base_url is not None
-            else _canonical_stored_url(str(existing["base_url"]))
-        )
-        new_model = payload.model if payload.model is not None else str(existing["model"])
-        new_mode = payload.mode if payload.mode is not None else str(existing["mode"])
-        new_parser = (
-            payload.parser_profile
-            if payload.parser_profile is not None
-            else str(existing["parser_profile"])
-        )
-        new_conc = (
-            payload.max_concurrency
-            if payload.max_concurrency is not None
-            else int(existing["max_concurrency"])
-        )
-        new_timeout = (
-            payload.timeout_sec if payload.timeout_sec is not None else int(existing["timeout_sec"])
-        )
-        new_edge = (
-            payload.max_image_edge
-            if payload.max_image_edge is not None
-            else int(existing["max_image_edge"])
-        )
-        new_enabled = (
-            payload.enabled if payload.enabled is not None else bool(existing["enabled"])
-        )
-
-        if bool(existing["archived"]) and new_enabled:
-            raise HTTPException(status_code=400, detail="已归档退役的模型节点不可重新启用")
-
-        try:
-            _validate_mode_parser_pair(new_mode, new_parser)
-        except ValueError as exc:
-            return JSONResponse(
-                {
-                    "error_code": "VALIDATION_ERROR",
-                    "message": str(exc),
-                    "detail": [
-                        {
-                            "loc": ["body", "parser_profile"],
-                            "msg": str(exc),
-                            "type": "value_error",
-                        }
-                    ],
-                },
-                status_code=422,
+            new_name = payload.name if payload.name is not None else str(existing["name"])
+            new_url = (
+                payload.base_url
+                if payload.base_url is not None
+                else _canonical_stored_url(str(existing["base_url"]))
+            )
+            new_model = payload.model if payload.model is not None else str(existing["model"])
+            new_mode = payload.mode if payload.mode is not None else str(existing["mode"])
+            new_parser = (
+                payload.parser_profile
+                if payload.parser_profile is not None
+                else str(existing["parser_profile"])
+            )
+            new_conc = (
+                payload.max_concurrency
+                if payload.max_concurrency is not None
+                else int(existing["max_concurrency"])
+            )
+            new_timeout = (
+                payload.timeout_sec
+                if payload.timeout_sec is not None
+                else int(existing["timeout_sec"])
+            )
+            new_edge = (
+                payload.max_image_edge
+                if payload.max_image_edge is not None
+                else int(existing["max_image_edge"])
+            )
+            new_enabled = (
+                payload.enabled if payload.enabled is not None else bool(existing["enabled"])
             )
 
-        if new_name != str(existing["name"]):
-            dup = conn.execute(
-                "SELECT 1 FROM endpoints WHERE name = ? AND endpoint_id != ?",
-                (new_name, endpoint_id),
-            ).fetchone()
-            if dup is not None:
-                raise HTTPException(status_code=409, detail=f"模型节点名称已存在: {new_name}")
+            if bool(existing["archived"]) and new_enabled:
+                raise HTTPException(status_code=400, detail="已归档退役的模型节点不可重新启用")
 
-    old_url = _canonical_stored_url(str(existing["base_url"]))
-    old_ver = int(existing["config_version"])
-    url_changed = new_url != old_url
-    had_key = secret_store.has_api_key(endpoint_id)
-
-    # Step 1: If base_url changed or clear_api_key is requested, delete old secret + fsync FIRST
-    # so any crash before or after DB commit can NEVER send the old key to the new base_url.
-    if url_changed or payload.clear_api_key:
-        secret_store.delete_api_key(endpoint_id)
-
-    # Step 2: Atomically update endpoints table and increment config_version inside write_tx().
-    now = utc_now()
-    try:
-        with db.write_tx() as conn:
-            updated_count = conn.execute(
-                """
-                UPDATE endpoints
-                SET name = ?,
-                    base_url = ?,
-                    model = ?,
-                    mode = ?,
-                    parser_profile = ?,
-                    max_concurrency = ?,
-                    timeout_sec = ?,
-                    max_image_edge = ?,
-                    config_version = config_version + 1,
-                    enabled = ?,
-                    updated_at = ?
-                WHERE endpoint_id = ? AND config_version = ?
-                """,
-                (
-                    new_name,
-                    new_url,
-                    new_model,
-                    new_mode,
-                    new_parser,
-                    new_conc,
-                    new_timeout,
-                    new_edge,
-                    1 if new_enabled else 0,
-                    now,
-                    endpoint_id,
-                    old_ver,
-                ),
-            ).rowcount
-            if updated_count != 1:
-                raise HTTPException(
-                    status_code=409, detail="模型节点已被并发更新，请刷新后重试"
+            try:
+                _validate_mode_parser_pair(new_mode, new_parser)
+            except ValueError as exc:
+                return JSONResponse(
+                    {
+                        "error_code": "VALIDATION_ERROR",
+                        "message": str(exc),
+                        "detail": [
+                            {
+                                "loc": ["body", "parser_profile"],
+                                "msg": str(exc),
+                                "type": "value_error",
+                            }
+                        ],
+                    },
+                    status_code=422,
                 )
-            updated_row = _fetch_endpoint_row(conn, endpoint_id)
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(status_code=409, detail=f"模型节点名称已存在: {new_name}") from exc
 
-    assert updated_row is not None
-    new_ver = int(updated_row["config_version"])
+            if new_name != str(existing["name"]):
+                dup = conn.execute(
+                    "SELECT 1 FROM endpoints WHERE name = ? AND endpoint_id != ?",
+                    (new_name, endpoint_id),
+                ).fetchone()
+                if dup is not None:
+                    raise HTTPException(status_code=409, detail=f"模型节点名称已存在: {new_name}")
 
-    # Step 3: Bind new secret or rebind preserved secret (only when base_url is unchanged).
-    if payload.api_key is not None:
-        secret_store.set_api_key(endpoint_id, payload.api_key, new_url, new_ver)
-    elif not url_changed and not payload.clear_api_key and had_key:
+        old_url = _canonical_stored_url(str(existing["base_url"]))
+        old_ver = int(existing["config_version"])
+        url_changed = new_url != old_url
+        had_key = secret_store.has_api_key(endpoint_id)
+
+        # Pre-validate preserved secret binding BEFORE mutating DB config_version so a
+        # pre-existing binding mismatch fails closed with 409 without advancing DB version.
+        if not url_changed and payload.api_key is None and not payload.clear_api_key and had_key:
+            try:
+                secret_store.get_bound_api_key(endpoint_id, old_url, old_ver)
+            except SecretBindingError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        # Step 1: If base_url changed or clear_api_key is requested, delete old secret + fsync FIRST
+        # so any crash before or after DB commit can NEVER send the old key to the new base_url.
+        if url_changed or payload.clear_api_key:
+            secret_store.delete_api_key(endpoint_id)
+
+        # Step 2: Atomically update endpoints table and increment config_version inside write_tx().
+        now = utc_now()
         try:
-            secret_store.rebind_api_key_version(
-                endpoint_id,
-                new_url,
-                expected_old_version=old_ver,
-                new_config_version=new_ver,
-            )
-        except SecretBindingError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            with db.write_tx() as conn:
+                updated_count = conn.execute(
+                    """
+                    UPDATE endpoints
+                    SET name = ?,
+                        base_url = ?,
+                        model = ?,
+                        mode = ?,
+                        parser_profile = ?,
+                        max_concurrency = ?,
+                        timeout_sec = ?,
+                        max_image_edge = ?,
+                        config_version = config_version + 1,
+                        enabled = ?,
+                        updated_at = ?
+                    WHERE endpoint_id = ? AND config_version = ?
+                    """,
+                    (
+                        new_name,
+                        new_url,
+                        new_model,
+                        new_mode,
+                        new_parser,
+                        new_conc,
+                        new_timeout,
+                        new_edge,
+                        1 if new_enabled else 0,
+                        now,
+                        endpoint_id,
+                        old_ver,
+                    ),
+                ).rowcount
+                if updated_count != 1:
+                    raise HTTPException(
+                        status_code=409, detail="模型节点已被并发更新，请刷新后重试"
+                    )
+                updated_row = _fetch_endpoint_row(conn, endpoint_id)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409, detail=f"模型节点名称已存在: {new_name}"
+            ) from exc
 
-    return _serialize_endpoint(updated_row, secret_store)
+        assert updated_row is not None
+        new_ver = int(updated_row["config_version"])
+
+        # Step 3: Bind new secret or rebind preserved secret (only when base_url is unchanged).
+        if payload.api_key is not None:
+            secret_store.set_api_key(endpoint_id, payload.api_key, new_url, new_ver)
+        elif not url_changed and not payload.clear_api_key and had_key:
+            try:
+                secret_store.rebind_api_key_version(
+                    endpoint_id,
+                    new_url,
+                    expected_old_version=old_ver,
+                    new_config_version=new_ver,
+                )
+            except SecretBindingError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        updated = _serialize_endpoint(updated_row, secret_store)
+        limiter_pool = getattr(request.app.state, "limiter_pool", None)
+        set_limit = getattr(limiter_pool, "set_limit", None)
+        if callable(set_limit):
+            set_limit(endpoint_id, updated["max_concurrency"])
+        return updated
 
 
 @router.post("/endpoints/{endpoint_id}/archive")
@@ -535,22 +575,23 @@ def archive_endpoint(endpoint_id: str, request: Request) -> dict[str, Any]:
     secret_store = get_secret_store(request)
     now = utc_now()
 
-    with db.write_tx() as conn:
-        row = _fetch_endpoint_row(conn, endpoint_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
-        conn.execute(
-            """
-            UPDATE endpoints
-            SET archived = 1, enabled = 0, updated_at = ?
-            WHERE endpoint_id = ?
-            """,
-            (now, endpoint_id),
-        )
-        updated = _fetch_endpoint_row(conn, endpoint_id)
+    with _get_endpoint_mutation_lock(request):
+        with db.write_tx() as conn:
+            row = _fetch_endpoint_row(conn, endpoint_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
+            conn.execute(
+                """
+                UPDATE endpoints
+                SET archived = 1, enabled = 0, updated_at = ?
+                WHERE endpoint_id = ?
+                """,
+                (now, endpoint_id),
+            )
+            updated = _fetch_endpoint_row(conn, endpoint_id)
 
-    assert updated is not None
-    return _serialize_endpoint(updated, secret_store)
+        assert updated is not None
+        return _serialize_endpoint(updated, secret_store)
 
 
 @router.delete("/endpoints/{endpoint_id}", status_code=204)
@@ -559,31 +600,32 @@ def delete_endpoint(endpoint_id: str, request: Request) -> Response:
     db = request.app.state.database
     secret_store = get_secret_store(request)
 
-    try:
-        with db.write_tx() as conn:
-            row = _fetch_endpoint_row(conn, endpoint_id)
-            if row is None:
-                raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
-            refs = _find_endpoint_references(conn, endpoint_id)
-            if any(count > 0 for count in refs.values()):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "该模型节点已被历史任务或推理记录引用（"
-                        f"tasks={refs['tasks']}, frame_batches={refs['frame_batches']}, "
-                        f"detections={refs['detections']}），禁止物理删除，"
-                        "请改用“归档退役”（archive）保留溯源"
-                    ),
-                )
-            conn.execute("DELETE FROM endpoints WHERE endpoint_id = ?", (endpoint_id,))
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="该模型节点存在数据库外键引用，禁止物理删除，请改用“归档退役”（archive）保留溯源",
-        ) from exc
+    with _get_endpoint_mutation_lock(request):
+        try:
+            with db.write_tx() as conn:
+                row = _fetch_endpoint_row(conn, endpoint_id)
+                if row is None:
+                    raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
+                refs = _find_endpoint_references(conn, endpoint_id)
+                if any(count > 0 for count in refs.values()):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "该模型节点已被历史任务或推理记录引用（"
+                            f"tasks={refs['tasks']}, frame_batches={refs['frame_batches']}, "
+                            f"detections={refs['detections']}），禁止物理删除，"
+                            "请改用“归档退役”（archive）保留溯源"
+                        ),
+                    )
+                conn.execute("DELETE FROM endpoints WHERE endpoint_id = ?", (endpoint_id,))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="该模型节点存在数据库外键引用，禁止物理删除，请改用“归档退役”（archive）保留溯源",
+            ) from exc
 
-    secret_store.delete_api_key(endpoint_id)
-    return Response(status_code=204)
+        secret_store.delete_api_key(endpoint_id)
+        return Response(status_code=204)
 
 
 @asynccontextmanager

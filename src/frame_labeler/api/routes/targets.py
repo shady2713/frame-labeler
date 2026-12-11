@@ -26,6 +26,9 @@ MAX_IMPORT_BYTES = 10 * 1024 * 1024  # 10 MB safety cap for CSV/TXT uploads
 
 VALID_CONFLICT_STRATEGIES = frozenset({"skip", "update", "error"})
 VALID_IMPORT_FORMATS = frozenset({"auto", "csv", "txt"})
+RESERVED_TARGET_NAMES: frozenset[str] = frozenset(
+    {"file_name", "split", "video_id", "partial_coverage"}
+)
 
 _HEADER_ALIASES: dict[str, str] = {
     "target_id": "target_id",
@@ -59,6 +62,8 @@ def _normalize_name(value: str) -> str:
         raise ValueError("目标名称不能为空")
     if len(cleaned) > MAX_NAME_LENGTH:
         raise ValueError(f"目标名称长度不能超过 {MAX_NAME_LENGTH} 个字符")
+    if cleaned in RESERVED_TARGET_NAMES:
+        raise ValueError(f"目标名称不能使用导出保留列名: {cleaned}")
     return cleaned
 
 
@@ -268,9 +273,56 @@ def _detect_auto_format(text: str) -> str:
         if _detect_csv_header(first_cells) is not None:
             return "csv"
 
-    if any(line.lstrip().startswith("#") or "\t" in line for line in lines):
+    in_quotes = False
+    has_unquoted_comment = False
+    has_unquoted_tab = False
+    has_unquoted_comma = False
+
+    for line in text.splitlines():
+        if not in_quotes:
+            stripped = line.lstrip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                has_unquoted_comment = True
+                continue
+
+        at_field_start = not in_quotes
+        idx = 0
+        length = len(line)
+        while idx < length:
+            ch = line[idx]
+            if in_quotes:
+                if ch == '"':
+                    if idx + 1 < length and line[idx + 1] == '"':
+                        idx += 2
+                        continue
+                    in_quotes = False
+                idx += 1
+            else:
+                if ch == '"' and at_field_start:
+                    in_quotes = True
+                    at_field_start = False
+                elif ch == ",":
+                    has_unquoted_comma = True
+                    at_field_start = True
+                elif ch == "\t":
+                    has_unquoted_tab = True
+                    at_field_start = False
+                else:
+                    at_field_start = False
+                idx += 1
+
+    if in_quotes:
+        if any(line.lstrip().startswith("#") or "\t" in line for line in lines):
+            return "txt"
+        if any("," in line for line in lines):
+            return "csv"
         return "txt"
-    if any("," in line for line in lines):
+
+    if has_unquoted_comment or has_unquoted_tab:
+        return "txt"
+    if has_unquoted_comma:
         return "csv"
     return "txt"
 
@@ -289,6 +341,8 @@ def _validate_parsed_fields(
         return None, {"row": row_num, "raw": raw_line, "reason": "EMPTY_NAME"}
     if len(name) > MAX_NAME_LENGTH:
         return None, {"row": row_num, "raw": raw_line, "reason": "NAME_TOO_LONG"}
+    if name in RESERVED_TARGET_NAMES:
+        return None, {"row": row_num, "raw": raw_line, "reason": "RESERVED_NAME"}
 
     group_raw = raw_group if raw_group is not None else ""
     if _has_forbidden_single_line_chars(group_raw):
@@ -379,6 +433,7 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
 
     parsed_rows: list[_ParsedImportRow] = []
     errors: list[dict[str, Any]] = []
+    header_map: dict[str, int] | None = None
     saw_first_data = False
 
     for row_num, raw_line in enumerate(text.splitlines(), start=1):
@@ -386,8 +441,9 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
         if not stripped or stripped.startswith("#"):
             continue
 
-        if "\t" in raw_line:
-            parts = raw_line.split("\t", 2)
+        is_tsv = "\t" in raw_line
+        if is_tsv:
+            parts = raw_line.split("\t")
         elif "," in raw_line:
             try:
                 csv_rows = list(csv.reader([raw_line]))
@@ -400,16 +456,39 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
 
         if not saw_first_data:
             saw_first_data = True
-            if len(parts) >= 2 and _detect_csv_header(parts) is not None:
-                continue
+            if len(parts) >= 2:
+                detected = _detect_csv_header(parts)
+                if detected is not None:
+                    header_map = detected
+                    continue
 
-        raw_name = parts[0] if len(parts) >= 1 else ""
-        raw_group = parts[1] if len(parts) >= 2 else ""
-        raw_desc = (
-            ",".join(parts[2:])
-            if len(parts) > 3
-            else (parts[2] if len(parts) == 3 else "")
-        )
+        if header_map is not None:
+            name_idx = header_map["name"]
+            group_idx = header_map.get("group_name")
+            desc_idx = header_map.get("description")
+            raw_name = parts[name_idx] if name_idx < len(parts) else ""
+            raw_group = (
+                parts[group_idx]
+                if group_idx is not None and group_idx < len(parts)
+                else ""
+            )
+            raw_desc = (
+                parts[desc_idx]
+                if desc_idx is not None and desc_idx < len(parts)
+                else ""
+            )
+        else:
+            trimmed_parts = list(parts)
+            while len(trimmed_parts) > 3 and not trimmed_parts[-1].strip():
+                trimmed_parts.pop()
+            raw_name = trimmed_parts[0] if len(trimmed_parts) >= 1 else ""
+            raw_group = trimmed_parts[1] if len(trimmed_parts) >= 2 else ""
+            overflow_sep = "\t" if is_tsv else ","
+            raw_desc = (
+                overflow_sep.join(trimmed_parts[2:])
+                if len(trimmed_parts) > 3
+                else (trimmed_parts[2] if len(trimmed_parts) == 3 else "")
+            )
 
         item, err = _validate_parsed_fields(row_num, raw_name, raw_group, raw_desc, raw_line)
         if err is not None:

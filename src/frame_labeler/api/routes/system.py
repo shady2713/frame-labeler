@@ -3,7 +3,10 @@ import json
 import os
 import shutil
 import sqlite3
+import uuid
 from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 
@@ -64,25 +67,83 @@ def _database_status(database: Database) -> dict:
     }
 
 
+def mark_enospc(state: Any, data_dir: Path | None = None) -> None:
+    """Latch ENOSPC state and record free bytes at latch time as recovery baseline."""
+    state.enospc = True
+    target_dir = data_dir
+    if target_dir is None:
+        config = getattr(state, "config", None)
+        target_dir = getattr(config, "data_dir", None)
+    baseline: int | None = None
+    if target_dir is not None:
+        try:
+            baseline = shutil.disk_usage(target_dir).free
+        except OSError:
+            baseline = None
+    state.enospc_free_bytes = baseline
+
+
+def _probe_disk_writable(tmp_dir: Path) -> bool:
+    """Verify tmp_dir can create, write, fsync, and remove a tiny probe file."""
+    if tmp_dir.is_symlink():
+        return False
+    probe_path = tmp_dir / f".enospc-probe-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(probe_path, flags, 0o600)
+        try:
+            os.write(fd, b"ok")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        probe_path.unlink()
+    except OSError:
+        try:
+            probe_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    return True
+
+
 @router.get("/system/status")
 def system_status(request: Request) -> dict:
     state = request.app.state
     config = state.config
+    db_ok = True
     try:
         details = _database_status(state.database)
     except (OSError, sqlite3.Error) as error:
         if not is_disk_full(error):
             raise
-        state.enospc = True
+        db_ok = False
+        mark_enospc(state, config.data_dir)
         details = dict.fromkeys(
             ("active_task", "restart_paused_tasks", "missing_frames", "min_free_disk_gb")
         )
 
     free_bytes = shutil.disk_usage(config.data_dir).free
+    threshold_gb = details["min_free_disk_gb"]
+    if not state.enospc:
+        state.enospc_free_bytes = None
+    else:
+        enospc_free_bytes = getattr(state, "enospc_free_bytes", None)
+        if (
+            db_ok
+            and threshold_gb is not None
+            and free_bytes > 0
+            and free_bytes >= threshold_gb * BYTES_PER_GB
+            and (enospc_free_bytes is None or free_bytes > enospc_free_bytes)
+            and _probe_disk_writable(config.tmp_dir)
+        ):
+            state.enospc = False
+            state.enospc_free_bytes = None
+
     full = state.enospc or free_bytes == 0
-    low = details["min_free_disk_gb"] is not None and (
-        free_bytes < details["min_free_disk_gb"] * BYTES_PER_GB
-    )
+    low = threshold_gb is not None and free_bytes < threshold_gb * BYTES_PER_GB
     return {
         **health(),
         "status": "shutting_down" if state.shutdown_requested else "running",

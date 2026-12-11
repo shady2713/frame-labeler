@@ -19,7 +19,7 @@ from frame_labeler.api.routes.exports import router as exports_router
 from frame_labeler.api.routes.playground import router as playground_router
 from frame_labeler.api.routes.review import router as review_router
 from frame_labeler.api.routes.settings import router as settings_router
-from frame_labeler.api.routes.system import is_disk_full, router
+from frame_labeler.api.routes.system import is_disk_full, mark_enospc, router
 from frame_labeler.api.routes.targets import router as targets_router
 from frame_labeler.api.routes.tasks import router as tasks_router
 from frame_labeler.config import Config
@@ -87,6 +87,10 @@ def create_app(
                         seen_targets.add(id(handler))
                         handler.addFilter(scrub_filter)
                         attached_filter_targets.append(handler)
+            if logging.lastResort is not None and id(logging.lastResort) not in seen_targets:
+                seen_targets.add(id(logging.lastResort))
+                logging.lastResort.addFilter(scrub_filter)
+                attached_filter_targets.append(logging.lastResort)
 
             existing_limiter = getattr(app.state, "limiter_pool", None)
             limiter_pool = (
@@ -103,7 +107,7 @@ def create_app(
             task_engine = TaskEngine(
                 config,
                 database,
-                on_enospc=lambda: setattr(app.state, "enospc", True),
+                on_enospc=lambda: mark_enospc(app.state, config.data_dir),
                 enospc_provider=lambda: bool(getattr(app.state, "enospc", False)),
                 limiter_pool=limiter_pool,
                 api_key_provider=_resolve_task_api_key,
@@ -126,7 +130,10 @@ def create_app(
                 app.state.active_exports = {}
             if getattr(app.state, "active_exports_lock", None) is None:
                 app.state.active_exports_lock = Lock()
+            if getattr(app.state, "endpoint_mutation_lock", None) is None:
+                app.state.endpoint_mutation_lock = Lock()
             app.state.enospc = False
+            app.state.enospc_free_bytes = None
             app.state.shutdown_requested = False
             yield
         finally:
@@ -145,6 +152,7 @@ def create_app(
     app.state.shutdown_lock = Lock()
     app.state.active_exports = {}
     app.state.active_exports_lock = Lock()
+    app.state.endpoint_mutation_lock = Lock()
     app.add_middleware(CSRFMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -170,7 +178,7 @@ def create_app(
     @app.exception_handler(sqlite3.Error)
     async def server_error(request: Request, error: Exception) -> JSONResponse:
         if is_disk_full(error):
-            request.app.state.enospc = True
+            mark_enospc(request.app.state, request.app.state.config.data_dir)
             return error_response(507, "ENOSPC", "磁盘已满")
         logger.error("Request failed", exc_info=error)
         return error_response(500, "INTERNAL_SERVER_ERROR", "服务处理请求失败")

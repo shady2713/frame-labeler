@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${LC_ALL:-}" ]]; then
+    export LANG="${LANG:-$LC_ALL}"
+    export LC_CTYPE="${LC_CTYPE:-$LC_ALL}"
+    export LC_MESSAGES="${LC_MESSAGES:-$LC_ALL}"
+    unset LC_ALL
+fi
+export LC_NUMERIC=C
 
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 env_file="${LAUNCHER_ENV_FILE:-$HOME/.config/frame-labeler/launcher.env}"
 
 fail() {
+    exec 9>&-
     local message="$1"$'\n'"配置：$env_file"$'\n'"日志：$LOG_FILE"
     printf '%s\n' "$message" >&2
     if command -v zenity >/dev/null; then
-        zenity --error --no-markup --title="frame-labeler" --text="$message" 9>&- || true
+        zenity --error --no-markup --title="frame-labeler" --text="$message" || true
     elif command -v notify-send >/dev/null; then
-        notify-send --urgency=critical "frame-labeler" "$message" 9>&- || true
+        notify-send --urgency=critical "frame-labeler" "$message" || true
     fi
     exit 1
 }
@@ -70,9 +78,11 @@ open_browser() {
 }
 
 wait_for_service() {
-    local child_pid="${1:-}" initial_time="${EPOCHREALTIME/./}" remaining probe_time result
+    local child_pid="${1:-}" initial_time="${EPOCHREALTIME//[^0-9]/}" current_time remaining
+    local probe_time result
     while true; do
-        remaining=$((initial_time + 20000000 - ${EPOCHREALTIME/./}))
+        current_time="${EPOCHREALTIME//[^0-9]/}"
+        remaining=$((10#$initial_time + 20000000 - 10#$current_time))
         if ((remaining <= 0)); then
             fail "等待服务就绪超时（20 秒）。"
         fi
@@ -90,14 +100,15 @@ wait_for_service() {
 
         if [[ -n "$child_pid" ]] && ! kill -0 "$child_pid" 2>/dev/null; then
             local recent_log
-            recent_log=$(tail -c "+$((log_offset + 1))" -- "$LOG_FILE" | tail -n 12)
+            recent_log=$(tail -c "+$((log_offset + 1))" -- "$LOG_FILE" 2>/dev/null | tail -n 12 || true)
             if [[ "${recent_log,,}" == *"address already in use"* ]]; then
                 fail "端口 $PORT 已被其他服务占用。"$'\n'"$recent_log"
             fi
             fail "服务启动失败。${recent_log:+$'\n'$recent_log}"
         fi
 
-        remaining=$((initial_time + 20000000 - ${EPOCHREALTIME/./}))
+        current_time="${EPOCHREALTIME//[^0-9]/}"
+        remaining=$((10#$initial_time + 20000000 - 10#$current_time))
         if ((remaining > 250000)); then
             sleep 0.25
         elif ((remaining > 0)); then
