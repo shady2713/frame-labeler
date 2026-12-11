@@ -12,6 +12,9 @@ from urllib.parse import quote
 import pytest
 from PIL import Image, ImageChops
 
+from frame_labeler.inference.guardrails import TileRegion
+from frame_labeler.inference.openai_client import prepare_tile_image_url
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/phase0_probe_model.py"
 FIXTURES = ROOT / "tests/fixtures/phase0_model"
@@ -196,44 +199,100 @@ def test_payload_order_grid_geometry_and_batch_matrix(openai_server, tmp_path):
         "GRID_3X3": [(x, y, x + 285, y + 214) for y in (0, 181, 362) for x in (0, 242, 483)],
     }
     assert report["configuration"]["overlap"] == 0.15
+    assert report["configuration"]["image_format"] == "jpeg"
+    assert report["configuration"]["sent_image_format"] == "JPEG"
+    assert report["configuration"]["sent_image_mime_type"] == "image/jpeg"
+    assert report["configuration"]["jpeg_quality"] == 92
+    assert report["configuration"]["matches_production_encoding"] is True
+    assert report["configuration"]["production_deviation"] is None
+    assert report["configuration"]["encoding_deviations"] == []
     assert len(requests) == 42
     request_iter = iter(requests)
-    with Image.open(SAMPLE) as original:
-        for scenario in report["scenarios"]:
-            mode, size = scenario["tile_mode"], scenario["batch_size"]
-            batches = scenario["frames"][0]["batches"]
-            assert len(batches) == len(extents[mode]) * (2 if size == 2 else 1)
-            for batch in batches:
-                expected_extent = extents[mode][batch["tile_index"]]
-                assert batch["tile_extent"] == list(expected_extent)
-                request = next(request_iter)
-                payload = request["payload"]
-                assert request["path"] == "/v1/chat/completions"
-                assert payload["model"] == "probe-model"
-                assert payload["stream"] is False
-                assert len(payload["messages"]) == 1
-                message = payload["messages"][0]
-                assert message["role"] == "user"
-                assert [item["type"] for item in message["content"]] == ["image_url", "text"]
-                image_content, text_content = message["content"]
-                encoding, image_data = image_content["image_url"]["url"].split(",", 1)
-                assert encoding == "data:image/png;base64"
-                sent_size = (200, 150)
-                expected_image = original.crop(expected_extent).resize(
-                    sent_size, Image.Resampling.BILINEAR
-                )
-                with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
-                    assert sent.size == sent_size
-                    assert ImageChops.difference(sent, expected_image).getbbox() is None
-                # Targets are batched consecutively, even when the last batch is shorter.
-                targets = (
-                    ["A", "B", "C"]
-                    if size == 3
-                    else (["A", "B"] if batch["batch_index"] == 0 else ["C"])
-                )
-                assert batch["targets"] == targets
-                assert text_content["text"].splitlines()[0] == "Targets: " + json.dumps(targets)
+    for scenario in report["scenarios"]:
+        mode, size = scenario["tile_mode"], scenario["batch_size"]
+        batches = scenario["frames"][0]["batches"]
+        assert len(batches) == len(extents[mode]) * (2 if size == 2 else 1)
+        for batch in batches:
+            expected_extent = extents[mode][batch["tile_index"]]
+            assert batch["tile_extent"] == list(expected_extent)
+            request = next(request_iter)
+            payload = request["payload"]
+            assert request["path"] == "/v1/chat/completions"
+            assert payload["model"] == "probe-model"
+            assert payload["stream"] is False
+            assert len(payload["messages"]) == 1
+            message = payload["messages"][0]
+            assert message["role"] == "user"
+            assert [item["type"] for item in message["content"]] == ["image_url", "text"]
+            image_content, text_content = message["content"]
+            sent_url = image_content["image_url"]["url"]
+            encoding, image_data = sent_url.split(",", 1)
+            assert encoding == "data:image/jpeg;base64"
+            sent_size = (200, 150)
+            tile_region = TileRegion(
+                tile_index=batch["tile_index"],
+                left=expected_extent[0],
+                top=expected_extent[1],
+                width=expected_extent[2] - expected_extent[0],
+                height=expected_extent[3] - expected_extent[1],
+                is_grid=mode != "FULL",
+            )
+            prod_url, prod_size = prepare_tile_image_url(SAMPLE, tile_region, max_image_edge=200)
+            assert prod_size == sent_size
+            assert sent_url == prod_url
+            with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
+                assert sent.format == "JPEG"
+                assert sent.size == sent_size
+            # Targets are batched consecutively, even when the last batch is shorter.
+            targets = (
+                ["A", "B", "C"]
+                if size == 3
+                else (["A", "B"] if batch["batch_index"] == 0 else ["C"])
+            )
+            assert batch["targets"] == targets
+            assert text_content["text"].splitlines()[0] == "Targets: " + json.dumps(targets)
     assert next(request_iter, None) is None
+
+
+def test_image_format_png_opt_in_records_deviation(openai_server, tmp_path):
+    url, requests = openai_server(lambda *_: (200, completion()))
+    report, markdown, _ = run_probe(
+        tmp_path,
+        "--profile",
+        "json_bbox",
+        "--image-format",
+        "png",
+        "--max-image-edge",
+        200,
+        "--target",
+        "A",
+        SAMPLE,
+        base_url=url,
+    )
+    assert len(requests) == 1
+    cfg = report["configuration"]
+    assert cfg["image_format"] == "png"
+    assert cfg["sent_image_format"] == "PNG"
+    assert cfg["sent_image_mime_type"] == "image/png"
+    assert cfg["jpeg_quality"] is None
+    assert cfg["matches_production_encoding"] is False
+    assert cfg["production_deviation"] is not None
+    assert "png" in cfg["production_deviation"].lower()
+    assert len(cfg["encoding_deviations"]) == 1
+    assert "matches_production_encoding=False" in markdown
+    assert "Production encoding deviation" in markdown
+    assert "DEVIATION:" in markdown
+
+    image_content = requests[0]["payload"]["messages"][0]["content"][0]
+    encoding, image_data = image_content["image_url"]["url"].split(",", 1)
+    assert encoding == "data:image/png;base64"
+    sent_size = (200, 150)
+    with Image.open(SAMPLE) as original:
+        expected_image = original.convert("RGB").resize(sent_size, Image.Resampling.BILINEAR)
+    with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
+        assert sent.format == "PNG"
+        assert sent.size == sent_size
+        assert ImageChops.difference(sent, expected_image).getbbox() is None
 
 
 def test_blank_filter_comparison_and_requests(openai_server, tmp_path):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import math
@@ -10,7 +11,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 HASH_CHUNK_BYTES = 1024 * 1024
 SAMPLE_CHUNK_BYTES = 64 * 1024
@@ -60,6 +61,35 @@ class VideoProbeResult:
     rotation_deg: int
 
 
+@dataclass(frozen=True)
+class SourceCheckResult:
+    status: Literal["UNCHANGED", "CHANGED", "IO_ERROR"]
+    snapshot: FileStatSnapshot | None = None
+    error: str | None = None
+
+
+_IDENTITY_CHANGE_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.ENOENT,
+        errno.ENOTDIR,
+        errno.ELOOP,
+        errno.EISDIR,
+    }
+)
+
+
+def _is_identity_change_oserror(exc: OSError) -> bool:
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+        return True
+    return exc.errno in _IDENTITY_CHANGE_ERRNOS
+
+
+def _result_from_oserror(exc: OSError) -> SourceCheckResult:
+    if _is_identity_change_oserror(exc):
+        return SourceCheckResult(status="CHANGED", snapshot=None, error=str(exc))
+    return SourceCheckResult(status="IO_ERROR", snapshot=None, error=str(exc))
+
+
 def _snapshot_from_stat_result(st: os.stat_result) -> FileStatSnapshot:
     return FileStatSnapshot(
         file_dev=st.st_dev,
@@ -105,6 +135,78 @@ def _open_regular_nofollow(path: Path) -> Any:
         raise
 
 
+def verify_post_extract_status(
+    video_path: str | Path,
+    pre_stat: FileStatSnapshot,
+    *,
+    expected_sample_sha256: str | None = None,
+) -> SourceCheckResult:
+    """Post-extraction check classifying unchanged, confirmed change, and transient I/O errors."""
+    target_path = Path(video_path)
+    try:
+        post_stat = _lstat_regular_snapshot(target_path)
+    except OSError as exc:
+        return _result_from_oserror(exc)
+    if post_stat is None:
+        return SourceCheckResult(
+            status="CHANGED",
+            snapshot=None,
+            error="源视频不是常规文件或为符号链接",
+        )
+    if not stat_matches(
+        post_stat,
+        pre_stat.file_dev,
+        pre_stat.file_ino,
+        pre_stat.file_size_bytes,
+        pre_stat.mtime_ns,
+    ):
+        return SourceCheckResult(
+            status="CHANGED",
+            snapshot=None,
+            error="抽帧期间源视频元数据发生变化",
+        )
+    if expected_sample_sha256 is not None:
+        try:
+            with _open_regular_nofollow(target_path) as handle:
+                fstat_before = os.fstat(handle.fileno())
+                if not stat.S_ISREG(fstat_before.st_mode):
+                    return SourceCheckResult(
+                        status="CHANGED",
+                        snapshot=None,
+                        error="源视频不是常规文件",
+                    )
+                fd_stat = _snapshot_from_stat_result(fstat_before)
+                if fd_stat != pre_stat:
+                    return SourceCheckResult(
+                        status="CHANGED",
+                        snapshot=None,
+                        error="抽帧期间源视频状态发生变化",
+                    )
+                sample_digest = _sample_sha256_from_handle(handle, fd_stat.file_size_bytes)
+                fd_after = _snapshot_from_stat_result(os.fstat(handle.fileno()))
+                if fd_after != pre_stat:
+                    return SourceCheckResult(
+                        status="CHANGED",
+                        snapshot=None,
+                        error="抽帧后校验期间源视频状态发生变化",
+                    )
+            if _lstat_regular_snapshot(target_path) != pre_stat:
+                return SourceCheckResult(
+                    status="CHANGED",
+                    snapshot=None,
+                    error="抽帧后校验期间源视频被替换",
+                )
+        except OSError as exc:
+            return _result_from_oserror(exc)
+        if sample_digest != expected_sample_sha256:
+            return SourceCheckResult(
+                status="CHANGED",
+                snapshot=None,
+                error="抽帧后源视频抽样哈希不匹配",
+            )
+    return SourceCheckResult(status="UNCHANGED", snapshot=post_stat, error=None)
+
+
 def verify_post_extract_stat(
     path: Path,
     pre_stat: FileStatSnapshot,
@@ -112,38 +214,14 @@ def verify_post_extract_stat(
     expected_sample_sha256: str | None = None,
 ) -> bool:
     """Post-extraction check that source stat (and optional sample hash) did not change."""
-    try:
-        post_stat = _lstat_regular_snapshot(path)
-    except OSError:
-        return False
-    if post_stat is None or not stat_matches(
-        post_stat,
-        pre_stat.file_dev,
-        pre_stat.file_ino,
-        pre_stat.file_size_bytes,
-        pre_stat.mtime_ns,
-    ):
-        return False
-    if expected_sample_sha256 is not None:
-        try:
-            with _open_regular_nofollow(path) as handle:
-                fstat_before = os.fstat(handle.fileno())
-                if not stat.S_ISREG(fstat_before.st_mode):
-                    return False
-                fd_stat = _snapshot_from_stat_result(fstat_before)
-                if fd_stat != pre_stat:
-                    return False
-                sample_digest = _sample_sha256_from_handle(handle, fd_stat.file_size_bytes)
-                fd_after = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-                if fd_after != pre_stat:
-                    return False
-            if _lstat_regular_snapshot(path) != pre_stat:
-                return False
-        except OSError:
-            return False
-        if sample_digest != expected_sample_sha256:
-            return False
-    return True
+    return (
+        verify_post_extract_status(
+            path,
+            pre_stat,
+            expected_sample_sha256=expected_sample_sha256,
+        ).status
+        == "UNCHANGED"
+    )
 
 
 def _sample_sha256_from_handle(handle: Any, file_size: int) -> str:
@@ -200,7 +278,9 @@ def compute_file_fingerprint(path: Path) -> FileFingerprint:
     try:
         path_stat = take_stat_snapshot(path)
     except OSError as exc:
-        raise VideoProbeError("视频文件在校验期间发生变化") from exc
+        if _is_identity_change_oserror(exc):
+            raise VideoProbeError("视频文件在校验期间发生变化") from exc
+        raise
     if path_stat != st_before:
         raise VideoProbeError("视频文件在校验期间被替换")
 
@@ -212,6 +292,98 @@ def compute_file_fingerprint(path: Path) -> FileFingerprint:
         sha256=hasher.hexdigest(),
         sample_sha256=sample_digest,
     )
+
+
+def verify_source_status(
+    video_path: str | Path,
+    *,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    expected_size: int | None,
+    expected_mtime_ns: int | None,
+    expected_sample_sha256: str | None,
+    expected_sha256: str | None,
+    force_full_hash: bool = False,
+) -> SourceCheckResult:
+    """Atomically verify source integrity on a single no-follow FD with structured status.
+
+    Distinguishes confirmed source identity changes ("CHANGED": missing file, symlink,
+    non-regular file, or stat/hash mismatch) from transient/non-identity I/O errors
+    ("IO_ERROR": e.g. EIO, ESTALE, EACCES, ETIMEDOUT, or read failure during hashing).
+    """
+    target_path = Path(video_path)
+    try:
+        if _lstat_regular_snapshot(target_path) is None:
+            return SourceCheckResult(
+                status="CHANGED",
+                snapshot=None,
+                error="源视频不是常规文件或为符号链接",
+            )
+        with _open_regular_nofollow(target_path) as handle:
+            fstat_before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fstat_before.st_mode):
+                return SourceCheckResult(
+                    status="CHANGED",
+                    snapshot=None,
+                    error="源视频不是常规文件",
+                )
+            st_before = _snapshot_from_stat_result(fstat_before)
+            if _lstat_regular_snapshot(target_path) != st_before:
+                return SourceCheckResult(
+                    status="CHANGED",
+                    snapshot=None,
+                    error="源视频在校验期间发生变化",
+                )
+
+            current_sample = _sample_sha256_from_handle(handle, st_before.file_size_bytes)
+            st_after_sample = _snapshot_from_stat_result(os.fstat(handle.fileno()))
+            if st_after_sample != st_before or _lstat_regular_snapshot(target_path) != st_before:
+                return SourceCheckResult(
+                    status="CHANGED",
+                    snapshot=None,
+                    error="源视频在校验期间发生变化",
+                )
+
+            if (
+                not force_full_hash
+                and stat_matches(
+                    st_before, expected_dev, expected_ino, expected_size, expected_mtime_ns
+                )
+                and expected_sample_sha256 is not None
+                and current_sample == expected_sample_sha256
+            ):
+                return SourceCheckResult(status="UNCHANGED", snapshot=st_before, error=None)
+
+            if expected_sha256 is None:
+                return SourceCheckResult(
+                    status="CHANGED",
+                    snapshot=None,
+                    error="源视频元数据或抽样哈希不匹配",
+                )
+
+            handle.seek(0)
+            hasher = hashlib.sha256()
+            while True:
+                chunk = handle.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            st_after_full = _snapshot_from_stat_result(os.fstat(handle.fileno()))
+            if st_after_full != st_before or _lstat_regular_snapshot(target_path) != st_before:
+                return SourceCheckResult(
+                    status="CHANGED",
+                    snapshot=None,
+                    error="源视频在校验期间发生变化",
+                )
+            if hasher.hexdigest() == expected_sha256:
+                return SourceCheckResult(status="UNCHANGED", snapshot=st_before, error=None)
+            return SourceCheckResult(
+                status="CHANGED",
+                snapshot=None,
+                error="源视频内容哈希不匹配",
+            )
+    except OSError as exc:
+        return _result_from_oserror(exc)
 
 
 def verify_source_and_snapshot(
@@ -232,49 +404,17 @@ def verify_source_and_snapshot(
     against expected_sha256 when metadata/sample changed. Returns the verified
     FileStatSnapshot on match, or None on mismatch, symlink, or I/O error.
     """
-    target_path = Path(path)
-    try:
-        if _lstat_regular_snapshot(target_path) is None:
-            return None
-        with _open_regular_nofollow(target_path) as handle:
-            fstat_before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(fstat_before.st_mode):
-                return None
-            st_before = _snapshot_from_stat_result(fstat_before)
-            if _lstat_regular_snapshot(target_path) != st_before:
-                return None
-
-            current_sample = _sample_sha256_from_handle(handle, st_before.file_size_bytes)
-            st_after_sample = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-            if st_after_sample != st_before or _lstat_regular_snapshot(target_path) != st_before:
-                return None
-
-            if (
-                not force_full_hash
-                and stat_matches(
-                    st_before, expected_dev, expected_ino, expected_size, expected_mtime_ns
-                )
-                and expected_sample_sha256 is not None
-                and current_sample == expected_sample_sha256
-            ):
-                return st_before
-
-            if expected_sha256 is None:
-                return None
-
-            handle.seek(0)
-            hasher = hashlib.sha256()
-            while True:
-                chunk = handle.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-            st_after_full = _snapshot_from_stat_result(os.fstat(handle.fileno()))
-            if st_after_full != st_before or _lstat_regular_snapshot(target_path) != st_before:
-                return None
-            return st_before if hasher.hexdigest() == expected_sha256 else None
-    except OSError:
-        return None
+    result = verify_source_status(
+        path,
+        expected_dev=expected_dev,
+        expected_ino=expected_ino,
+        expected_size=expected_size,
+        expected_mtime_ns=expected_mtime_ns,
+        expected_sample_sha256=expected_sample_sha256,
+        expected_sha256=expected_sha256,
+        force_full_hash=force_full_hash,
+    )
+    return result.snapshot if result.status == "UNCHANGED" else None
 
 
 def verify_source_unchanged(
@@ -392,6 +532,33 @@ def _seconds_to_ms(value: float | None, *, require_positive: bool = False) -> in
     return max(1, round(ms_float)) if require_positive else round(ms_float)
 
 
+def _parse_duration_tags_ms(tags: Any) -> int | None:
+    """Extract a positive finite duration (ms) from DURATION / DURATION-<lang> tag entries."""
+    if not isinstance(tags, dict):
+        return None
+    exact_keys: list[str] = []
+    lang_keys: list[str] = []
+    for key in tags:
+        if not isinstance(key, str):
+            continue
+        lowered = key.lower()
+        if lowered == "duration":
+            exact_keys.append(key)
+        elif lowered.startswith("duration-") and len(lowered) > len("duration-"):
+            lang_keys.append(key)
+    exact_keys.sort(key=lambda k: (0 if k == "DURATION" else 1 if k == "duration" else 2, k))
+    lang_keys.sort()
+    for key in (*exact_keys, *lang_keys):
+        raw = tags.get(key)
+        parsed = _parse_hms_duration(raw)
+        if parsed is None:
+            parsed = _parse_float(raw)
+        duration_ms = _seconds_to_ms(parsed, require_positive=True)
+        if duration_ms is not None:
+            return duration_ms
+    return None
+
+
 def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
     """Select the primary non-attached-pic video stream and extract metadata."""
     streams = payload.get("streams")
@@ -433,14 +600,11 @@ def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
 
     duration_ms = _seconds_to_ms(_parse_float(selected.get("duration")), require_positive=True)
     if duration_ms is None:
+        duration_ms = _parse_duration_tags_ms(selected.get("tags"))
+    if duration_ms is None:
         duration_ms = _seconds_to_ms(_parse_float(fmt_dict.get("duration")), require_positive=True)
     if duration_ms is None:
-        tags = selected.get("tags")
-        if isinstance(tags, dict):
-            duration_ms = _seconds_to_ms(
-                _parse_hms_duration(tags.get("DURATION") or tags.get("duration")),
-                require_positive=True,
-            )
+        duration_ms = _parse_duration_tags_ms(fmt_dict.get("tags"))
     if duration_ms is None:
         raise VideoProbeError("无法解析有效视频时长")
 
