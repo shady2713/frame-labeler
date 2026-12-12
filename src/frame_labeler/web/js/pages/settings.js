@@ -75,27 +75,34 @@ function deriveDedupPreset(maxHamming) {
   return "custom";
 }
 
-function parseRequiredNumber(input, label, { integer = false, min, max } = {}) {
+function parseRequiredNumber(input, label, { integer = false, min, max, unit = "" } = {}) {
+  const unitSuffix = unit ? ` ${unit}` : "";
+  const rangeHint =
+    min !== undefined && max !== undefined
+      ? `（允许范围 ${min}–${max}${unitSuffix}）`
+      : min !== undefined
+        ? `（允许 >= ${min}${unitSuffix}）`
+        : "";
   const raw = String(input.value ?? "").trim();
   if (raw === "") {
-    const zeroHint = min === 0 ? "（如需关闭请显式输入 0）" : "";
+    const zeroHint = min === 0 ? "，如需关闭请显式输入 0" : "";
     return {
       ok: false,
-      message: `${label} 不能为空，请填写有效数值${zeroHint}。`,
+      message: `${label} 不能为空${rangeHint}${zeroHint}。`,
     };
   }
   const parsed = Number(raw);
   if (!Number.isFinite(parsed)) {
-    return { ok: false, message: `${label} 必须是有效数值。` };
+    return { ok: false, message: `${label} 必须是有效数值${rangeHint}。` };
   }
   if (integer && !Number.isInteger(parsed)) {
-    return { ok: false, message: `${label} 必须是整数。` };
+    return { ok: false, message: `${label} 必须是整数${rangeHint}。` };
   }
   if (min !== undefined && parsed < min) {
-    return { ok: false, message: `${label} 不能小于 ${min}。` };
+    return { ok: false, message: `${label} 不能小于 ${min}${unitSuffix}${rangeHint}。` };
   }
   if (max !== undefined && parsed > max) {
-    return { ok: false, message: `${label} 不能大于 ${max}。` };
+    return { ok: false, message: `${label} 不能大于 ${max}${unitSuffix}${rangeHint}。` };
   }
   return { ok: true, value: parsed };
 }
@@ -107,38 +114,53 @@ function ensureSettingsStyles() {
   const style = document.createElement("style");
   style.id = SETTINGS_STYLE_ID;
   style.textContent = [
-    ".fl-settings-stack { display: grid; gap: 1.25rem; }",
-    ".fl-settings-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.9rem; }",
-    ".fl-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }",
-    ".fl-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr)); gap: 0.85rem 1rem; margin-top: 0.8rem; }",
-    ".fl-field { display: grid; gap: 0.3rem; align-content: start; }",
-    ".fl-field label { font-size: 0.85rem; color: var(--muted, #506158); font-weight: 600; }",
+    ".fl-settings-stack { display: grid; gap: 1rem; }",
+    ".fl-settings-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 0.9rem; margin-bottom: 0.7rem; }",
+    ".fl-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }",
+    ".fl-service-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.55rem 0.9rem; padding: 0.65rem 0.85rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.5rem; background: #f8fbf9; }",
+    ".fl-service-item { display: grid; gap: 0.14rem; min-width: 0; }",
+    ".fl-service-item dt { font-size: 0.78rem; color: var(--muted, #506158); }",
+    ".fl-service-item dd { margin: 0; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }",
+    ".fl-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr)); gap: 0.7rem 0.95rem; margin-top: 0.65rem; }",
+    ".fl-field { display: grid; gap: 0.26rem; align-content: start; }",
+    ".fl-field label { font-size: 0.84rem; color: var(--muted, #506158); font-weight: 600; }",
     ".fl-field input[type='text'], .fl-field input[type='url'], .fl-field input[type='password'], .fl-field input[type='number'], .fl-field select {",
-    "  width: 100%; padding: 0.48rem 0.65rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; background: var(--paper, #fff); color: inherit; font: inherit;",
+    "  width: 100%; padding: 0.44rem 0.62rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; background: var(--paper, #fff); color: inherit; font: inherit;",
     "}",
-    ".fl-fieldset { border: 1px solid var(--line, #d7dfd7); border-radius: 0.6rem; padding: 0.95rem 1.05rem; margin-top: 1rem; }",
-    ".fl-fieldset legend { padding: 0 0.4rem; font-weight: 650; font-size: 0.94rem; }",
-    ".fl-root-list { list-style: none; margin: 0.75rem 0; padding: 0; display: grid; gap: 0.45rem; }",
-    ".fl-root-item { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.75rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.45rem; background: #fafcfa; }",
-    ".fl-root-path { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; }",
-    ".fl-root-add { display: flex; flex-wrap: wrap; gap: 0.55rem; margin-top: 0.65rem; }",
-    ".fl-root-add input { flex: 1; min-width: 16rem; padding: 0.5rem 0.7rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; font: inherit; }",
+    ".fl-field input[aria-invalid='true'], .fl-field select[aria-invalid='true'] { border-color: var(--danger, #9c3027); background: #fff9f8; }",
+    ".fl-fieldset { border: 1px solid var(--line, #d7dfd7); border-radius: 0.58rem; padding: 0.8rem 0.95rem; margin-top: 0.85rem; }",
+    ".fl-fieldset legend { padding: 0 0.4rem; font-weight: 650; font-size: 0.92rem; }",
+    ".fl-threshold-subgroup { display: grid; gap: 0.4rem; padding-top: 0.55rem; border-top: 1px dashed var(--line, #d7dfd7); }",
+    ".fl-threshold-subgroup:first-child { padding-top: 0; border-top: none; }",
+    ".fl-threshold-subgroup-title { font-size: 0.84rem; font-weight: 650; color: #1f352e; }",
+    ".fl-params-save-bar { position: sticky; bottom: 0.5rem; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem; margin-top: 0.9rem; padding: 0.6rem 0.85rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.55rem; background: rgba(250, 252, 250, 0.96); box-shadow: 0 4px 14px rgba(16, 35, 28, 0.08); }",
+    ".fl-params-save-bar[data-dirty='true'] { border-color: var(--accent, #24654e); background: rgba(240, 249, 244, 0.98); }",
+    ".fl-root-list { list-style: none; margin: 0.65rem 0; padding: 0; display: grid; gap: 0.4rem; }",
+    ".fl-root-item { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.45rem 0.7rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.45rem; background: #fafcfa; }",
+    ".fl-root-path { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; }",
+    ".fl-root-add { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.55rem; }",
+    ".fl-root-add input { flex: 1; min-width: 15rem; padding: 0.46rem 0.66rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; font: inherit; }",
     ".fl-table-wrap { overflow-x: auto; }",
-    ".fl-ep-badges { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.3rem; }",
-    ".fl-badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 0.3rem; font-size: 0.76rem; font-weight: 600; background: #eef3ef; color: #2b473c; }",
+    ".fl-ep-badges { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.25rem; }",
+    ".fl-badge { display: inline-block; padding: 0.1rem 0.44rem; border-radius: 0.3rem; font-size: 0.75rem; font-weight: 600; background: #eef3ef; color: #2b473c; }",
     ".fl-badge[data-tone='ok'] { background: #dff3e8; color: #16593f; }",
     ".fl-badge[data-tone='warn'] { background: #fff3d6; color: #7c4d0f; }",
     ".fl-badge[data-tone='muted'] { background: #ecefed; color: #54635c; }",
     ".fl-badge[data-tone='danger'] { background: #fbedea; color: #8c271f; }",
-    ".fl-ep-ops { display: flex; flex-wrap: wrap; gap: 0.38rem; }",
-    ".fl-ep-ops button { padding: 0.32rem 0.6rem; font-size: 0.82rem; }",
-    ".fl-probe-result { margin-top: 0.35rem; font-size: 0.8rem; overflow-wrap: anywhere; }",
-    ".fl-probe-result[data-ok='true'] { color: #16593f; }",
-    ".fl-probe-result[data-ok='false'] { color: #9c3027; }",
+    ".fl-ep-ops { display: flex; flex-wrap: wrap; align-items: center; gap: 0.36rem; }",
+    ".fl-ep-ops button { padding: 0.3rem 0.58rem; font-size: 0.82rem; }",
+    ".fl-ep-more { position: relative; display: inline-block; }",
+    ".fl-ep-more > summary { list-style: none; cursor: pointer; padding: 0.3rem 0.56rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; background: var(--paper, #fff); font-size: 0.82rem; font-weight: 650; user-select: none; }",
+    ".fl-ep-more > summary::-webkit-details-marker { display: none; }",
+    ".fl-ep-more > summary:hover { background: #edf1ec; }",
+    ".fl-ep-more-menu { display: flex; flex-wrap: wrap; gap: 0.32rem; margin-top: 0.32rem; padding: 0.35rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.45rem; background: #fafcfa; }",
+    ".fl-probe-result { margin-top: 0.3rem; font-size: 0.79rem; overflow-wrap: anywhere; color: var(--muted, #506158); }",
+    ".fl-probe-result[data-ok='true'] { color: #16593f; font-weight: 600; }",
+    ".fl-probe-result[data-ok='false'] { color: #9c3027; font-weight: 600; }",
     ".fl-ep-dialog { width: min(38rem, calc(100% - 2rem)); }",
     ".fl-ep-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.75rem 0.9rem; margin: 0.9rem 0; }",
     ".fl-ep-full { grid-column: 1 / -1; }",
-    ".fl-picker-wrap { margin-top: 0.9rem; }",
+    ".fl-picker-wrap { margin-top: 0.85rem; }",
   ].join("\n");
   document.head.appendChild(style);
 }
@@ -153,7 +175,7 @@ function makeBadge(text, tone = "default") {
   return span;
 }
 
-function makeField(labelText, inputEl, hintText = "") {
+function makeField(labelText, inputEl, hintText = "", errorMap = null) {
   const wrap = document.createElement("div");
   wrap.className = "fl-field";
   const label = document.createElement("label");
@@ -166,9 +188,18 @@ function makeField(labelText, inputEl, hintText = "") {
   if (hintText) {
     const hint = document.createElement("span");
     hint.className = "muted-note";
-    hint.style.fontSize = "0.78rem";
+    hint.style.fontSize = "0.76rem";
     hint.textContent = hintText;
     wrap.appendChild(hint);
+  }
+  if (errorMap && inputEl.id) {
+    const errEl = document.createElement("span");
+    errEl.id = `${inputEl.id}-error`;
+    errEl.className = "fl-field-error";
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+    wrap.appendChild(errEl);
+    errorMap.set(inputEl.id, errEl);
   }
   return wrap;
 }
@@ -243,7 +274,7 @@ export function mount(container, ctx = {}) {
   container.appendChild(root);
 
   // ---------------------------------------------------------------------------
-  // Section 1: Service Status & Graceful Shutdown
+  // Section 1: Compact Service Summary & Graceful Shutdown
   // ---------------------------------------------------------------------------
   const servicePanel = document.createElement("section");
   servicePanel.className = "panel";
@@ -251,50 +282,65 @@ export function mount(container, ctx = {}) {
   const serviceHeader = document.createElement("div");
   serviceHeader.className = "fl-settings-header";
   const serviceHeading = document.createElement("h2");
-  serviceHeading.textContent = "服务状态与控制";
+  serviceHeading.textContent = "本地服务概要与停服控制";
   serviceHeader.appendChild(serviceHeading);
-  const serviceBadge = makeBadge("检测中...", "muted");
-  serviceHeader.appendChild(serviceBadge);
-  servicePanel.appendChild(serviceHeader);
 
-  const serviceNotice = document.createElement("p");
-  serviceNotice.className = "notice";
-  serviceNotice.hidden = true;
-  servicePanel.appendChild(serviceNotice);
-
-  const serviceDetails = document.createElement("dl");
-  serviceDetails.className = "system-details";
-  const statusValues = {};
-  for (const [key, title] of [
-    ["binding", "监听地址"],
-    ["disk", "磁盘可用空间"],
-    ["dataDir", "数据目录"],
-    ["activeTask", "活跃任务"],
-  ]) {
-    const item = document.createElement("div");
-    const dt = document.createElement("dt");
-    dt.textContent = title;
-    const dd = document.createElement("dd");
-    dd.textContent = "—";
-    statusValues[key] = dd;
-    item.appendChild(dt);
-    item.appendChild(dd);
-    serviceDetails.appendChild(item);
-  }
-  servicePanel.appendChild(serviceDetails);
-
-  const serviceFooter = document.createElement("div");
-  serviceFooter.className = "panel-footer";
-  const shutdownMsg = document.createElement("p");
+  const serviceCtrlGroup = document.createElement("div");
+  serviceCtrlGroup.className = "fl-settings-actions";
+  const shutdownMsg = document.createElement("span");
+  shutdownMsg.className = "muted-note";
+  shutdownMsg.style.fontSize = "0.84rem";
   shutdownMsg.setAttribute("role", "status");
   const shutdownBtn = document.createElement("button");
   shutdownBtn.type = "button";
   shutdownBtn.className = "danger";
   shutdownBtn.textContent = "停止服务";
   shutdownBtn.disabled = true;
-  serviceFooter.appendChild(shutdownMsg);
-  serviceFooter.appendChild(shutdownBtn);
-  servicePanel.appendChild(serviceFooter);
+  serviceCtrlGroup.appendChild(shutdownMsg);
+  serviceCtrlGroup.appendChild(shutdownBtn);
+  serviceHeader.appendChild(serviceCtrlGroup);
+  servicePanel.appendChild(serviceHeader);
+
+  const serviceNotice = document.createElement("p");
+  serviceNotice.className = "notice";
+  serviceNotice.style.marginBottom = "0.65rem";
+  serviceNotice.hidden = true;
+  servicePanel.appendChild(serviceNotice);
+
+  const serviceDetails = document.createElement("dl");
+  serviceDetails.className = "fl-service-summary";
+  const serviceStatePill = makeBadge("检测中...", "muted");
+  const statusValues = {};
+  for (const [key, title] of [
+    ["binding", "监听地址 / 进程"],
+    ["disk", "磁盘可用 / 告警阈值"],
+    ["activeTask", "活跃任务"],
+    ["dataDir", "数据目录"],
+  ]) {
+    const item = document.createElement("div");
+    item.className = "fl-service-item";
+    const dt = document.createElement("dt");
+    dt.textContent = title;
+    const dd = document.createElement("dd");
+    if (key === "binding") {
+      dd.style.display = "flex";
+      dd.style.flexWrap = "wrap";
+      dd.style.alignItems = "center";
+      dd.style.gap = "0.4rem";
+      const addrSpan = document.createElement("span");
+      addrSpan.textContent = "—";
+      statusValues[key] = addrSpan;
+      dd.appendChild(addrSpan);
+      dd.appendChild(serviceStatePill);
+    } else {
+      dd.textContent = "—";
+      statusValues[key] = dd;
+    }
+    item.appendChild(dt);
+    item.appendChild(dd);
+    serviceDetails.appendChild(item);
+  }
+  servicePanel.appendChild(serviceDetails);
   root.appendChild(servicePanel);
 
   function clearStatusTimer() {
@@ -315,18 +361,24 @@ export function mount(container, ctx = {}) {
 
     const host = status.host.includes(":") ? `[${status.host}]` : status.host;
     statusValues.binding.textContent = `${host}:${status.port}`;
-    statusValues.disk.textContent = `${diskFormat.format(status.disk_free_gb)} GB`;
+    const minGb = status.min_free_disk_gb !== undefined ? ` / 阈值 ${diskFormat.format(status.min_free_disk_gb)} GB` : "";
+    statusValues.disk.textContent = `${diskFormat.format(status.disk_free_gb)} GB${minGb}`;
     statusValues.dataDir.textContent = status.data_dir;
-    statusValues.activeTask.textContent = status.active_task?.name ?? "无";
+    statusValues.activeTask.textContent = status.active_task?.name
+      ? `运行中：${status.active_task.name}`
+      : "无活跃任务";
 
     if (shutdownAccepted || status.status === "shutting_down") {
       serviceRunning = false;
-      serviceBadge.textContent = "正在停止";
-      serviceBadge.dataset.tone = "warn";
+      serviceStatePill.textContent = "正在停止";
+      serviceStatePill.dataset.tone = "warn";
+      if (!shutdownMsg.textContent) {
+        shutdownMsg.textContent = "服务正在暂停任务并安全退出...";
+      }
     } else {
       serviceRunning = true;
-      serviceBadge.textContent = `运行中 (PID ${status.pid})`;
-      serviceBadge.dataset.tone = "ok";
+      serviceStatePill.textContent = `PID ${status.pid}`;
+      serviceStatePill.dataset.tone = "ok";
     }
     shutdownBtn.disabled = !serviceRunning || shutdownPending || shutdownAccepted;
 
@@ -360,8 +412,9 @@ export function mount(container, ctx = {}) {
     } catch {
       if (!unmounted && seq === statusPollSeq) {
         serviceRunning = false;
-        serviceBadge.textContent = shutdownAccepted ? "服务已停止" : "连接中断";
-        serviceBadge.dataset.tone = "danger";
+        serviceStatePill.textContent = shutdownAccepted ? "服务已停止" : "连接中断";
+        serviceStatePill.dataset.tone = "danger";
+        shutdownMsg.textContent = shutdownAccepted ? "服务已停止退出。" : "与本地服务连接中断。";
         shutdownBtn.disabled = true;
       }
     }
@@ -390,10 +443,10 @@ export function mount(container, ctx = {}) {
 
   shutdownBtn.addEventListener("click", async () => {
     const confirmed = await confirmDialog(
-      "停止 frame-labeler？",
-      "服务会先暂停活跃任务、回收在途租约并执行 WAL 检查点后安全退出。",
-      "停止服务",
-      { danger: true }
+      "确认停止 frame-labeler 服务？",
+      "点击“保持运行”可取消且不影响当前服务。确认停止后，系统会先暂停活跃任务、回收在途租约并完成数据库检查点，随后退出本地服务。",
+      "确认停止服务",
+      { danger: true, cancelLabel: "保持运行" }
     );
     if (!confirmed || unmounted) {
       return;
@@ -404,12 +457,11 @@ export function mount(container, ctx = {}) {
     try {
       await apiFetch("/api/system/shutdown", { method: "POST" });
       shutdownAccepted = true;
-      shutdownMsg.textContent = "停服请求已受理，服务即将退出。";
-      serviceBadge.textContent = "正在停止";
-      serviceBadge.dataset.tone = "warn";
-      showToast("服务停服请求已受理", "info");
+      shutdownMsg.textContent = "停服请求已受理，服务正在安全退出...";
+      serviceStatePill.textContent = "正在停止";
+      serviceStatePill.dataset.tone = "warn";
     } catch (error) {
-      shutdownMsg.textContent = error.message;
+      shutdownMsg.textContent = `停服失败：${error.message}`;
       showToast(error.message, "error");
     } finally {
       shutdownPending = false;
@@ -546,7 +598,7 @@ export function mount(container, ctx = {}) {
         `并发 ${ep.max_concurrency} / 超时 ${ep.timeout_sec}s / 缩放 ${ep.max_image_edge === 0 ? "原尺寸" : `${ep.max_image_edge}px`}`;
       tr.appendChild(colParams);
 
-      // Col 5: Actions + probe diagnostic
+      // Col 5: Direct Actions (Test + Edit) + Collapsible More (Archive + Delete) + Single-Place Probe Feedback
       const colOps = document.createElement("td");
       const opsRow = document.createElement("div");
       opsRow.className = "fl-ep-ops";
@@ -557,6 +609,7 @@ export function mount(container, ctx = {}) {
       const testBtn = document.createElement("button");
       testBtn.type = "button";
       testBtn.textContent = isTesting ? "测试中..." : "测试连通";
+      testBtn.setAttribute("aria-label", `测试节点 ${ep.name} 连通性`);
       testBtn.disabled = isTesting || isMutating;
       testBtn.addEventListener("click", async () => {
         if (testingEndpointIds.has(ep.endpoint_id) || mutatingEndpointIds.has(ep.endpoint_id)) {
@@ -572,7 +625,9 @@ export function mount(container, ctx = {}) {
             return;
           }
           probeResults.set(ep.endpoint_id, result);
-          showToast(result.message, result.ok ? "success" : "error");
+          if (!result.ok) {
+            showToast(result.message, "error");
+          }
         } catch (error) {
           if (unmounted) {
             return;
@@ -596,15 +651,35 @@ export function mount(container, ctx = {}) {
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.textContent = "编辑";
+      editBtn.setAttribute("aria-label", `编辑节点 ${ep.name}`);
       editBtn.disabled = isMutating;
       editBtn.addEventListener("click", () => openEndpointDialog(ep));
       opsRow.appendChild(editBtn);
 
+      const moreDetails = document.createElement("details");
+      moreDetails.className = "fl-ep-more";
+      const moreSummary = document.createElement("summary");
+      moreSummary.textContent = "更多";
+      moreSummary.setAttribute("aria-label", `节点 ${ep.name} 的更多操作`);
+      moreDetails.appendChild(moreSummary);
+      moreDetails.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && moreDetails.open) {
+          event.preventDefault();
+          moreDetails.open = false;
+          moreSummary.focus();
+        }
+      });
+
+      const moreMenu = document.createElement("div");
+      moreMenu.className = "fl-ep-more-menu";
+
       const archiveBtn = document.createElement("button");
       archiveBtn.type = "button";
       archiveBtn.textContent = ep.archived ? "已归档" : "归档退役";
+      archiveBtn.setAttribute("aria-label", `归档退役节点 ${ep.name}`);
       archiveBtn.disabled = Boolean(ep.archived) || isMutating;
       archiveBtn.addEventListener("click", async () => {
+        moreDetails.open = false;
         if (mutatingEndpointIds.has(ep.endpoint_id)) {
           return;
         }
@@ -638,14 +713,16 @@ export function mount(container, ctx = {}) {
           }
         }
       });
-      opsRow.appendChild(archiveBtn);
+      moreMenu.appendChild(archiveBtn);
 
       const deleteBtn = document.createElement("button");
       deleteBtn.type = "button";
       deleteBtn.className = "danger";
       deleteBtn.textContent = "删除";
+      deleteBtn.setAttribute("aria-label", `删除节点 ${ep.name}`);
       deleteBtn.disabled = isMutating;
       deleteBtn.addEventListener("click", async () => {
+        moreDetails.open = false;
         if (mutatingEndpointIds.has(ep.endpoint_id)) {
           return;
         }
@@ -681,14 +758,18 @@ export function mount(container, ctx = {}) {
           }
         }
       });
-      opsRow.appendChild(deleteBtn);
+      moreMenu.appendChild(deleteBtn);
+      moreDetails.appendChild(moreMenu);
+      opsRow.appendChild(moreDetails);
 
       colOps.appendChild(opsRow);
 
       const probe = probeResults.get(ep.endpoint_id);
-      if (probe) {
-        const diag = document.createElement("div");
-        diag.className = "fl-probe-result";
+      const diag = document.createElement("div");
+      diag.className = "fl-probe-result";
+      if (isTesting) {
+        diag.textContent = "正在测试连通...";
+      } else if (probe) {
         diag.dataset.ok = String(Boolean(probe.ok));
         const suffix = [];
         if (probe.http_status !== null && probe.http_status !== undefined) {
@@ -697,9 +778,11 @@ export function mount(container, ctx = {}) {
         if (probe.latency_ms !== undefined && probe.latency_ms !== null) {
           suffix.push(`${probe.latency_ms} ms`);
         }
-        diag.textContent = suffix.length ? `${probe.message} (${suffix.join(", ")})` : probe.message;
-        colOps.appendChild(diag);
+        diag.textContent = suffix.length ? `${probe.message} (${suffix.join(" · ")})` : probe.message;
+      } else {
+        diag.textContent = "尚未测试";
       }
+      colOps.appendChild(diag);
 
       tr.appendChild(colOps);
       epTbody.appendChild(tr);
@@ -1147,6 +1230,9 @@ export function mount(container, ctx = {}) {
 
   const paramsForm = document.createElement("form");
   paramsForm.noValidate = true;
+  const fieldErrorMap = new Map();
+  let paramsDirty = false;
+
   const paramsHeader = document.createElement("div");
   paramsHeader.className = "fl-settings-header";
   const paramsTitle = document.createElement("h2");
@@ -1154,6 +1240,7 @@ export function mount(container, ctx = {}) {
   paramsHeader.appendChild(paramsTitle);
   const saveParamsBtn = document.createElement("button");
   saveParamsBtn.type = "submit";
+  saveParamsBtn.className = "btn-primary";
   saveParamsBtn.textContent = "保存默认参数";
   paramsHeader.appendChild(saveParamsBtn);
   paramsForm.appendChild(paramsHeader);
@@ -1162,17 +1249,28 @@ export function mount(container, ctx = {}) {
   basicGrid.className = "fl-form-grid";
   const minDiskInput = makeNumberInput("fl-min-disk", { step: "0.5", min: 0, max: 100000 });
   const intervalInput = makeNumberInput("fl-interval", { step: "0.5", min: 1, max: 3600 });
-  basicGrid.appendChild(makeField("磁盘告警阈值 (GB)", minDiskInput, "剩余空间低于此值时自动暂停任务"));
-  basicGrid.appendChild(makeField("默认抽帧间隔 (秒，1-3600)", intervalInput));
+  basicGrid.appendChild(
+    makeField("磁盘告警阈值 (GB)", minDiskInput, "范围 0–100000 GB（设 0 关闭告警）", fieldErrorMap)
+  );
+  basicGrid.appendChild(
+    makeField("默认抽帧间隔 (秒)", intervalInput, "范围 1–3600 秒", fieldErrorMap)
+  );
   paramsForm.appendChild(basicGrid);
 
-  // Blank filter fieldset
+  // Blank filter fieldset (Preset always visible; 7 fine-grained thresholds folded under standard presets)
   const blankFs = document.createElement("fieldset");
   blankFs.className = "fl-fieldset";
   const blankLegend = document.createElement("legend");
   blankLegend.textContent = "黑帧与纯色坏帧硬过滤";
   blankFs.appendChild(blankLegend);
 
+  const blankTopRow = document.createElement("div");
+  blankTopRow.className = "fl-form-grid";
+  blankTopRow.style.marginTop = "0.25rem";
+  blankTopRow.style.alignItems = "end";
+
+  const blankEnabledWrap = document.createElement("div");
+  blankEnabledWrap.className = "fl-field";
   const blankEnabledLabel = document.createElement("label");
   blankEnabledLabel.className = "checkbox-label";
   const blankEnabledInput = document.createElement("input");
@@ -1181,16 +1279,18 @@ export function mount(container, ctx = {}) {
   blankEnabledSpan.textContent = "启用黑帧/纯色坏帧过滤";
   blankEnabledLabel.appendChild(blankEnabledInput);
   blankEnabledLabel.appendChild(blankEnabledSpan);
-  blankFs.appendChild(blankEnabledLabel);
+  blankEnabledWrap.appendChild(blankEnabledLabel);
 
-  const blankGrid = document.createElement("div");
-  blankGrid.className = "fl-form-grid";
   const blankPresetSelect = makeSelect("fl-blank-preset", [
     { value: "loose", label: "宽松 (loose)" },
     { value: "standard", label: "标准 (standard)" },
     { value: "strict", label: "严格 (strict)" },
     { value: "custom", label: "自定义 (custom)" },
   ]);
+  blankTopRow.appendChild(makeField("过滤强度预设", blankPresetSelect));
+  blankTopRow.appendChild(blankEnabledWrap);
+  blankFs.appendChild(blankTopRow);
+
   const solidStdInput = makeNumberInput("fl-solid-std", { step: "0.5", min: 0, max: 255 });
   const solidRangeInput = makeNumberInput("fl-solid-range", { step: "0.5", min: 0, max: 255 });
   const solidBlockInput = makeNumberInput("fl-solid-block", { step: "0.5", min: 0, max: 255 });
@@ -1208,6 +1308,77 @@ export function mount(container, ctx = {}) {
     ["white_mean_min", whiteMeanInput],
     ["white_std_max", whiteStdInput],
   ];
+  const blankThresholdIdSet = new Set(blankThresholdInputs.map(([, el]) => el.id));
+
+  const blankThresholdsDisclosure = document.createElement("details");
+  blankThresholdsDisclosure.className = "fl-disclosure";
+  blankThresholdsDisclosure.style.marginTop = "0.65rem";
+  const blankThresholdsSummary = document.createElement("summary");
+  const blankSummaryTitle = document.createElement("span");
+  blankSummaryTitle.textContent = "高级坏帧阈值（纯色 / 暗黑 / 过曝 7 项）";
+  const blankSummaryMeta = document.createElement("span");
+  blankSummaryMeta.className = "muted-note";
+  blankSummaryMeta.style.fontSize = "0.79rem";
+  blankThresholdsSummary.appendChild(blankSummaryTitle);
+  blankThresholdsSummary.appendChild(blankSummaryMeta);
+  blankThresholdsDisclosure.appendChild(blankThresholdsSummary);
+
+  const blankThresholdsBody = document.createElement("div");
+  blankThresholdsBody.className = "fl-disclosure-body";
+
+  const solidSubgroup = document.createElement("div");
+  solidSubgroup.className = "fl-threshold-subgroup";
+  const solidSubTitle = document.createElement("div");
+  solidSubTitle.className = "fl-threshold-subgroup-title";
+  solidSubTitle.textContent = "纯色与低对比度判定";
+  const solidGrid = document.createElement("div");
+  solidGrid.className = "fl-form-grid";
+  solidGrid.style.marginTop = "0";
+  solidGrid.appendChild(makeField("纯色标准差上限", solidStdInput, "范围 0–255", fieldErrorMap));
+  solidGrid.appendChild(
+    makeField("亮度动态范围上限 (p99-p01)", solidRangeInput, "范围 0–255", fieldErrorMap)
+  );
+  solidGrid.appendChild(makeField("分块最大标准差上限", solidBlockInput, "范围 0–255", fieldErrorMap));
+  solidSubgroup.appendChild(solidSubTitle);
+  solidSubgroup.appendChild(solidGrid);
+
+  const darkSubgroup = document.createElement("div");
+  darkSubgroup.className = "fl-threshold-subgroup";
+  const darkSubTitle = document.createElement("div");
+  darkSubTitle.className = "fl-threshold-subgroup-title";
+  darkSubTitle.textContent = "暗黑帧判定";
+  const darkGrid = document.createElement("div");
+  darkGrid.className = "fl-form-grid";
+  darkGrid.style.marginTop = "0";
+  darkGrid.appendChild(makeField("暗黑均值上限", blackMeanInput, "范围 0–255", fieldErrorMap));
+  darkGrid.appendChild(makeField("暗黑标准差上限", blackStdInput, "范围 0–255", fieldErrorMap));
+  darkSubgroup.appendChild(darkSubTitle);
+  darkSubgroup.appendChild(darkGrid);
+
+  const overexpSubgroup = document.createElement("div");
+  overexpSubgroup.className = "fl-threshold-subgroup";
+  const overexpSubTitle = document.createElement("div");
+  overexpSubTitle.className = "fl-threshold-subgroup-title";
+  overexpSubTitle.textContent = "过曝白帧判定";
+  const overexpGrid = document.createElement("div");
+  overexpGrid.className = "fl-form-grid";
+  overexpGrid.style.marginTop = "0";
+  overexpGrid.appendChild(makeField("过曝均值下限", whiteMeanInput, "范围 0–255", fieldErrorMap));
+  overexpGrid.appendChild(makeField("过曝标准差上限", whiteStdInput, "范围 0–255", fieldErrorMap));
+  overexpSubgroup.appendChild(overexpSubTitle);
+  overexpSubgroup.appendChild(overexpGrid);
+
+  blankThresholdsBody.appendChild(solidSubgroup);
+  blankThresholdsBody.appendChild(darkSubgroup);
+  blankThresholdsBody.appendChild(overexpSubgroup);
+  blankThresholdsDisclosure.appendChild(blankThresholdsBody);
+  blankFs.appendChild(blankThresholdsDisclosure);
+  paramsForm.appendChild(blankFs);
+
+  function updateBlankThresholdsSummary() {
+    blankSummaryMeta.textContent =
+      `纯色 std<=${solidStdInput.value || "—"} · 暗黑 mean<=${blackMeanInput.value || "—"} · 过曝 mean>=${whiteMeanInput.value || "—"}`;
+  }
 
   function syncBlankPresetFromInputs() {
     const values = {};
@@ -1215,23 +1386,30 @@ export function mount(container, ctx = {}) {
       const raw = String(input.value ?? "").trim();
       if (raw === "") {
         blankPresetSelect.value = "custom";
+        updateBlankThresholdsSummary();
         return "custom";
       }
       const num = Number(raw);
       if (!Number.isFinite(num)) {
         blankPresetSelect.value = "custom";
+        updateBlankThresholdsSummary();
         return "custom";
       }
       values[key] = num;
     }
     const derived = deriveBlankPreset(values);
     blankPresetSelect.value = derived;
+    updateBlankThresholdsSummary();
     return derived;
   }
 
   blankPresetSelect.addEventListener("change", () => {
     const preset = BLANK_PRESETS[blankPresetSelect.value];
     if (!preset) {
+      if (blankPresetSelect.value === "custom") {
+        blankThresholdsDisclosure.open = true;
+      }
+      markParamsDirty(true);
       return;
     }
     solidStdInput.value = String(preset.solid_std_max);
@@ -1241,23 +1419,23 @@ export function mount(container, ctx = {}) {
     blackStdInput.value = String(preset.black_std_max);
     whiteMeanInput.value = String(preset.white_mean_min);
     whiteStdInput.value = String(preset.white_std_max);
+    for (const [, inp] of blankThresholdInputs) {
+      clearFieldError(inp);
+    }
+    updateBlankThresholdsSummary();
+    markParamsDirty(true);
   });
 
   for (const [, input] of blankThresholdInputs) {
-    input.addEventListener("input", syncBlankPresetFromInputs);
-    input.addEventListener("change", syncBlankPresetFromInputs);
+    input.addEventListener("input", () => {
+      syncBlankPresetFromInputs();
+      markParamsDirty(true);
+    });
+    input.addEventListener("change", () => {
+      syncBlankPresetFromInputs();
+      markParamsDirty(true);
+    });
   }
-
-  blankGrid.appendChild(makeField("过滤强度预设", blankPresetSelect));
-  blankGrid.appendChild(makeField("纯色标准差上限", solidStdInput));
-  blankGrid.appendChild(makeField("亮度动态范围上限 (p99-p01)", solidRangeInput));
-  blankGrid.appendChild(makeField("分块最大标准差上限", solidBlockInput));
-  blankGrid.appendChild(makeField("暗黑均值上限", blackMeanInput));
-  blankGrid.appendChild(makeField("暗黑标准差上限", blackStdInput));
-  blankGrid.appendChild(makeField("过曝均值下限", whiteMeanInput));
-  blankGrid.appendChild(makeField("过曝标准差上限", whiteStdInput));
-  blankFs.appendChild(blankGrid);
-  paramsForm.appendChild(blankFs);
 
   // Dedup fieldset
   const dedupFs = document.createElement("fieldset");
@@ -1305,13 +1483,23 @@ export function mount(container, ctx = {}) {
     const mapped = DEDUP_PRESETS[dedupPresetSelect.value];
     if (mapped !== undefined) {
       dedupHammingInput.value = String(mapped);
+      clearFieldError(dedupHammingInput);
     }
+    markParamsDirty(true);
   });
-  dedupHammingInput.addEventListener("input", syncDedupPresetFromInput);
-  dedupHammingInput.addEventListener("change", syncDedupPresetFromInput);
+  dedupHammingInput.addEventListener("input", () => {
+    syncDedupPresetFromInput();
+    markParamsDirty(true);
+  });
+  dedupHammingInput.addEventListener("change", () => {
+    syncDedupPresetFromInput();
+    markParamsDirty(true);
+  });
   dedupGrid.appendChild(makeField("去重范围", dedupScopeSelect));
   dedupGrid.appendChild(makeField("去重强度预设", dedupPresetSelect));
-  dedupGrid.appendChild(makeField("最大汉明距离 (0-64)", dedupHammingInput));
+  dedupGrid.appendChild(
+    makeField("最大汉明距离", dedupHammingInput, "整数，范围 0–64", fieldErrorMap)
+  );
   dedupFs.appendChild(dedupGrid);
   paramsForm.appendChild(dedupFs);
 
@@ -1338,22 +1526,78 @@ export function mount(container, ctx = {}) {
   const maxRetriesInput = makeNumberInput("fl-inf-retries", { step: 1, min: 0, max: 10 });
   const cooldownInput = makeNumberInput("fl-inf-cooldown", { step: 1, min: 1, max: 3600 });
 
-  infGrid.appendChild(makeField("每批目标数 (batch_size)", batchSizeInput));
+  infGrid.appendChild(makeField("每批目标数 (batch_size)", batchSizeInput, "整数，范围 1–200", fieldErrorMap));
   infGrid.appendChild(makeField("默认切片模式 (tile_mode)", tileModeSelect));
-  infGrid.appendChild(makeField("切片重叠率 (0-0.4)", tileOverlapInput));
-  infGrid.appendChild(makeField("跨块 NMS IoU 阈值", nmsIouInput));
-  infGrid.appendChild(makeField("最小框边长 (min_box_px)", minBoxPxInput));
-  infGrid.appendChild(makeField("整图伪框覆盖阈值", maxBoxCovInput));
+  infGrid.appendChild(makeField("切片重叠率", tileOverlapInput, "范围 0–0.4", fieldErrorMap));
+  infGrid.appendChild(makeField("跨块 NMS IoU 阈值", nmsIouInput, "范围 0.01–1", fieldErrorMap));
+  infGrid.appendChild(makeField("最小框边长 (px)", minBoxPxInput, "整数，范围 0–4096 px", fieldErrorMap));
+  infGrid.appendChild(makeField("整图伪框覆盖阈值", maxBoxCovInput, "范围 0.01–1", fieldErrorMap));
   infGrid.appendChild(
-    makeField("满切片伪框阈值 (full_tile_coverage)", fullTileCovInput, "默认 0.95，设为 0 可关闭")
+    makeField(
+      "满切片伪框阈值 (full_tile_coverage)",
+      fullTileCovInput,
+      "范围 0–1（默认 0.95，设 0 关闭）",
+      fieldErrorMap
+    )
   );
-  infGrid.appendChild(makeField("单批最大重试次数", maxRetriesInput));
-  infGrid.appendChild(makeField("节点异常冷却秒数", cooldownInput));
+  infGrid.appendChild(makeField("单批最大重试次数", maxRetriesInput, "整数，范围 0–10 次", fieldErrorMap));
+  infGrid.appendChild(makeField("节点异常冷却秒数", cooldownInput, "整数，范围 1–3600 秒", fieldErrorMap));
   infFs.appendChild(infGrid);
   paramsForm.appendChild(infFs);
 
+  // Sticky bottom save bar so saving is always within reach when editing lower fields
+  const stickySaveBar = document.createElement("div");
+  stickySaveBar.className = "fl-params-save-bar";
+  stickySaveBar.dataset.dirty = "false";
+  const stickySaveNote = document.createElement("span");
+  stickySaveNote.className = "muted-note";
+  stickySaveNote.style.fontSize = "0.84rem";
+  stickySaveNote.textContent = "参数变更后点击右侧按钮保存生效。";
+  const saveParamsBottomBtn = document.createElement("button");
+  saveParamsBottomBtn.type = "submit";
+  saveParamsBottomBtn.className = "btn-primary";
+  saveParamsBottomBtn.textContent = "保存默认参数";
+  stickySaveBar.appendChild(stickySaveNote);
+  stickySaveBar.appendChild(saveParamsBottomBtn);
+  paramsForm.appendChild(stickySaveBar);
+
   paramsPanel.appendChild(paramsForm);
   root.appendChild(paramsPanel);
+
+  function setFieldError(inputEl, message) {
+    const errEl = fieldErrorMap.get(inputEl.id);
+    if (!errEl) {
+      return;
+    }
+    errEl.textContent = message;
+    errEl.hidden = false;
+    inputEl.setAttribute("aria-invalid", "true");
+    inputEl.setAttribute("aria-describedby", errEl.id);
+  }
+
+  function clearFieldError(inputEl) {
+    const errEl = fieldErrorMap.get(inputEl.id);
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+    inputEl.removeAttribute("aria-invalid");
+    inputEl.removeAttribute("aria-describedby");
+  }
+
+  function clearAllFieldErrors() {
+    for (const [, input] of requiredNumericSpecs) {
+      clearFieldError(input);
+    }
+  }
+
+  function markParamsDirty(dirty) {
+    paramsDirty = Boolean(dirty);
+    stickySaveBar.dataset.dirty = String(paramsDirty);
+    stickySaveNote.textContent = paramsDirty
+      ? "检测到未保存的参数修改，可在此直接保存。"
+      : "参数已与服务端同步。";
+  }
 
   function fillSettingsForm(settings) {
     currentSettings = settings;
@@ -1372,7 +1616,8 @@ export function mount(container, ctx = {}) {
     blackStdInput.value = String(bf.black_std_max ?? 12.0);
     whiteMeanInput.value = String(bf.white_mean_min ?? 245.0);
     whiteStdInput.value = String(bf.white_std_max ?? 12.0);
-    syncBlankPresetFromInputs();
+    const derivedBlank = syncBlankPresetFromInputs();
+    blankThresholdsDisclosure.open = derivedBlank === "custom";
 
     const dd = settings.dedup ?? {};
     dedupEnabledInput.checked = Boolean(dd.enabled ?? true);
@@ -1390,11 +1635,14 @@ export function mount(container, ctx = {}) {
     fullTileCovInput.value = String(inf.full_tile_coverage ?? 0.95);
     maxRetriesInput.value = String(inf.max_retries ?? 2);
     cooldownInput.value = String(inf.endpoint_cooldown_sec ?? 60);
+
+    clearAllFieldErrors();
+    markParamsDirty(false);
   }
 
   const requiredNumericSpecs = [
-    ["minDisk", minDiskInput, "磁盘告警阈值 (GB)", { min: 0, max: 100000 }],
-    ["interval", intervalInput, "默认抽帧间隔 (秒)", { min: 1, max: 3600 }],
+    ["minDisk", minDiskInput, "磁盘告警阈值 (GB)", { min: 0, max: 100000, unit: "GB" }],
+    ["interval", intervalInput, "默认抽帧间隔 (秒)", { min: 1, max: 3600, unit: "秒" }],
     ["solidStd", solidStdInput, "纯色标准差上限", { min: 0, max: 255 }],
     ["solidRange", solidRangeInput, "亮度动态范围上限 (p99-p01)", { min: 0, max: 255 }],
     ["solidBlock", solidBlockInput, "分块最大标准差上限", { min: 0, max: 255 }],
@@ -1406,26 +1654,54 @@ export function mount(container, ctx = {}) {
     ["batchSize", batchSizeInput, "每批目标数 (batch_size)", { integer: true, min: 1, max: 200 }],
     ["tileOverlap", tileOverlapInput, "切片重叠率 (0-0.4)", { min: 0, max: 0.4 }],
     ["nmsIou", nmsIouInput, "跨块 NMS IoU 阈值", { min: 0.01, max: 1 }],
-    ["minBoxPx", minBoxPxInput, "最小框边长 (min_box_px)", { integer: true, min: 0, max: 4096 }],
+    ["minBoxPx", minBoxPxInput, "最小框边长 (min_box_px)", { integer: true, min: 0, max: 4096, unit: "px" }],
     ["maxBoxCov", maxBoxCovInput, "整图伪框覆盖阈值", { min: 0.01, max: 1 }],
     ["fullTileCov", fullTileCovInput, "满切片伪框阈值 (full_tile_coverage)", { min: 0, max: 1 }],
-    ["maxRetries", maxRetriesInput, "单批最大重试次数", { integer: true, min: 0, max: 10 }],
-    ["cooldown", cooldownInput, "节点异常冷却秒数", { integer: true, min: 1, max: 3600 }],
+    ["maxRetries", maxRetriesInput, "单批最大重试次数", { integer: true, min: 0, max: 10, unit: "次" }],
+    ["cooldown", cooldownInput, "节点异常冷却秒数", { integer: true, min: 1, max: 3600, unit: "秒" }],
   ];
+
+  for (const [, input, label, opts] of requiredNumericSpecs) {
+    const validateOne = () => {
+      const check = parseRequiredNumber(input, label, opts);
+      if (!check.ok) {
+        setFieldError(input, check.message);
+      } else {
+        clearFieldError(input);
+      }
+      markParamsDirty(true);
+    };
+    input.addEventListener("input", validateOne);
+    input.addEventListener("blur", validateOne);
+  }
+  for (const ctrl of [blankEnabledInput, dedupEnabledInput, dedupScopeSelect, tileModeSelect]) {
+    ctrl.addEventListener("change", () => markParamsDirty(true));
+  }
 
   paramsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const parsedValues = {};
+    let firstInvalid = null;
     for (const [key, input, label, opts] of requiredNumericSpecs) {
       const parsed = parseRequiredNumber(input, label, opts);
       if (!parsed.ok) {
-        showToast(parsed.message, "error");
-        if (typeof input.focus === "function") {
-          input.focus();
+        setFieldError(input, parsed.message);
+        if (!firstInvalid) {
+          firstInvalid = { input, message: parsed.message };
         }
-        return;
+      } else {
+        clearFieldError(input);
+        parsedValues[key] = parsed.value;
       }
-      parsedValues[key] = parsed.value;
+    }
+    if (firstInvalid) {
+      if (blankThresholdIdSet.has(firstInvalid.input.id)) {
+        blankThresholdsDisclosure.open = true;
+      }
+      if (typeof firstInvalid.input.focus === "function") {
+        firstInvalid.input.focus();
+      }
+      return;
     }
 
     const blankThresholds = {
@@ -1443,6 +1719,7 @@ export function mount(container, ctx = {}) {
     dedupPresetSelect.value = effectiveDedupPreset;
 
     saveParamsBtn.disabled = true;
+    saveParamsBottomBtn.disabled = true;
     const payload = {
       min_free_disk_gb: parsedValues.minDisk,
       default_frame_interval_sec: parsedValues.interval,
@@ -1492,6 +1769,7 @@ export function mount(container, ctx = {}) {
     } finally {
       if (!unmounted) {
         saveParamsBtn.disabled = false;
+        saveParamsBottomBtn.disabled = false;
       }
     }
   });

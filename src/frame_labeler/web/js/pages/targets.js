@@ -29,7 +29,7 @@ const ERROR_REASON_LABELS = {
 const SCOPED_STYLES = `
 .targets-page {
   display: grid;
-  gap: 1rem;
+  gap: 0.7rem;
 }
 
 .targets-header-meta {
@@ -49,32 +49,110 @@ const SCOPED_STYLES = `
   background: #1d533f;
 }
 
+.targets-filter-stack {
+  display: grid;
+  gap: 0.5rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line);
+}
+
 .targets-filter-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.65rem 1rem;
-  padding-top: 0.85rem;
-  border-top: 1px solid var(--line);
+  gap: 0.5rem 0.75rem;
 }
 
 .targets-search-wrap {
-  flex: 1 1 18rem;
+  flex: 1 1 16rem;
   display: flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.4rem;
   min-width: 0;
+}
+
+.targets-status-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.targets-status-tab {
+  padding: 0.36rem 0.65rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.targets-status-tab[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: #eaf4ef;
+  color: var(--accent);
+}
+
+.targets-group-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.38rem 0.45rem;
+}
+
+.targets-group-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  flex: 1 1 auto;
+}
+
+.targets-group-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.58rem;
+  font-size: 0.83rem;
+  font-weight: 500;
+}
+
+.targets-group-btn[aria-current="true"] {
+  border-color: var(--accent);
+  background: #eaf4ef;
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.targets-group-label {
+  max-width: 11rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.targets-group-count {
+  flex: none;
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.targets-group-select {
+  padding: 0.3rem 0.52rem;
+  font-size: 0.83rem;
+  max-width: 13rem;
 }
 
 .targets-input,
 .targets-textarea {
   width: 100%;
-  padding: 0.52rem 0.72rem;
+  padding: 0.42rem 0.65rem;
   border: 1px solid var(--line);
   border-radius: 0.42rem;
   background: var(--paper);
   color: inherit;
   font: inherit;
+  font-size: 0.9rem;
 }
 
 .targets-input:focus-visible,
@@ -90,64 +168,22 @@ const SCOPED_STYLES = `
   font-size: 0.86rem;
 }
 
-.targets-layout {
-  display: grid;
-  grid-template-columns: 15rem minmax(0, 1fr);
-  gap: 1.25rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
-}
-
-.targets-group-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 0.35rem;
-  max-height: 38rem;
-  overflow-y: auto;
-}
-
-.targets-group-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  text-align: left;
-  padding: 0.52rem 0.7rem;
-  font-weight: 500;
-}
-
-.targets-group-btn[aria-current="true"] {
-  border-color: var(--accent);
-  background: #eaf4ef;
-  font-weight: 650;
-}
-
-.targets-group-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.targets-group-count {
-  flex: none;
-  font-size: 0.8rem;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
 .targets-table-scroll {
-  max-height: 38rem;
-  overflow: auto;
+  overflow-x: auto;
   border: 1px solid var(--line);
-  border-radius: 0.55rem;
+  border-radius: 0.52rem;
 }
 
 .targets-table-scroll .data-table {
   margin-top: 0;
+  width: 100%;
+  font-size: 0.88rem;
+}
+
+.targets-table-scroll .data-table th,
+.targets-table-scroll .data-table td {
+  padding: 0.42rem 0.62rem;
+  vertical-align: middle;
 }
 
 .targets-table-scroll thead th {
@@ -157,40 +193,57 @@ const SCOPED_STYLES = `
   border-top: none;
   border-bottom: 1px solid var(--line);
   z-index: 1;
+  white-space: nowrap;
 }
 
-.targets-name-cell {
-  display: grid;
-  gap: 0.15rem;
+.targets-name-inline {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-width: 0;
 }
 
 .targets-name-main {
   font-weight: 600;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 18rem;
 }
 
 .targets-id-meta {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 8.5rem;
+}
+
+.targets-group-cell {
+  white-space: nowrap;
 }
 
 .targets-desc-cell {
-  max-width: 24rem;
-  overflow-wrap: anywhere;
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--muted);
 }
 
 .targets-row-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
+  flex-wrap: nowrap;
+  gap: 0.35rem;
   white-space: nowrap;
 }
 
 .targets-row-actions button {
-  padding: 0.3rem 0.62rem;
-  font-size: 0.84rem;
+  padding: 0.24rem 0.55rem;
+  font-size: 0.82rem;
 }
 
 .targets-row-archived {
@@ -203,21 +256,35 @@ const SCOPED_STYLES = `
 
 .targets-status-pill {
   display: inline-block;
-  padding: 0.12rem 0.48rem;
-  border-radius: 0.35rem;
-  font-size: 0.8rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 0.3rem;
+  font-size: 0.74rem;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.targets-status-pill[data-state="active"] {
-  background: #dff3e8;
-  color: #16593f;
+  flex-shrink: 0;
 }
 
 .targets-status-pill[data-state="archived"] {
   background: #eef2ef;
   color: #506158;
+}
+
+.targets-archive-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.55rem 0.8rem;
+}
+
+.targets-empty-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.45rem 0;
 }
 
 .targets-notice-error {
@@ -316,20 +383,6 @@ const SCOPED_STYLES = `
 }
 
 @media (max-width: 900px) {
-  .targets-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .targets-group-list {
-    display: flex;
-    flex-wrap: wrap;
-    max-height: none;
-  }
-
-  .targets-group-btn {
-    width: auto;
-  }
-
   .targets-preview-stats {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -433,7 +486,8 @@ export function mount(container, ctx = {}) {
     groups: [],
     selectedGroup: "",
     searchQuery: "",
-    includeArchived: false,
+    statusView: "active", // "active" | "archived" | "all"
+    lastArchivedTarget: null,
     loading: false,
     editingTarget: null,
     importPreview: null,
@@ -452,6 +506,7 @@ export function mount(container, ctx = {}) {
 
   // Top toolbar
   const toolbar = createEl("div", { className: "workspace-toolbar" });
+  toolbar.style.marginBottom = "0";
   const headingWrap = createEl("div", { className: "targets-header-meta" });
   const heading = createEl("h2", {
     text: "目标对象库",
@@ -484,11 +539,32 @@ export function mount(container, ctx = {}) {
   actions.append(addButton, importButton, exportButton, refreshButton);
   toolbar.append(headingWrap, actions);
 
-  // Inline feedback notice
+  // Inline feedback notice + quick archive recovery banner
   const noticeEl = createEl("p", {
     className: "notice",
     attrs: { role: "status", "aria-live": "polite", hidden: "" },
   });
+
+  const archiveRecoveryBanner = createEl("div", {
+    className: "notice targets-archive-banner",
+    attrs: { role: "status", hidden: "" },
+  });
+  const archiveRecoveryText = createEl("span");
+  const archiveRecoveryActions = createEl("div", { className: "targets-row-actions" });
+  const undoArchiveBtn = createEl("button", {
+    text: "立即恢复",
+    attrs: { type: "button" },
+  });
+  const viewArchivedBtn = createEl("button", {
+    text: "查看已归档",
+    attrs: { type: "button" },
+  });
+  const dismissArchiveBannerBtn = createEl("button", {
+    text: "关闭",
+    attrs: { type: "button" },
+  });
+  archiveRecoveryActions.append(undoArchiveBtn, viewArchivedBtn, dismissArchiveBannerBtn);
+  archiveRecoveryBanner.append(archiveRecoveryText, archiveRecoveryActions);
 
   function setInlineNotice(message, type = "info") {
     noticeEl.textContent = message || "";
@@ -503,7 +579,9 @@ export function mount(container, ctx = {}) {
 
   const notify = buildToastBridge(ctx.toast, setInlineNotice);
 
-  // Filter bar
+  // Filters directly above the full-width table
+  const filterStack = createEl("div", { className: "targets-filter-stack" });
+
   const filterBar = createEl("div", { className: "targets-filter-bar" });
   const searchWrap = createEl("div", { className: "targets-search-wrap" });
   const searchInput = createEl("input", {
@@ -520,42 +598,59 @@ export function mount(container, ctx = {}) {
   });
   searchWrap.append(searchInput, clearSearchBtn);
 
-  const archivedLabel = createEl("label", { className: "checkbox-label" });
-  const archivedCheckbox = createEl("input", { attrs: { type: "checkbox" } });
-  const archivedText = createEl("span", { text: "显示已归档目标" });
-  archivedLabel.append(archivedCheckbox, archivedText);
+  const statusTabs = createEl("div", {
+    className: "targets-status-tabs",
+    attrs: { role: "group", "aria-label": "按归档状态筛选" },
+  });
+  const statusButtons = new Map();
+  for (const [key, label] of [
+    ["active", "正常"],
+    ["archived", "已归档"],
+    ["all", "全部"],
+  ]) {
+    const btn = createEl("button", {
+      className: "targets-status-tab",
+      text: `${label} (0)`,
+      attrs: {
+        type: "button",
+        "data-status-view": key,
+        "aria-pressed": key === state.statusView ? "true" : "false",
+      },
+    });
+    statusButtons.set(key, btn);
+    statusTabs.appendChild(btn);
+  }
 
-  filterBar.append(searchWrap, archivedLabel);
-
-  // Main 2-column grid (Group sidebar + Table)
-  const layout = createEl("div", { className: "targets-layout" });
-
-  const groupSidebar = createEl("aside", { attrs: { "aria-label": "目标分组筛选" } });
-  const groupBar = createEl("div", { className: "section-bar" });
-  groupBar.append(createEl("h3", { text: "业务分组" }));
-  const groupList = createEl("ul", { className: "targets-group-list" });
-  groupSidebar.append(groupBar, groupList);
-
-  const tablePane = createEl("div");
-  const tableBar = createEl("div", { className: "section-bar" });
-  const tableTitle = createEl("h3", { text: "全部分组" });
   const visibleCount = createEl("span", { className: "muted-note", text: "0 项" });
-  tableBar.append(tableTitle, visibleCount);
+  filterBar.append(searchWrap, statusTabs, visibleCount);
 
+  const groupBar = createEl("div", {
+    className: "targets-group-bar",
+    attrs: { "aria-label": "业务分组筛选" },
+  });
+  const groupList = createEl("ul", { className: "targets-group-list" });
+  const groupSelect = createEl("select", {
+    className: "targets-group-select",
+    attrs: { "aria-label": "选择业务分组", hidden: "" },
+  });
+  groupBar.append(groupList, groupSelect);
+
+  filterStack.append(filterBar, groupBar);
+
+  // Full-width Table Pane (no left sidebar squeezing width)
+  const tablePane = createEl("div");
   const tableScroll = createEl("div", { className: "targets-table-scroll" });
   const table = createEl("table", { className: "data-table" });
   const thead = createEl("thead");
   const headRow = createEl("tr");
-  for (const label of ["目标名称", "业务分组", "外观描述 / 别名", "状态", "操作"]) {
+  for (const label of ["目标名称 / ID", "业务分组", "外观描述 / 别名", "操作"]) {
     headRow.appendChild(createEl("th", { text: label }));
   }
   thead.appendChild(headRow);
   const tbody = createEl("tbody");
   table.append(thead, tbody);
   tableScroll.appendChild(table);
-  tablePane.append(tableBar, tableScroll);
-
-  layout.append(groupSidebar, tablePane);
+  tablePane.append(tableScroll);
 
   // Create / Edit Target Dialog
   const editDialog = createEl("dialog", {
@@ -756,14 +851,57 @@ export function mount(container, ctx = {}) {
   );
   importDialog.append(importTitle, importHint, importForm);
 
-  panel.append(toolbar, noticeEl, filterBar, layout, editDialog, importDialog);
+  panel.append(
+    toolbar,
+    noticeEl,
+    archiveRecoveryBanner,
+    filterStack,
+    tablePane,
+    editDialog,
+    importDialog
+  );
   container.appendChild(panel);
+
+  function getStatusScopedItems(view = state.statusView) {
+    if (view === "active") {
+      return state.allItems.filter((item) => !item.archived);
+    }
+    if (view === "archived") {
+      return state.allItems.filter((item) => Boolean(item.archived));
+    }
+    return state.allItems;
+  }
+
+  function computeGroupsForItems(items) {
+    const counts = new Map();
+    for (const item of items) {
+      const grp = item.group_name || DEFAULT_GROUP_NAME;
+      counts.set(grp, (counts.get(grp) || 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0], "zh-CN"))
+      .map(([group_name, count]) => ({ group_name, count }));
+  }
+
+  function renderStatusTabs() {
+    const activeCount = state.allItems.filter((item) => !item.archived).length;
+    const archivedCount = state.allItems.length - activeCount;
+    const allCount = state.allItems.length;
+    const counts = { active: activeCount, archived: archivedCount, all: allCount };
+    const labels = { active: "正常", archived: "已归档", all: "全部" };
+    for (const [key, btn] of statusButtons.entries()) {
+      btn.textContent = `${labels[key]} (${counts[key]})`;
+      btn.setAttribute("aria-pressed", String(state.statusView === key));
+    }
+    viewArchivedBtn.textContent = `查看已归档 (${archivedCount})`;
+  }
 
   // Rendering helpers
   function renderGroupDatalist() {
     groupDatalist.replaceChildren();
     const seen = new Set();
-    const names = [DEFAULT_GROUP_NAME, ...state.groups.map((g) => g.group_name)];
+    const allGroups = computeGroupsForItems(state.allItems);
+    const names = [DEFAULT_GROUP_NAME, ...allGroups.map((g) => g.group_name)];
     for (const name of names) {
       if (!name || seen.has(name)) {
         continue;
@@ -773,11 +911,21 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function renderGroupsSidebar() {
+  function renderGroupsBar() {
+    const scopedItems = getStatusScopedItems();
+    const scopedGroups = computeGroupsForItems(scopedItems);
+    state.groups = scopedGroups;
+    if (
+      state.selectedGroup &&
+      !scopedGroups.some((group) => group.group_name === state.selectedGroup)
+    ) {
+      state.selectedGroup = "";
+    }
+
     groupList.replaceChildren();
     const frag = document.createDocumentFragment();
+    const totalVisibleInScope = scopedItems.length;
 
-    const totalVisibleInScope = state.allItems.length;
     const allLi = createEl("li");
     const allBtn = createEl("button", {
       className: "targets-group-btn",
@@ -794,7 +942,8 @@ export function mount(container, ctx = {}) {
     allLi.appendChild(allBtn);
     frag.appendChild(allLi);
 
-    for (const group of state.groups) {
+    const maxInlinePills = 10;
+    for (const group of scopedGroups.slice(0, maxInlinePills)) {
       const li = createEl("li");
       const btn = createEl("button", {
         className: "targets-group-btn",
@@ -812,35 +961,72 @@ export function mount(container, ctx = {}) {
       li.appendChild(btn);
       frag.appendChild(li);
     }
-
     groupList.appendChild(frag);
+
+    // Populate dropdown selector whenever there are many groups (or for compact jump)
+    groupSelect.replaceChildren();
+    const allOpt = createEl("option", {
+      text: `全部分组 (${totalVisibleInScope})`,
+      attrs: { value: "" },
+    });
+    groupSelect.appendChild(allOpt);
+    for (const group of scopedGroups) {
+      const opt = createEl("option", {
+        text: `${group.group_name} (${group.count})`,
+        attrs: { value: group.group_name },
+      });
+      if (group.group_name === state.selectedGroup) {
+        opt.selected = true;
+      }
+      groupSelect.appendChild(opt);
+    }
+    groupSelect.value = state.selectedGroup;
+    groupSelect.hidden = scopedGroups.length <= maxInlinePills;
   }
 
   function renderTable() {
-    const filtered = filterTargetsLocally(state.allItems, {
+    const scopedItems = getStatusScopedItems();
+    const filtered = filterTargetsLocally(scopedItems, {
       groupName: state.selectedGroup,
       query: state.searchQuery,
     });
 
-    tableTitle.textContent = state.selectedGroup ? `分组：${state.selectedGroup}` : "全部分组";
+    const activeCount = state.allItems.filter((item) => !item.archived).length;
+    const archivedCount = state.allItems.length - activeCount;
     visibleCount.textContent =
-      filtered.length === state.allItems.length
+      filtered.length === scopedItems.length
         ? `共 ${filtered.length} 项`
-        : `匹配 ${filtered.length} / ${state.allItems.length} 项`;
+        : `匹配 ${filtered.length} / ${scopedItems.length} 项`;
 
-    countSummary.textContent = `共 ${state.allItems.length} 项 · ${state.groups.length} 个分组${
-      state.includeArchived ? "（含已归档）" : ""
-    }`;
+    countSummary.textContent =
+      `正常 ${activeCount} · 已归档 ${archivedCount} · ${state.groups.length} 个分组`;
+
+    const hasActiveFilters =
+      Boolean(state.searchQuery.trim()) ||
+      Boolean(state.selectedGroup) ||
+      state.statusView !== "active";
 
     if (!filtered.length) {
       const emptyRow = createEl("tr");
       const cell = createEl("td", {
         className: "muted-note",
+        attrs: { colspan: "4" },
+      });
+      const wrap = createEl("div", { className: "targets-empty-wrap" });
+      const msg = createEl("span", {
         text: state.allItems.length
           ? "当前筛选条件下没有匹配的目标。"
           : "对象库为空，可点击“新增目标”或“批量导入 CSV/TXT”快速录入。",
-        attrs: { colspan: "5" },
       });
+      wrap.appendChild(msg);
+      if (state.allItems.length && hasActiveFilters) {
+        const clearBtn = createEl("button", {
+          text: "清除筛选条件",
+          attrs: { type: "button", "data-action": "clear-filters" },
+        });
+        wrap.appendChild(clearBtn);
+      }
+      cell.appendChild(wrap);
       emptyRow.appendChild(cell);
       tbody.replaceChildren(emptyRow);
       return;
@@ -853,27 +1039,38 @@ export function mount(container, ctx = {}) {
       });
 
       const nameTd = createEl("td");
-      const nameBox = createEl("div", { className: "targets-name-cell" });
-      nameBox.append(
-        createEl("span", { className: "targets-name-main", text: item.name }),
-        createEl("span", { className: "targets-id-meta", text: item.target_id })
-      );
+      const nameBox = createEl("div", { className: "targets-name-inline" });
+      const nameMain = createEl("span", {
+        className: "targets-name-main",
+        text: item.name,
+        attrs: { title: item.name },
+      });
+      const idMeta = createEl("span", {
+        className: "targets-id-meta",
+        text: item.target_id,
+        attrs: { title: `target_id: ${item.target_id}（编辑详情可见完整 ID）` },
+      });
+      nameBox.append(nameMain, idMeta);
+      if (item.archived) {
+        nameBox.append(
+          createEl("span", {
+            className: "targets-status-pill",
+            text: "已归档",
+            attrs: { "data-state": "archived" },
+          })
+        );
+      }
       nameTd.appendChild(nameBox);
 
-      const groupTd = createEl("td", { text: item.group_name });
+      const groupTd = createEl("td", {
+        className: "targets-group-cell",
+        text: item.group_name,
+      });
       const descTd = createEl("td", {
         className: "targets-desc-cell",
         text: item.description || "—",
+        attrs: { title: item.description || "" },
       });
-
-      const statusTd = createEl("td");
-      statusTd.appendChild(
-        createEl("span", {
-          className: "targets-status-pill",
-          text: item.archived ? "已归档" : "正常",
-          attrs: { "data-state": item.archived ? "archived" : "active" },
-        })
-      );
 
       const actionsTd = createEl("td");
       const actionWrap = createEl("div", { className: "targets-row-actions" });
@@ -884,22 +1081,25 @@ export function mount(container, ctx = {}) {
             type: "button",
             "data-action": "edit",
             "data-target-id": item.target_id,
+            "aria-label": `编辑目标 ${item.name}`,
           },
         }),
         createEl("button", {
-          className: item.archived ? "" : "danger",
           text: item.archived ? "恢复" : "归档",
           attrs: {
             type: "button",
             "data-action": "toggle-archive",
             "data-target-id": item.target_id,
+            "aria-label": item.archived
+              ? `恢复目标 ${item.name}`
+              : `归档目标 ${item.name}`,
             ...(busyTargetIds.has(item.target_id) ? { disabled: "" } : {}),
           },
         })
       );
       actionsTd.appendChild(actionWrap);
 
-      row.append(nameTd, groupTd, descTd, statusTd, actionsTd);
+      row.append(nameTd, groupTd, descTd, actionsTd);
       frag.appendChild(row);
     }
 
@@ -907,8 +1107,9 @@ export function mount(container, ctx = {}) {
   }
 
   function renderAll() {
+    renderStatusTabs();
     renderGroupDatalist();
-    renderGroupsSidebar();
+    renderGroupsBar();
     renderTable();
   }
 
@@ -917,23 +1118,11 @@ export function mount(container, ctx = {}) {
     state.loading = true;
     refreshButton.disabled = true;
     try {
-      const params = new URLSearchParams();
-      if (state.includeArchived) {
-        params.set("include_archived", "true");
-      }
-      const queryStr = params.toString();
-      const data = await apiFetch(`/api/targets${queryStr ? `?${queryStr}` : ""}`);
+      const data = await apiFetch("/api/targets?include_archived=true");
       if (reqId !== loadSeq || signal.aborted) {
         return;
       }
       state.allItems = Array.isArray(data.items) ? data.items : [];
-      state.groups = Array.isArray(data.groups) ? data.groups : [];
-      if (
-        state.selectedGroup &&
-        !state.groups.some((group) => group.group_name === state.selectedGroup)
-      ) {
-        state.selectedGroup = "";
-      }
       renderAll();
     } catch (error) {
       if (reqId === loadSeq && !signal.aborted) {
@@ -1071,12 +1260,18 @@ export function mount(container, ctx = {}) {
       }
       await loadTargets();
       if (!signal.aborted) {
-        notify(
-          nextArchived
-            ? `已归档目标“${target.name}”（历史任务快照不受影响）。`
-            : `已恢复目标“${target.name}”。`,
-          "success"
-        );
+        if (nextArchived) {
+          state.lastArchivedTarget = { ...target, archived: true };
+          archiveRecoveryText.textContent = `已归档目标“${target.name}”（历史任务快照不受影响）。`;
+          archiveRecoveryBanner.hidden = false;
+          setInlineNotice("");
+        } else {
+          if (state.lastArchivedTarget?.target_id === target.target_id) {
+            state.lastArchivedTarget = null;
+            archiveRecoveryBanner.hidden = true;
+          }
+          notify(`已恢复目标“${target.name}”。`, "success");
+        }
       }
     } catch (error) {
       if (!signal.aborted) {
@@ -1396,7 +1591,7 @@ export function mount(container, ctx = {}) {
   async function handleExportCsv() {
     exportButton.disabled = true;
     try {
-      const query = state.includeArchived ? "?include_archived=true" : "";
+      const query = state.statusView !== "active" ? "?include_archived=true" : "";
       const url = new URL(`/api/targets/export${query}`, window.location.href);
       if (url.origin !== window.location.origin) {
         throw new TypeError("导出请求必须使用当前页面的来源");
@@ -1465,11 +1660,52 @@ export function mount(container, ctx = {}) {
     { signal }
   );
 
-  archivedCheckbox.addEventListener(
-    "change",
+  statusTabs.addEventListener(
+    "click",
+    (event) => {
+      const btn = event.target.closest("button[data-status-view]");
+      if (!btn) {
+        return;
+      }
+      const nextView = btn.dataset.statusView;
+      if (nextView && nextView !== state.statusView) {
+        state.statusView = nextView;
+        renderAll();
+      }
+    },
+    { signal }
+  );
+
+  undoArchiveBtn.addEventListener(
+    "click",
     () => {
-      state.includeArchived = archivedCheckbox.checked;
-      loadTargets();
+      if (!state.lastArchivedTarget) {
+        return;
+      }
+      const target =
+        state.allItems.find((item) => item.target_id === state.lastArchivedTarget.target_id) ||
+        state.lastArchivedTarget;
+      handleToggleArchive(target, undoArchiveBtn);
+    },
+    { signal }
+  );
+
+  viewArchivedBtn.addEventListener(
+    "click",
+    () => {
+      state.statusView = "archived";
+      state.selectedGroup = "";
+      archiveRecoveryBanner.hidden = true;
+      renderAll();
+    },
+    { signal }
+  );
+
+  dismissArchiveBannerBtn.addEventListener(
+    "click",
+    () => {
+      state.lastArchivedTarget = null;
+      archiveRecoveryBanner.hidden = true;
     },
     { signal }
   );
@@ -1482,7 +1718,17 @@ export function mount(container, ctx = {}) {
         return;
       }
       state.selectedGroup = button.dataset.group ?? "";
-      renderGroupsSidebar();
+      renderGroupsBar();
+      renderTable();
+    },
+    { signal }
+  );
+
+  groupSelect.addEventListener(
+    "change",
+    () => {
+      state.selectedGroup = groupSelect.value ?? "";
+      renderGroupsBar();
       renderTable();
     },
     { signal }
@@ -1493,6 +1739,16 @@ export function mount(container, ctx = {}) {
     (event) => {
       const button = event.target.closest("button[data-action]");
       if (!button) {
+        return;
+      }
+      if (button.dataset.action === "clear-filters") {
+        searchInput.value = "";
+        state.searchQuery = "";
+        clearSearchBtn.hidden = true;
+        state.selectedGroup = "";
+        state.statusView = "active";
+        renderAll();
+        searchInput.focus();
         return;
       }
       const targetId = button.dataset.targetId;

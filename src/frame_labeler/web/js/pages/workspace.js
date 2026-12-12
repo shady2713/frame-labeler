@@ -127,6 +127,7 @@ export function mount(container, ctx = {}) {
   let appendCandidates = [];
   const appendSelectedIds = new Set();
   const busyActionTaskIds = new Set();
+  let reviewDetailActive = false;
 
   const customTabs = new Map();
 
@@ -142,13 +143,16 @@ export function mount(container, ctx = {}) {
 
   const toolbar = document.createElement("div");
   toolbar.className = "workspace-toolbar";
+  toolbar.style.marginBottom = "0";
 
   const titleGroup = document.createElement("div");
   titleGroup.className = "fl-action-row";
   const heading = document.createElement("h2");
   heading.textContent = "任务监控与工作区";
+  const taskStatusBadge = makeBadge("未选择", "default");
   const streamBadge = makeBadge("未连接", "default");
   titleGroup.appendChild(heading);
+  titleGroup.appendChild(taskStatusBadge);
   titleGroup.appendChild(streamBadge);
   toolbar.appendChild(titleGroup);
 
@@ -169,7 +173,6 @@ export function mount(container, ctx = {}) {
   refreshBtn.textContent = "刷新";
   const startBtn = document.createElement("button");
   startBtn.type = "button";
-  startBtn.className = "btn-primary";
   startBtn.textContent = "启动";
   startBtn.disabled = true;
   const pauseBtn = document.createElement("button");
@@ -178,12 +181,10 @@ export function mount(container, ctx = {}) {
   pauseBtn.disabled = true;
   const resumeBtn = document.createElement("button");
   resumeBtn.type = "button";
-  resumeBtn.className = "btn-primary";
   resumeBtn.textContent = "继续";
   resumeBtn.disabled = true;
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
-  cancelBtn.className = "danger";
   cancelBtn.textContent = "取消";
   cancelBtn.disabled = true;
 
@@ -250,22 +251,31 @@ export function mount(container, ctx = {}) {
   const tabStrip = document.createElement("div");
   tabStrip.className = "fl-tab-strip";
   tabStrip.setAttribute("role", "tablist");
+  tabStrip.setAttribute("aria-label", "任务工作区分区");
   mainCard.appendChild(tabStrip);
+
+  const tabIdPrefix = `ws-${Math.random().toString(36).slice(2, 7)}`;
 
   const monitorTabBtn = document.createElement("button");
   monitorTabBtn.type = "button";
+  monitorTabBtn.id = `${tabIdPrefix}-tab-monitor`;
   monitorTabBtn.className = "fl-tab-btn";
   monitorTabBtn.dataset.workspaceTab = "monitor";
   monitorTabBtn.setAttribute("role", "tab");
   monitorTabBtn.setAttribute("aria-selected", "true");
+  monitorTabBtn.setAttribute("aria-controls", `${tabIdPrefix}-panel-monitor`);
+  monitorTabBtn.tabIndex = 0;
   monitorTabBtn.textContent = "进度与节点监控";
 
   const previewTabBtn = document.createElement("button");
   previewTabBtn.type = "button";
+  previewTabBtn.id = `${tabIdPrefix}-tab-preview`;
   previewTabBtn.className = "fl-tab-btn";
   previewTabBtn.dataset.workspaceTab = "preview";
   previewTabBtn.setAttribute("role", "tab");
   previewTabBtn.setAttribute("aria-selected", "false");
+  previewTabBtn.setAttribute("aria-controls", `${tabIdPrefix}-panel-preview`);
+  previewTabBtn.tabIndex = -1;
   previewTabBtn.textContent = "保留帧带框预览";
 
   tabStrip.appendChild(monitorTabBtn);
@@ -276,8 +286,12 @@ export function mount(container, ctx = {}) {
 
   // Tab Panel 1: Monitor
   const monitorPane = document.createElement("div");
+  monitorPane.id = `${tabIdPrefix}-panel-monitor`;
   monitorPane.className = "fl-stack";
   monitorPane.dataset.workspacePane = "monitor";
+  monitorPane.setAttribute("role", "tabpanel");
+  monitorPane.setAttribute("aria-labelledby", monitorTabBtn.id);
+  monitorPane.tabIndex = 0;
   tabBodiesHost.appendChild(monitorPane);
 
   const funnelGrid = document.createElement("div");
@@ -293,6 +307,15 @@ export function mount(container, ctx = {}) {
   progressFill.style.width = "0%";
   progressTrack.appendChild(progressFill);
   batchCard.card.appendChild(progressTrack);
+  const inlineRetryFailedBtn = document.createElement("button");
+  inlineRetryFailedBtn.type = "button";
+  inlineRetryFailedBtn.className = "btn-primary";
+  inlineRetryFailedBtn.style.marginTop = "0.45rem";
+  inlineRetryFailedBtn.style.justifySelf = "start";
+  inlineRetryFailedBtn.hidden = true;
+  inlineRetryFailedBtn.textContent = "重试失败批次";
+  inlineRetryFailedBtn.addEventListener("click", () => runTaskAction("retry-failed"));
+  batchCard.card.appendChild(inlineRetryFailedBtn);
   funnelGrid.appendChild(statusCard.card);
   funnelGrid.appendChild(videoCard.card);
   funnelGrid.appendChild(frameCard.card);
@@ -335,7 +358,11 @@ export function mount(container, ctx = {}) {
 
   // Tab Panel 2: Frame Preview (reusing bbox_viewer.js)
   const previewPane = document.createElement("div");
+  previewPane.id = `${tabIdPrefix}-panel-preview`;
   previewPane.dataset.workspacePane = "preview";
+  previewPane.setAttribute("role", "tabpanel");
+  previewPane.setAttribute("aria-labelledby", previewTabBtn.id);
+  previewPane.tabIndex = 0;
   previewPane.hidden = true;
   tabBodiesHost.appendChild(previewPane);
 
@@ -567,24 +594,71 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function switchTab(tabId) {
+  function syncSteadyBarVisibility() {
+    const inReviewDetail = activeTab === "review" && reviewDetailActive;
+    headerCard.hidden = inReviewDetail;
+    steadyBar.hidden = inReviewDetail;
+    if (inReviewDetail) {
+      appendDrawer.hidden = true;
+    }
+  }
+
+  function switchTab(tabId, options = {}) {
     activeTab = tabId;
-    for (const btn of tabStrip.querySelectorAll(".fl-tab-btn")) {
+    const tabs = [...tabStrip.querySelectorAll(".fl-tab-btn")];
+    for (const btn of tabs) {
       const selected = btn.dataset.workspaceTab === tabId;
       btn.setAttribute("aria-selected", String(selected));
+      btn.tabIndex = selected ? 0 : -1;
     }
     monitorPane.hidden = tabId !== "monitor";
     previewPane.hidden = tabId !== "preview";
     for (const [id, entry] of customTabs.entries()) {
       entry.pane.hidden = id !== tabId;
       if (id === tabId && typeof entry.onActivate === "function") {
-        entry.onActivate(selectedTaskId, currentMonitor);
+        entry.onActivate(selectedTaskId, currentMonitor, options.tabOptions || null);
       }
     }
+    syncSteadyBarVisibility();
     if (tabId === "preview" && selectedTaskId) {
       loadTaskFrames(selectedTaskId);
     }
   }
+
+  tabStrip.addEventListener("keydown", (event) => {
+    const tabs = [...tabStrip.querySelectorAll(".fl-tab-btn")];
+    if (!tabs.length) {
+      return;
+    }
+    const currentIdx = tabs.indexOf(document.activeElement);
+    if (currentIdx < 0) {
+      return;
+    }
+    let nextIdx = -1;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIdx = (currentIdx + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = tabs.length - 1;
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      const targetTabId = tabs[currentIdx].dataset.workspaceTab;
+      if (targetTabId) {
+        switchTab(targetTabId);
+        tabs[currentIdx].focus();
+      }
+      return;
+    }
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      tabs[nextIdx].focus();
+    }
+  });
 
   function renderBanners(monitor) {
     const bannerSpecs = [];
@@ -702,14 +776,38 @@ export function mount(container, ctx = {}) {
     const isActive = ACTIVE_STATUSES.has(status);
     const isQuiescent = QUIESCENT_STATUSES.has(status);
     const isTerminal = TERMINAL_STATUSES.has(status);
-    const failedCount = monitor?.counts?.batches?.FAILED ?? 0;
+    const failedCount = monitor?.counts?.batches?.FAILED ?? monitor?.funnel?.batches_failed ?? 0;
+
+    if (monitor) {
+      heading.textContent = monitor.name || "任务监控与工作区";
+      const [stLabel, stTone] = TASK_STATUS_META[status] || [status || "未知", "default"];
+      taskStatusBadge.textContent = stLabel;
+      if (stTone !== "default") {
+        taskStatusBadge.dataset.tone = stTone;
+      } else {
+        delete taskStatusBadge.dataset.tone;
+      }
+    } else {
+      heading.textContent = "任务监控与工作区";
+      taskStatusBadge.textContent = "未选择";
+      delete taskStatusBadge.dataset.tone;
+    }
 
     startBtn.disabled = status !== "QUEUED";
+    startBtn.className = status === "QUEUED" ? "btn-primary" : "";
     pauseBtn.disabled = !isActive;
     resumeBtn.disabled = status !== "PAUSED";
+    resumeBtn.className = status === "PAUSED" ? "btn-primary" : "";
     cancelBtn.disabled = !monitor || isTerminal;
+    cancelBtn.className = monitor && !isTerminal ? "danger" : "";
 
-    retryFailedBtn.disabled = !(isQuiescent && failedCount > 0);
+    const canRetryFailed = isQuiescent && failedCount > 0;
+    retryFailedBtn.disabled = !canRetryFailed;
+    retryFailedBtn.className = canRetryFailed ? "btn-primary" : "";
+    retryFailedBtn.textContent = failedCount > 0 ? `重试失败批次 (${failedCount})` : "仅重试失败批次";
+    inlineRetryFailedBtn.hidden = !canRetryFailed;
+    inlineRetryFailedBtn.disabled = !canRetryFailed;
+    inlineRetryFailedBtn.textContent = `重试失败批次 (${failedCount})`;
     appendToggleBtn.disabled = !isQuiescent;
 
     const endpoints = Array.isArray(monitor?.endpoints) ? monitor.endpoints : [];
@@ -810,11 +908,22 @@ export function mount(container, ctx = {}) {
       `完工 ${f.frames_complete ?? 0} · 缺文件 ${f.frames_missing_file ?? 0}`;
 
     const totalBatches = f.batches_total ?? 0;
-    const doneBatches = (f.batches_succeeded ?? 0) + (f.batches_failed ?? 0);
+    const succeededBatches = f.batches_succeeded ?? 0;
+    const failedBatches = f.batches_failed ?? 0;
+    const doneBatches = succeededBatches + failedBatches;
     const pct = totalBatches > 0 ? Math.min(100, Math.round((doneBatches / totalBatches) * 100)) : 0;
-    batchCard.value.textContent = `${f.batches_succeeded ?? 0} / ${totalBatches} (${pct}%)`;
+    batchCard.value.textContent = `已处理 ${doneBatches}/${totalBatches} (${pct}%)`;
+    const tailParts = [];
+    if ((f.batches_running ?? 0) > 0) {
+      tailParts.push(`运行 ${f.batches_running}`);
+    }
+    if ((f.batches_pending ?? 0) > 0) {
+      tailParts.push(`待派 ${f.batches_pending}`);
+    }
+    tailParts.push(`预估 ${monitor.estimated_requests ?? 0}`);
     batchCard.sub.textContent =
-      `运行 ${f.batches_running ?? 0} · 待派 ${f.batches_pending ?? 0} · 终败 ${f.batches_failed ?? 0} · 预估 ${monitor.estimated_requests ?? 0}`;
+      `已处理 ${doneBatches}/${totalBatches}、成功 ${succeededBatches}、失败 ${failedBatches}` +
+      (tailParts.length ? ` · ${tailParts.join(" · ")}` : "");
     progressFill.style.width = `${pct}%`;
 
     // Endpoints live telemetry cards
@@ -1512,20 +1621,37 @@ export function mount(container, ctx = {}) {
     }
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.id = `${tabIdPrefix}-tab-${tabId}`;
     btn.className = "fl-tab-btn";
     btn.dataset.workspaceTab = tabId;
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", "false");
+    btn.setAttribute("aria-controls", `${tabIdPrefix}-panel-${tabId}`);
+    btn.tabIndex = -1;
     btn.textContent = label;
     btn.addEventListener("click", () => switchTab(tabId));
     tabStrip.appendChild(btn);
 
     const pane = document.createElement("div");
+    pane.id = `${tabIdPrefix}-panel-${tabId}`;
     pane.dataset.workspacePane = tabId;
+    pane.setAttribute("role", "tabpanel");
+    pane.setAttribute("aria-labelledby", btn.id);
+    pane.tabIndex = 0;
     pane.hidden = true;
     tabBodiesHost.appendChild(pane);
 
-    const hooks = typeof mountFn === "function" ? mountFn(pane, ctx) : null;
+    const childCtx = {
+      ...ctx,
+      onDetailModeChange(isDetail) {
+        reviewDetailActive = Boolean(isDetail);
+        syncSteadyBarVisibility();
+      },
+      openReviewTab(tabOptions = null) {
+        switchTab("review", { tabOptions });
+      },
+    };
+    const hooks = typeof mountFn === "function" ? mountFn(pane, childCtx) : null;
     customTabs.set(tabId, {
       btn,
       pane,
@@ -1534,7 +1660,7 @@ export function mount(container, ctx = {}) {
     });
   }
 
-  registerTab("review", "复核删错", mountReview);
+  registerTab("review", "复核", mountReview);
   registerTab("export", "联合导出", mountExport);
 
   loadTasks(ctx.initialTaskId ?? null);

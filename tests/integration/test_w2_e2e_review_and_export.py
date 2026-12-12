@@ -346,7 +346,7 @@ async def test_w2_e2e_real_app_review_and_dual_mode_export(
                     ):
                         assert banned not in asset_resp.text, f"{banned} found in {asset}"
                 ws_js = (await client.get("/js/pages/workspace.js")).text
-                assert 'registerTab("review", "复核删错", mountReview)' in ws_js
+                assert 'registerTab("review", "复核", mountReview)' in ws_js
                 assert 'registerTab("export", "联合导出", mountExport)' in ws_js
 
                 # 1. Configure settings whitelist via real /api/settings.

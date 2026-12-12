@@ -1245,7 +1245,7 @@ def test_fix7_review_mutations_guard_against_cross_task_races() -> None:
         // 2. markCurrentReviewed on task_b, switch to task_c before 409 rejects.
         findByText(container, "button", "查看大图").click();
         await flushMicrotasks();
-        findByText(container, "button", "标记已复核").click();
+        findByText(container, "button", "确认复核").click();
         ctrl.onActivate("task_c");
         await flushMicrotasks();
 
@@ -1666,12 +1666,12 @@ def test_fix10_settings_resets_shutdown_on_new_pid_and_pauses_polling_when_hidde
         """
     )
     assert result["initialBtnEnabled"] is True
-    assert result["initialBadge"] == "运行中 (PID 1001)"
+    assert result["initialBadge"] == "PID 1001"
     assert result["disabledAfterShutdown"] is True
     assert result["badgeAfterShutdown"] == "正在停止"
     assert result["disabledDuringSamePid"] is True
     assert result["enabledAfterRestartNewPid"] is True
-    assert result["badgeAfterRestart"] == "运行中 (PID 2002)"
+    assert result["badgeAfterRestart"] == "PID 2002"
     assert result["timersWhilePaused"] == 0
     assert result["pollsDeltaAfterResume"] == 1
     assert result["timersAfterResume"] == 1

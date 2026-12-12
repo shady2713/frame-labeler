@@ -272,7 +272,9 @@ def _bake_uploaded_image(
         dest_path.unlink(missing_ok=True)
         if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
             raise
-        raise PlaygroundValidationError(f"无法解码上传图像: {exc}") from exc
+        raise PlaygroundValidationError(
+            "无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片"
+        ) from exc
 
     if not dest_path.is_file() or dest_path.stat().st_size <= 0:
         dest_path.unlink(missing_ok=True)
@@ -859,7 +861,9 @@ class PlaygroundService:
                     try:
                         probe = await probe_video(raw_path, semaphore=self._ffmpeg_sem)
                     except VideoProbeError as exc:
-                        raise PlaygroundValidationError(f"视频探测失败: {exc}") from exc
+                        raise PlaygroundValidationError(
+                            "视频探测失败，请确认文件未损坏且包含有效视频流"
+                        ) from exc
 
                     timestamps_ms = compute_sample_timestamps_ms(
                         probe.duration_ms, float(interval_sec)
@@ -880,9 +884,13 @@ class PlaygroundService:
                         except OSError as exc:
                             if exc.errno == errno.ENOSPC:
                                 raise
-                            raise PlaygroundValidationError(f"视频抽帧失败: {exc}") from exc
+                            raise PlaygroundValidationError(
+                                "视频抽帧失败，请确认视频编码完好后重新选择文件"
+                            ) from exc
                         except FrameExtractionError as exc:
-                            raise PlaygroundValidationError(f"视频抽帧失败: {exc}") from exc
+                            raise PlaygroundValidationError(
+                                "视频抽帧失败，请确认视频编码完好后重新选择文件"
+                            ) from exc
 
                         frame_size = frame_path.stat().st_size
                         await self._ensure_storage_available(frame_size)

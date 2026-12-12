@@ -11,6 +11,134 @@ import {
 } from "../components/toast.js";
 
 const ACTIVE_STATUSES = new Set(["PREPROCESSING", "RUNNING"]);
+const TASKS_STYLE_ID = "fl-tasks-styles";
+
+const TASKS_SCOPED_CSS = `
+.fl-tasks-workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 21.5rem;
+  gap: 1rem;
+  align-items: start;
+}
+
+.fl-tasks-main {
+  min-width: 0;
+  display: grid;
+  gap: 0.9rem;
+}
+
+.fl-tasks-aside {
+  position: sticky;
+  top: 0.75rem;
+  align-self: start;
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.fl-tasks-summary-list {
+  display: grid;
+  gap: 0.32rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.84rem;
+}
+
+.fl-tasks-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.28rem 0;
+  border-bottom: 1px dashed var(--line);
+}
+
+.fl-tasks-summary-row:last-child {
+  border-bottom: none;
+}
+
+.fl-tasks-summary-key {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.fl-tasks-summary-val {
+  font-weight: 600;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.fl-tasks-summary-val[data-missing="true"] {
+  color: #8c5211;
+}
+
+.fl-tasks-summary-val[data-error="true"] {
+  color: var(--danger);
+}
+
+.fl-tasks-est-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.fl-tasks-est-grid .fl-stat-card {
+  padding: 0.52rem 0.65rem;
+}
+
+.fl-tasks-est-grid .fl-stat-value {
+  font-size: 1.05rem;
+}
+
+.fl-tasks-aside-actions {
+  display: grid;
+  gap: 0.5rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line);
+}
+
+.fl-tasks-sample-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding-top: 0.45rem;
+  border-top: 1px dashed var(--line);
+}
+
+.fl-tasks-sample-row button {
+  flex: 1 1 10rem;
+}
+
+@media (max-width: 1220px) {
+  .fl-tasks-workbench {
+    grid-template-columns: minmax(0, 1fr) 18.75rem;
+    gap: 0.85rem;
+  }
+}
+
+@media (max-width: 980px) {
+  .fl-tasks-workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fl-tasks-aside {
+    position: static;
+    order: -1;
+  }
+}
+`;
+
+function ensureTasksStyles() {
+  if (document.getElementById(TASKS_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement("style");
+  style.id = TASKS_STYLE_ID;
+  style.textContent = TASKS_SCOPED_CSS;
+  document.head.appendChild(style);
+}
 
 const DEDUP_PRESETS = {
   loose: 4,
@@ -147,10 +275,19 @@ function evaluateEndpointSelection(selectedEndpoints) {
 }
 
 export function mount(container, ctx = {}) {
+  ensureTasksStyles();
   const apiFetch = ctx.apiFetch ?? defaultApiFetch;
   const showToast = ctx.showToast ?? ctx.toast?.showToast ?? defaultShowToast;
   const confirmDialog = ctx.confirmDialog ?? ctx.toast?.confirmDialog ?? defaultConfirmDialog;
   const openWorkspace = typeof ctx.openWorkspace === "function" ? ctx.openWorkspace : null;
+  const openSettings =
+    typeof ctx.openSettings === "function"
+      ? ctx.openSettings
+      : () => {
+          if (typeof window !== "undefined") {
+            window.location.hash = "#settings";
+          }
+        };
 
   let destroyed = false;
   let settingsCache = null;
@@ -179,13 +316,19 @@ export function mount(container, ctx = {}) {
   root.className = "fl-stack";
   container.appendChild(root);
 
-  // --- Card 1: Create Task & Sample Test ---
+  // --- Top Workbench: Left Config + Right Sticky Estimate & Actions ---
+  const workbench = document.createElement("div");
+  workbench.className = "fl-tasks-workbench";
+  root.appendChild(workbench);
+
+  // --- Left Card: Compact Task Configuration ---
   const createCard = document.createElement("section");
-  createCard.className = "panel";
-  root.appendChild(createCard);
+  createCard.className = "panel fl-tasks-main";
+  workbench.appendChild(createCard);
 
   const createHead = document.createElement("div");
   createHead.className = "fl-section-head";
+  createHead.style.marginBottom = "0";
   const createTitle = document.createElement("h2");
   createTitle.textContent = "新建批量任务与小样试测";
   createHead.appendChild(createTitle);
@@ -211,19 +354,45 @@ export function mount(container, ctx = {}) {
   // Task Name
   const nameBlock = document.createElement("div");
   nameBlock.className = "fl-block";
+  nameBlock.style.marginTop = "0";
+  nameBlock.style.paddingTop = "0";
+  nameBlock.style.borderTop = "none";
   const nameInput = document.createElement("input");
   nameInput.type = "text";
   nameInput.id = "tk-name-input";
-  nameInput.placeholder = "例如：无人机巡检批次 A";
+  nameInput.placeholder = "例如：无人机巡检批次 A（留空自动命名）";
   nameBlock.appendChild(makeField("任务名称", nameInput));
   createCard.appendChild(nameBlock);
 
-  // Video Directory Picker
+  // Video Directory Picker + Empty-Root Settings Shortcut
   const videoBlock = document.createElement("div");
   videoBlock.className = "fl-block";
+  const videoHead = document.createElement("div");
+  videoHead.className = "fl-section-head";
+  videoHead.style.marginBottom = "0";
   const videoTitle = document.createElement("h3");
   videoTitle.textContent = "选择服务器视频或目录（白名单内）";
-  videoBlock.appendChild(videoTitle);
+  const videoSelectedBadge = document.createElement("span");
+  videoSelectedBadge.className = "muted-note";
+  videoSelectedBadge.textContent = "未选择视频";
+  videoHead.appendChild(videoTitle);
+  videoHead.appendChild(videoSelectedBadge);
+  videoBlock.appendChild(videoHead);
+
+  const emptyRootsBanner = document.createElement("div");
+  emptyRootsBanner.className = "notice fl-banner-row";
+  emptyRootsBanner.hidden = true;
+  const emptyRootsText = document.createElement("span");
+  emptyRootsText.textContent = "尚未配置允许的视频根目录白名单，配置后返回此页将自动保留已填任务草稿。";
+  const goSettingsBtn = document.createElement("button");
+  goSettingsBtn.type = "button";
+  goSettingsBtn.className = "btn-primary";
+  goSettingsBtn.textContent = "前往设置配置根目录";
+  goSettingsBtn.addEventListener("click", () => openSettings());
+  emptyRootsBanner.appendChild(emptyRootsText);
+  emptyRootsBanner.appendChild(goSettingsBtn);
+  videoBlock.appendChild(emptyRootsBanner);
+
   const dirPicker = createDirPicker({
     apiFetch,
     onSelectionChange(paths) {
@@ -257,8 +426,8 @@ export function mount(container, ctx = {}) {
   targetSearchInput.type = "text";
   targetSearchInput.placeholder = "搜索目标名、分组或描述...";
   targetSearchInput.style.flex = "1";
-  targetSearchInput.style.minWidth = "13rem";
-  targetSearchInput.style.padding = "0.45rem 0.65rem";
+  targetSearchInput.style.minWidth = "12rem";
+  targetSearchInput.style.padding = "0.42rem 0.62rem";
   targetSearchInput.style.border = "1px solid var(--line)";
   targetSearchInput.style.borderRadius = "0.42rem";
   targetSearchInput.style.font = "inherit";
@@ -275,6 +444,7 @@ export function mount(container, ctx = {}) {
 
   const targetGroupsHost = document.createElement("div");
   targetGroupsHost.className = "fl-group-box";
+  targetGroupsHost.style.maxHeight = "14.5rem";
   targetBlock.appendChild(targetGroupsHost);
   createCard.appendChild(targetBlock);
 
@@ -315,12 +485,24 @@ export function mount(container, ctx = {}) {
   endpointBlock.appendChild(allowMixedWrap);
   createCard.appendChild(endpointBlock);
 
-  // Parameters Grid
+  // Collapsible Advanced Parameters Disclosure (shows effective values + non-default count)
   const paramBlock = document.createElement("div");
   paramBlock.className = "fl-block";
-  const paramTitle = document.createElement("h3");
-  paramTitle.textContent = "任务参数（初始化自全局设置）";
-  paramBlock.appendChild(paramTitle);
+  const paramDisclosure = document.createElement("details");
+  paramDisclosure.className = "fl-disclosure";
+  const paramSummary = document.createElement("summary");
+  const paramSummaryTitle = document.createElement("span");
+  paramSummaryTitle.textContent = "高级任务参数";
+  const paramSummaryMeta = document.createElement("span");
+  paramSummaryMeta.className = "muted-note";
+  paramSummaryMeta.style.fontSize = "0.8rem";
+  paramSummaryMeta.textContent = "抽帧 2s · FULL · 8 目标/批 · 0 项非默认";
+  paramSummary.appendChild(paramSummaryTitle);
+  paramSummary.appendChild(paramSummaryMeta);
+  paramDisclosure.appendChild(paramSummary);
+
+  const paramDisclosureBody = document.createElement("div");
+  paramDisclosureBody.className = "fl-disclosure-body";
 
   const intervalInput = createNumberInput("tk-interval", { min: 1, max: 3600, step: 0.5, value: 2 });
   const tileModeSelect = createSelect(
@@ -392,35 +574,77 @@ export function mount(container, ctx = {}) {
   paramGrid.appendChild(makeField("画面去重", dedupEnabledSelect));
   paramGrid.appendChild(makeField("去重范围", dedupScopeSelect));
   paramGrid.appendChild(makeField("去重汉明距离", dedupHammingInput));
-  paramBlock.appendChild(paramGrid);
+  paramDisclosureBody.appendChild(paramGrid);
+  paramDisclosure.appendChild(paramDisclosureBody);
+  paramBlock.appendChild(paramDisclosure);
   createCard.appendChild(paramBlock);
 
-  // Live Estimate Strip
-  const estBlock = document.createElement("div");
-  estBlock.className = "fl-block";
-  const estHead = document.createElement("div");
-  estHead.className = "fl-section-head";
-  estHead.style.marginBottom = "0";
-  const estTitle = document.createElement("h3");
-  estTitle.textContent = "实时请求量估算（按实际分组批次数计算）";
-  estHead.appendChild(estTitle);
+  // --- Right Sticky Card: Draft Summary, Live Estimate & Create/Pre-check Actions ---
+  const asideCard = document.createElement("aside");
+  asideCard.className = "panel fl-tasks-aside";
+  asideCard.setAttribute("aria-label", "预计用量与创建操作");
+  workbench.appendChild(asideCard);
+
+  const asideHead = document.createElement("div");
+  asideHead.className = "fl-section-head";
+  asideHead.style.marginBottom = "0";
+  const asideTitle = document.createElement("h2");
+  asideTitle.textContent = "预计用量与创建";
   const estBtn = document.createElement("button");
   estBtn.type = "button";
+  estBtn.style.padding = "0.28rem 0.6rem";
+  estBtn.style.fontSize = "0.82rem";
   estBtn.textContent = "立即估算";
-  estHead.appendChild(estBtn);
-  estBlock.appendChild(estHead);
+  asideHead.appendChild(asideTitle);
+  asideHead.appendChild(estBtn);
+  asideCard.appendChild(asideHead);
 
+  // Compact selected-input summary
+  const summaryList = document.createElement("ul");
+  summaryList.className = "fl-tasks-summary-list";
+  const sumVideoVal = document.createElement("span");
+  const sumTargetVal = document.createElement("span");
+  const sumEndpointVal = document.createElement("span");
+  for (const [labelText, valEl] of [
+    ["视频来源", sumVideoVal],
+    ["识别目标", sumTargetVal],
+    ["模型节点", sumEndpointVal],
+  ]) {
+    const li = document.createElement("li");
+    li.className = "fl-tasks-summary-row";
+    const keySpan = document.createElement("span");
+    keySpan.className = "fl-tasks-summary-key";
+    keySpan.textContent = labelText;
+    valEl.className = "fl-tasks-summary-val";
+    valEl.textContent = "未选择";
+    li.appendChild(keySpan);
+    li.appendChild(valEl);
+    summaryList.appendChild(li);
+  }
+  asideCard.appendChild(summaryList);
+
+  const missingNotice = document.createElement("p");
+  missingNotice.className = "notice";
+  missingNotice.style.padding = "0.5rem 0.65rem";
+  missingNotice.style.fontSize = "0.82rem";
+  missingNotice.textContent = "请先选择视频来源、识别目标与模型节点。";
+  asideCard.appendChild(missingNotice);
+
+  // Estimate metrics (2x2 compact grid)
   const estStrip = document.createElement("div");
-  estStrip.className = "fl-estimate-strip";
+  estStrip.className = "fl-estimate-strip fl-tasks-est-grid";
+  estStrip.style.padding = "0";
+  estStrip.style.border = "none";
+  estStrip.style.background = "transparent";
   const estVideoVal = document.createElement("strong");
   const estFrameVal = document.createElement("strong");
   const estPlanVal = document.createElement("strong");
   const estTotalVal = document.createElement("strong");
   for (const [label, el] of [
-    ["扫描视频数", estVideoVal],
-    ["原始抽帧上界", estFrameVal],
-    ["视图 x 按组批次数", estPlanVal],
-    ["最大预计基础请求量", estTotalVal],
+    ["预计原始帧数", estFrameVal],
+    ["预计请求数", estTotalVal],
+    ["扫描视频", estVideoVal],
+    ["视图 × 按组批次", estPlanVal],
   ]) {
     const cell = document.createElement("div");
     cell.className = "fl-stat-card";
@@ -433,28 +657,38 @@ export function mount(container, ctx = {}) {
     cell.appendChild(el);
     estStrip.appendChild(cell);
   }
-  estBlock.appendChild(estStrip);
+  asideCard.appendChild(estStrip);
+
   const estHint = document.createElement("p");
   estHint.className = "muted-note";
-  estHint.textContent = "选择视频与目标后将自动按各分组 ceil(N_g / batch_size) 之和精确估算；实际执行会先经过坏帧过滤与画面去重。";
-  estBlock.appendChild(estHint);
-  createCard.appendChild(estBlock);
+  estHint.style.fontSize = "0.8rem";
+  estHint.textContent = "选择视频与目标后自动按分组精确估算；实际执行先经坏帧过滤与去重。";
+  asideCard.appendChild(estHint);
 
-  // Submit & Sample Test Bar
-  const footer = document.createElement("div");
-  footer.className = "panel-footer";
-  footer.style.marginTop = "1.1rem";
+  // Independent Actions: Create & Start, Create Only, Sample Pre-check
+  const asideActions = document.createElement("div");
+  asideActions.className = "fl-tasks-aside-actions";
 
-  const sampleControls = document.createElement("div");
-  sampleControls.className = "fl-action-row";
-  sampleControls.style.marginRight = "auto";
+  const createAndStartBtn = document.createElement("button");
+  createAndStartBtn.type = "button";
+  createAndStartBtn.className = "btn-primary";
+  createAndStartBtn.textContent = "创建并立即启动";
+
+  const createOnlyBtn = document.createElement("button");
+  createOnlyBtn.type = "button";
+  createOnlyBtn.textContent = "仅创建任务";
+
+  const sampleRow = document.createElement("div");
+  sampleRow.className = "fl-tasks-sample-row";
   const sampleLabel = document.createElement("label");
   sampleLabel.className = "inline-field";
+  sampleLabel.style.fontSize = "0.82rem";
   const sampleSpan = document.createElement("span");
-  sampleSpan.textContent = "小样帧数 (5-10)";
+  sampleSpan.textContent = "试测帧数";
   const sampleCountInput = createNumberInput("tk-sample-count", { min: 1, max: 10, step: 1, value: 5 });
-  sampleCountInput.style.width = "4.5rem";
-  sampleCountInput.style.padding = "0.42rem 0.5rem";
+  sampleCountInput.setAttribute("aria-label", "小样试测帧数 (1-10)");
+  sampleCountInput.style.width = "3.8rem";
+  sampleCountInput.style.padding = "0.34rem 0.45rem";
   sampleCountInput.style.border = "1px solid var(--line)";
   sampleCountInput.style.borderRadius = "0.42rem";
   sampleLabel.appendChild(sampleSpan);
@@ -462,21 +696,13 @@ export function mount(container, ctx = {}) {
   const sampleTestBtn = document.createElement("button");
   sampleTestBtn.type = "button";
   sampleTestBtn.textContent = "小样试测（零写入正式库）";
-  sampleControls.appendChild(sampleLabel);
-  sampleControls.appendChild(sampleTestBtn);
+  sampleRow.appendChild(sampleLabel);
+  sampleRow.appendChild(sampleTestBtn);
 
-  const createOnlyBtn = document.createElement("button");
-  createOnlyBtn.type = "button";
-  createOnlyBtn.textContent = "仅创建任务";
-  const createAndStartBtn = document.createElement("button");
-  createAndStartBtn.type = "button";
-  createAndStartBtn.className = "btn-primary";
-  createAndStartBtn.textContent = "创建并立即启动";
-
-  footer.appendChild(sampleControls);
-  footer.appendChild(createOnlyBtn);
-  footer.appendChild(createAndStartBtn);
-  createCard.appendChild(footer);
+  asideActions.appendChild(createAndStartBtn);
+  asideActions.appendChild(createOnlyBtn);
+  asideActions.appendChild(sampleRow);
+  asideCard.appendChild(asideActions);
 
   // --- Card 2: Sample Test Drawer ---
   const sampleCard = document.createElement("section");
@@ -567,27 +793,79 @@ export function mount(container, ctx = {}) {
     }
   }
 
+  function getDefaultParamValues(settings) {
+    const inf = settings?.inference_defaults || {};
+    const bf = settings?.blank_filter || {};
+    const dd = settings?.dedup || {};
+    return {
+      interval: Number(settings?.default_frame_interval_sec ?? 2.0),
+      tile_mode: String(inf.tile_mode ?? "FULL"),
+      tile_overlap: Number(inf.tile_overlap ?? 0.15),
+      batch_size: Number(inf.batch_size ?? 8),
+      coord_space: "normalized",
+      min_box_px: Number(inf.min_box_px ?? 8),
+      max_box_coverage: Number(inf.max_box_coverage ?? 0.95),
+      full_tile_coverage: Number(inf.full_tile_coverage ?? 0.95),
+      nms_iou: Number(inf.nms_iou ?? 0.5),
+      max_retries: Number(inf.max_retries ?? 2),
+      cooldown: Number(inf.endpoint_cooldown_sec ?? 60),
+      blank_enabled: bf.enabled === false ? "false" : "true",
+      dedup_enabled: dd.enabled === false ? "false" : "true",
+      dedup_scope: dd.scope === "GLOBAL" ? "GLOBAL" : "TASK",
+      dedup_hamming: Number(dd.max_hamming ?? 6),
+    };
+  }
+
+  function updateAdvancedParamsSummary() {
+    const defs = getDefaultParamValues(settingsCache);
+    let nonDefaultCount = 0;
+    const numDiff = (inputEl, defVal) => Math.abs(Number(inputEl.value) - Number(defVal)) > 1e-6;
+    if (numDiff(intervalInput, defs.interval)) nonDefaultCount += 1;
+    if (tileModeSelect.value !== defs.tile_mode) nonDefaultCount += 1;
+    if (numDiff(tileOverlapInput, defs.tile_overlap)) nonDefaultCount += 1;
+    if (numDiff(batchSizeInput, defs.batch_size)) nonDefaultCount += 1;
+    if (coordSpaceSelect.value !== defs.coord_space) nonDefaultCount += 1;
+    if (numDiff(minBoxPxInput, defs.min_box_px)) nonDefaultCount += 1;
+    if (numDiff(maxBoxCovInput, defs.max_box_coverage)) nonDefaultCount += 1;
+    if (numDiff(fullTileCovInput, defs.full_tile_coverage)) nonDefaultCount += 1;
+    if (numDiff(nmsIouInput, defs.nms_iou)) nonDefaultCount += 1;
+    if (numDiff(maxRetriesInput, defs.max_retries)) nonDefaultCount += 1;
+    if (numDiff(cooldownInput, defs.cooldown)) nonDefaultCount += 1;
+    if (blankEnabledSelect.value !== defs.blank_enabled) nonDefaultCount += 1;
+    if (dedupEnabledSelect.value !== defs.dedup_enabled) nonDefaultCount += 1;
+    if (dedupScopeSelect.value !== defs.dedup_scope) nonDefaultCount += 1;
+    if (numDiff(dedupHammingInput, defs.dedup_hamming)) nonDefaultCount += 1;
+
+    const effInterval = intervalInput.value || "2";
+    const effTile = tileModeSelect.value || "FULL";
+    const effBatch = batchSizeInput.value || "8";
+    const effCoord = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
+    paramSummaryMeta.textContent =
+      `抽帧 ${effInterval}s · ${effTile} · ${effBatch} 目标/批 · ${effCoord} · ` +
+      (nonDefaultCount > 0 ? `${nonDefaultCount} 项非默认` : "全部默认");
+  }
+
   function applySettingsDefaults(settings) {
     if (!settings) {
       return;
     }
-    const inf = settings.inference_defaults || {};
-    const bf = settings.blank_filter || {};
-    const dd = settings.dedup || {};
-    intervalInput.value = String(settings.default_frame_interval_sec ?? 2.0);
-    tileModeSelect.value = String(inf.tile_mode ?? "FULL");
-    tileOverlapInput.value = String(inf.tile_overlap ?? 0.15);
-    batchSizeInput.value = String(inf.batch_size ?? 8);
-    minBoxPxInput.value = String(inf.min_box_px ?? 8);
-    maxBoxCovInput.value = String(inf.max_box_coverage ?? 0.95);
-    fullTileCovInput.value = String(inf.full_tile_coverage ?? 0.95);
-    nmsIouInput.value = String(inf.nms_iou ?? 0.5);
-    maxRetriesInput.value = String(inf.max_retries ?? 2);
-    cooldownInput.value = String(inf.endpoint_cooldown_sec ?? 60);
-    blankEnabledSelect.value = bf.enabled === false ? "false" : "true";
-    dedupEnabledSelect.value = dd.enabled === false ? "false" : "true";
-    dedupScopeSelect.value = dd.scope === "GLOBAL" ? "GLOBAL" : "TASK";
-    dedupHammingInput.value = String(dd.max_hamming ?? 6);
+    const defs = getDefaultParamValues(settings);
+    intervalInput.value = String(defs.interval);
+    tileModeSelect.value = defs.tile_mode;
+    tileOverlapInput.value = String(defs.tile_overlap);
+    batchSizeInput.value = String(defs.batch_size);
+    coordSpaceSelect.value = defs.coord_space;
+    minBoxPxInput.value = String(defs.min_box_px);
+    maxBoxCovInput.value = String(defs.max_box_coverage);
+    fullTileCovInput.value = String(defs.full_tile_coverage);
+    nmsIouInput.value = String(defs.nms_iou);
+    maxRetriesInput.value = String(defs.max_retries);
+    cooldownInput.value = String(defs.cooldown);
+    blankEnabledSelect.value = defs.blank_enabled;
+    dedupEnabledSelect.value = defs.dedup_enabled;
+    dedupScopeSelect.value = defs.dedup_scope;
+    dedupHammingInput.value = String(defs.dedup_hamming);
+    updateAdvancedParamsSummary();
   }
 
   function getSelectedEndpoints() {
@@ -629,9 +907,63 @@ export function mount(container, ctx = {}) {
     const check = updateEndpointCompatUI();
     const hasVideos = selectedVideoPaths.length > 0;
     const hasTargets = selectedTargetIds.size > 0;
+    const selectedEps = getSelectedEndpoints();
     const epReady =
       check.ok && !check.crossMode && (!check.mixedSpecs || allowMixedCheckbox.checked);
     const canRun = hasVideos && hasTargets && epReady;
+
+    videoSelectedBadge.textContent = hasVideos
+      ? `已选 ${selectedVideoPaths.length} 项视频/目录`
+      : "未选择视频";
+
+    sumVideoVal.textContent = hasVideos ? `已选 ${selectedVideoPaths.length} 项` : "未选择（必填）";
+    sumVideoVal.dataset.missing = String(!hasVideos);
+    delete sumVideoVal.dataset.error;
+
+    sumTargetVal.textContent = hasTargets ? `已选 ${selectedTargetIds.size} 个` : "未选择（必填）";
+    sumTargetVal.dataset.missing = String(!hasTargets);
+    delete sumTargetVal.dataset.error;
+
+    if (!selectedEps.length) {
+      sumEndpointVal.textContent = "未选择（必填）";
+      sumEndpointVal.dataset.missing = "true";
+      delete sumEndpointVal.dataset.error;
+    } else if (check.crossMode) {
+      sumEndpointVal.textContent = `已选 ${selectedEps.length} 个（跨模式冲突）`;
+      delete sumEndpointVal.dataset.missing;
+      sumEndpointVal.dataset.error = "true";
+    } else if (check.mixedSpecs && !allowMixedCheckbox.checked) {
+      sumEndpointVal.textContent = `已选 ${selectedEps.length} 个（需确认混用）`;
+      sumEndpointVal.dataset.missing = "true";
+      delete sumEndpointVal.dataset.error;
+    } else {
+      sumEndpointVal.textContent = `已选 ${selectedEps.length} 个（${check.mode || "DETECTION"}）`;
+      delete sumEndpointVal.dataset.missing;
+      delete sumEndpointVal.dataset.error;
+    }
+
+    const missingItems = [];
+    if (!hasVideos) missingItems.push("视频来源");
+    if (!hasTargets) missingItems.push("识别目标");
+    if (!selectedEps.length) {
+      missingItems.push("模型节点");
+    } else if (check.crossMode) {
+      missingItems.push("解除跨模式冲突");
+    } else if (check.mixedSpecs && !allowMixedCheckbox.checked) {
+      missingItems.push("勾选允许混用不同规格节点");
+    }
+    if (missingItems.length > 0) {
+      missingNotice.hidden = false;
+      missingNotice.textContent = `还需补全：${missingItems.join("、")}`;
+      if (check.crossMode) {
+        missingNotice.dataset.tone = "danger";
+      } else {
+        delete missingNotice.dataset.tone;
+      }
+    } else {
+      missingNotice.hidden = true;
+    }
+
     sampleTestBtn.disabled = !canRun || runningSampleTest || submittingTask;
     createOnlyBtn.disabled = !canRun || submittingTask;
     createAndStartBtn.disabled = !canRun || submittingTask;
@@ -1499,8 +1831,14 @@ export function mount(container, ctx = {}) {
         const prevRootsJson = JSON.stringify(settingsCache?.allowed_video_roots ?? null);
         const nextRootsJson = JSON.stringify(settings?.allowed_video_roots ?? null);
         settingsCache = settings;
+        const rootsArr = Array.isArray(settings?.allowed_video_roots)
+          ? settings.allowed_video_roots
+          : [];
+        emptyRootsBanner.hidden = rootsArr.length > 0;
         if (isInitial || applyDefaults) {
           applySettingsDefaults(settings);
+        } else {
+          updateAdvancedParamsSummary();
         }
         if (!isInitial && prevRootsJson !== nextRootsJson) {
           dirPicker.reload();
@@ -1557,9 +1895,27 @@ export function mount(container, ctx = {}) {
   allowMixedCheckbox.addEventListener("change", updateActionState);
   for (const el of [intervalInput, tileModeSelect, batchSizeInput]) {
     el.addEventListener("change", () => {
+      updateAdvancedParamsSummary();
       renderTargetsSelector();
       scheduleEstimate();
     });
+  }
+  for (const el of [
+    tileOverlapInput,
+    coordSpaceSelect,
+    minBoxPxInput,
+    maxBoxCovInput,
+    fullTileCovInput,
+    nmsIouInput,
+    maxRetriesInput,
+    cooldownInput,
+    blankEnabledSelect,
+    dedupEnabledSelect,
+    dedupScopeSelect,
+    dedupHammingInput,
+  ]) {
+    el.addEventListener("change", updateAdvancedParamsSummary);
+    el.addEventListener("input", updateAdvancedParamsSummary);
   }
   estBtn.addEventListener("click", runEstimate);
   sampleTestBtn.addEventListener("click", runSampleTest);
