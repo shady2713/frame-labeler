@@ -493,7 +493,12 @@ function sanitizeUploadErrorMessage(rawMessage) {
   if (/cannot identify image file|image file is truncated|\/tmp\/|\/var\/|\.upload_raw/i.test(text)) {
     return "无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片。";
   }
-  return text.replace(/['"]?\/[^\s'"]+['"]?/g, "").replace(/\s{2,}/g, " ").trim() || "素材上传失败，请重新选择文件。";
+  return (
+    text
+      .replace(/(^|[\s:'"(])\/[^\s'"()]+['"]?/g, "$1")
+      .replace(/\s{2,}/g, " ")
+      .trim() || "素材上传失败，请重新选择文件。"
+  );
 }
 
 function isVideoFileName(name) {

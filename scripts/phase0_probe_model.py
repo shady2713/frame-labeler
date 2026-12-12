@@ -39,6 +39,23 @@ _NESTED_TOKEN_DELIMITERS = (
     "<|box_start|>",
     "<|box_end|>",
 )
+_REF_BOX_NESTED_DELIMITERS = (
+    "<ref>",
+    "</ref>",
+    "<box>",
+    "</box>",
+    *_NESTED_TOKEN_DELIMITERS,
+)
+_REF_BOX_RECORD_PATTERN = re.compile(
+    r"<ref>(?P<target>[^\r\n]+?)</ref>[ \t\r\n]*<box>(?P<body>.*?)</box>",
+    re.DOTALL,
+)
+_REF_BOX_QUAD_PATTERN = re.compile(
+    r"<(?P<x1>[^<> \t\r\n,]+)>[ \t]*"
+    r"<(?P<y1>[^<> \t\r\n,]+)>[ \t]*"
+    r"<(?P<x2>[^<> \t\r\n,]+)>[ \t]*"
+    r"<(?P<y2>[^<> \t\r\n,]+)>"
+)
 TOKEN_BOX_PATTERN = re.compile(
     r"<\|object_ref_start\|>(?P<target>[^\r\n]+?)<\|object_ref_end\|>\s*"
     r"<\|box_start\|>[ \t]*\([ \t]*(?P<x1>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y1>[^,()<>\s]+)[ \t]*\)"
@@ -426,6 +443,11 @@ def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
             "Return only one JSON object mapping every listed target name to true or false, "
             "using the exact target names with no omissions or extra keys."
         )
+    if profile == "wevisone_token":
+        desc = ". ".join(targets)
+        if desc:
+            desc += "."
+        return f"Locate all the instances that match the following description: {desc}"
     units = "normalized to 0-1000" if coord_space == "normalized" else "in sent-image pixels"
     prompt = (
         f"Targets: {target_list}\n"
@@ -433,12 +455,6 @@ def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
         "Use the exact target names and [x1, y1, x2, y2] top-left, "
         f"bottom-right coordinates {units}. "
     )
-    if profile == "wevisone_token":
-        return prompt + (
-            "Return only <|object_ref_start|>{target}<|object_ref_end|>"
-            "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|> records, "
-            "or None when no listed targets are present."
-        )
     return prompt + (
         'Return only a JSON array of {"target": "<exact_name>", "bbox": [x1, y1, x2, y2]} '
         "objects, or [] when no listed targets are present."
@@ -484,6 +500,66 @@ def _parse_response_standalone(
         if stripped == "None":
             return []
         records: list[tuple[str, tuple[object, object, object, object], float | None]] = []
+        if stripped.startswith("<ref>"):
+            expected_set = {str(name).strip() for name in targets if str(name).strip()}
+            position = 0
+            length = len(stripped)
+            while position < length:
+                match = _REF_BOX_RECORD_PATTERN.match(stripped, position)
+                if match is None:
+                    raise ValueError("unrecognized ref/box token syntax")
+                raw_target = match["target"]
+                if any(delimiter in raw_target for delimiter in _REF_BOX_NESTED_DELIMITERS):
+                    raise ValueError("nested delimiter in ref target")
+                target_name = raw_target.strip()
+                if not target_name:
+                    raise ValueError("empty ref target")
+                raw_body = match["body"]
+                if any(delimiter in raw_body for delimiter in _REF_BOX_NESTED_DELIMITERS):
+                    raise ValueError("nested delimiter in box body")
+                body = raw_body.strip()
+                if not body:
+                    raise ValueError("empty box body")
+                if body.lower() == "none":
+                    if expected_set and target_name not in expected_set:
+                        raise ValueError(f"unknown target in none box: {target_name!r}")
+                else:
+                    bpos = 0
+                    blen = len(body)
+                    while bpos < blen:
+                        qmatch = _REF_BOX_QUAD_PATTERN.match(body, bpos)
+                        if qmatch is None:
+                            raise ValueError("invalid ref/box coordinates")
+                        coords = (
+                            _parse_token_coord(qmatch["x1"]),
+                            _parse_token_coord(qmatch["y1"]),
+                            _parse_token_coord(qmatch["x2"]),
+                            _parse_token_coord(qmatch["y2"]),
+                        )
+                        records.append((target_name, coords, None))
+                        bpos = qmatch.end()
+                        while bpos < blen and body[bpos].isspace():
+                            bpos += 1
+                        if bpos < blen:
+                            if body[bpos] != ",":
+                                raise ValueError("missing comma between ref/box quads")
+                            bpos += 1
+                            while bpos < blen and body[bpos].isspace():
+                                bpos += 1
+                            if bpos >= blen:
+                                raise ValueError("trailing comma in ref/box quads")
+                position = match.end()
+                while position < length and stripped[position].isspace():
+                    position += 1
+                if position < length and stripped[position] == ",":
+                    position += 1
+                    while position < length and stripped[position].isspace():
+                        position += 1
+                    if position >= length:
+                        raise ValueError("trailing comma in ref/box records")
+            return records
+        if not stripped.startswith("<|object_ref_start|>"):
+            raise ValueError("unrecognized token syntax")
         position = 0
         while position < len(stripped):
             match = TOKEN_BOX_PATTERN.match(stripped, position)

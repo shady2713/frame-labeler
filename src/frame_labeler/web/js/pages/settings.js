@@ -137,10 +137,12 @@ function ensureSettingsStyles() {
     ".fl-params-save-bar[data-dirty='true'] { border-color: var(--accent, #24654e); background: rgba(240, 249, 244, 0.98); }",
     ".fl-root-list { list-style: none; margin: 0.65rem 0; padding: 0; display: grid; gap: 0.4rem; }",
     ".fl-root-item { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.45rem 0.7rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.45rem; background: #fafcfa; }",
-    ".fl-root-path { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; }",
+    ".fl-root-item > button { white-space: nowrap; flex-shrink: 0; }",
+    ".fl-root-path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; }",
     ".fl-root-add { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.55rem; }",
     ".fl-root-add input { flex: 1; min-width: 15rem; padding: 0.46rem 0.66rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; font: inherit; }",
     ".fl-table-wrap { overflow-x: auto; }",
+    ".fl-table-wrap .data-table th { white-space: nowrap; }",
     ".fl-ep-badges { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.25rem; }",
     ".fl-badge { display: inline-block; padding: 0.1rem 0.44rem; border-radius: 0.3rem; font-size: 0.75rem; font-weight: 600; background: #eef3ef; color: #2b473c; }",
     ".fl-badge[data-tone='ok'] { background: #dff3e8; color: #16593f; }",
@@ -1448,7 +1450,7 @@ export function mount(container, ctx = {}) {
       if (blankPresetSelect.value === "custom") {
         blankThresholdsDisclosure.open = true;
       }
-      markParamsDirty(true);
+      markParamsDirty(computeParamsDirty());
       return;
     }
     solidStdInput.value = String(preset.solid_std_max);
@@ -1462,17 +1464,17 @@ export function mount(container, ctx = {}) {
       clearFieldError(inp);
     }
     updateBlankThresholdsSummary();
-    markParamsDirty(true);
+    markParamsDirty(computeParamsDirty());
   });
 
   for (const [, input] of blankThresholdInputs) {
     input.addEventListener("input", () => {
       syncBlankPresetFromInputs();
-      markParamsDirty(true);
+      markParamsDirty(computeParamsDirty());
     });
     input.addEventListener("change", () => {
       syncBlankPresetFromInputs();
-      markParamsDirty(true);
+      markParamsDirty(computeParamsDirty());
     });
   }
 
@@ -1524,15 +1526,15 @@ export function mount(container, ctx = {}) {
       dedupHammingInput.value = String(mapped);
       clearFieldError(dedupHammingInput);
     }
-    markParamsDirty(true);
+    markParamsDirty(computeParamsDirty());
   });
   dedupHammingInput.addEventListener("input", () => {
     syncDedupPresetFromInput();
-    markParamsDirty(true);
+    markParamsDirty(computeParamsDirty());
   });
   dedupHammingInput.addEventListener("change", () => {
     syncDedupPresetFromInput();
-    markParamsDirty(true);
+    markParamsDirty(computeParamsDirty());
   });
   dedupGrid.appendChild(makeField("去重范围", dedupScopeSelect));
   dedupGrid.appendChild(makeField("去重强度预设", dedupPresetSelect));
@@ -1709,6 +1711,55 @@ export function mount(container, ctx = {}) {
     ["cooldown", cooldownInput, "节点异常冷却秒数", { integer: true, min: 1, max: 3600, unit: "秒" }],
   ];
 
+  function computeParamsDirty() {
+    if (!currentSettings) {
+      return false;
+    }
+    const bf = currentSettings.blank_filter ?? {};
+    const dd = currentSettings.dedup ?? {};
+    const inf = currentSettings.inference_defaults ?? {};
+    if (
+      blankEnabledInput.checked !== Boolean(bf.enabled ?? true) ||
+      dedupEnabledInput.checked !== Boolean(dd.enabled ?? true) ||
+      dedupScopeSelect.value !== (dd.scope ?? "TASK") ||
+      tileModeSelect.value !== (inf.tile_mode ?? "FULL")
+    ) {
+      return true;
+    }
+    const persistedNumbers = {
+      minDisk: Number(currentSettings.min_free_disk_gb ?? 10.0),
+      interval: Number(currentSettings.default_frame_interval_sec ?? 2.0),
+      solidStd: Number(bf.solid_std_max ?? 6.0),
+      solidRange: Number(bf.solid_range_max ?? 18.0),
+      solidBlock: Number(bf.solid_block_std_max ?? 8.0),
+      blackMean: Number(bf.black_mean_max ?? 15.0),
+      blackStd: Number(bf.black_std_max ?? 12.0),
+      whiteMean: Number(bf.white_mean_min ?? 245.0),
+      whiteStd: Number(bf.white_std_max ?? 12.0),
+      dedupHamming: Number(dd.max_hamming ?? 6),
+      batchSize: Number(inf.batch_size ?? 8),
+      tileOverlap: Number(inf.tile_overlap ?? 0.15),
+      nmsIou: Number(inf.nms_iou ?? 0.5),
+      minBoxPx: Number(inf.min_box_px ?? 8),
+      maxBoxCov: Number(inf.max_box_coverage ?? 0.95),
+      fullTileCov: Number(inf.full_tile_coverage ?? 0.95),
+      maxRetries: Number(inf.max_retries ?? 2),
+      cooldown: Number(inf.endpoint_cooldown_sec ?? 60),
+    };
+    for (const [key, input] of requiredNumericSpecs) {
+      const raw = String(input.value ?? "").trim();
+      if (raw === "") {
+        return true;
+      }
+      const parsed = Number(raw);
+      const expected = persistedNumbers[key];
+      if (!Number.isFinite(parsed) || Math.abs(parsed - expected) > BLANK_THRESHOLD_EPS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   for (const [, input, label, opts] of requiredNumericSpecs) {
     const validateOne = () => {
       const check = parseRequiredNumber(input, label, opts);
@@ -1717,13 +1768,13 @@ export function mount(container, ctx = {}) {
       } else {
         clearFieldError(input);
       }
-      markParamsDirty(true);
+      markParamsDirty(computeParamsDirty());
     };
     input.addEventListener("input", validateOne);
     input.addEventListener("blur", validateOne);
   }
   for (const ctrl of [blankEnabledInput, dedupEnabledInput, dedupScopeSelect, tileModeSelect]) {
-    ctrl.addEventListener("change", () => markParamsDirty(true));
+    ctrl.addEventListener("change", () => markParamsDirty(computeParamsDirty()));
   }
 
   paramsForm.addEventListener("submit", async (event) => {

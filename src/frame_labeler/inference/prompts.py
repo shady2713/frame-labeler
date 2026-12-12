@@ -35,6 +35,11 @@ def build_detection_prompt(
         raise ValueError(f"不支持的坐标空间: {coord_space}")
 
     names, hint_block = _format_target_lines(targets)
+    if parser.profile == "wevisone_token":
+        desc = ". ".join(names)
+        if desc:
+            desc += "."
+        return f"Locate all the instances that match the following description: {desc}"
     target_list = json.dumps(names, ensure_ascii=False)
     units = "normalized to 0-1000" if coord_space == "normalized" else "in sent-image pixels"
     base = (
@@ -43,12 +48,6 @@ def build_detection_prompt(
         "Use the exact target names and [x1, y1, x2, y2] top-left, "
         f"bottom-right coordinates {units}. "
     )
-    if parser.profile == "wevisone_token":
-        return base + (
-            "Return only <|object_ref_start|>{target}<|object_ref_end|>"
-            "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|> records, "
-            "or None when no listed targets are present."
-        )
     return base + (
         'Return only a JSON array of {"target": "<exact_name>", "bbox": [x1, y1, x2, y2]} '
         "objects, or [] when no listed targets are present."

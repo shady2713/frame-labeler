@@ -346,6 +346,9 @@ export function mount(container, ctx = {}) {
   for (const col of ["序号", "源视频路径", "状态", "时长 / 分辨率", "失败帧", "说明"]) {
     const th = document.createElement("th");
     th.textContent = col;
+    if (col !== "源视频路径") {
+      th.style.whiteSpace = "nowrap";
+    }
     vHeadRow.appendChild(th);
   }
   videoThead.appendChild(vHeadRow);
