@@ -150,6 +150,7 @@ class EndpointUpdateRequest(BaseModel):
     enabled: bool | None = None
     api_key: str | None = Field(default=None, max_length=4096)
     clear_api_key: bool = False
+    expected_config_version: int | None = Field(default=None, ge=1)
 
     @field_validator("name", "model", "parser_profile", mode="before")
     @classmethod
@@ -170,7 +171,9 @@ class EndpointUpdateRequest(BaseModel):
             return None
         return normalize_base_url(v)
 
-    @field_validator("max_concurrency", "timeout_sec", "max_image_edge", mode="before")
+    @field_validator(
+        "max_concurrency", "timeout_sec", "max_image_edge", "expected_config_version", mode="before"
+    )
     @classmethod
     def _check_optional_ints(cls, v: Any) -> int | None:
         return None if v is None else _strict_int(v)
@@ -461,6 +464,17 @@ def update_endpoint(
             if existing_row is None:
                 raise HTTPException(status_code=404, detail=f"模型节点不存在: {endpoint_id}")
             existing = dict(existing_row)
+            if (
+                payload.expected_config_version is not None
+                and int(existing["config_version"]) != payload.expected_config_version
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"模型节点配置版本已变更为 v{existing['config_version']}，"
+                        "请刷新后再保存以免覆盖他人修改或误清密钥"
+                    ),
+                )
 
             new_name = payload.name if payload.name is not None else str(existing["name"])
             new_url = (

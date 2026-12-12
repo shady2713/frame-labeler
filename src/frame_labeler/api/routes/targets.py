@@ -449,6 +449,7 @@ def _validate_parsed_fields(
         return None, {"row": row_num, "raw": raw_line, "reason": "DESCRIPTION_TOO_LONG"}
 
     archived = False
+    effective_has_archived = has_archived
     if has_archived:
         archived_raw = raw_archived if raw_archived is not None else ""
         if _has_forbidden_single_line_chars(archived_raw):
@@ -459,7 +460,11 @@ def _validate_parsed_fields(
                 "message": "归档状态值包含非法字符",
             }
         archived_token = archived_raw.strip().lower()
-        if archived_token in _ARCHIVED_TRUE_VALUES:
+        if archived_token == "":
+            # Empty cell keeps default False on insert and preserves status on update.
+            effective_has_archived = False
+            archived = False
+        elif archived_token in _ARCHIVED_TRUE_VALUES:
             archived = True
         elif archived_token in _ARCHIVED_FALSE_VALUES:
             archived = False
@@ -479,7 +484,7 @@ def _validate_parsed_fields(
         archived=archived,
         has_group_name=has_group_name,
         has_description=has_description,
-        has_archived=has_archived,
+        has_archived=effective_has_archived,
     ), None
 
 

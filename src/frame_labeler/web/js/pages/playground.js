@@ -525,6 +525,7 @@ export function mount(container, ctx = {}) {
     uploading: false,
     clearing: false,
     running: false,
+    pendingUnuploadedFile: false,
     lastRun: null,
     errorMessage: "",
     uploadErrorMessage: "",
@@ -1220,8 +1221,23 @@ export function mount(container, ctx = {}) {
                 (d.suppressed_by === null || d.suppressed_by === undefined)
             ).length
           : 0;
+      const positiveJudgmentCnt = Array.isArray(frameResult?.judgments)
+        ? frameResult.judgments.filter(
+            (j) => j.status === "PRESENT" || j.status === "POSITIVE"
+          ).length
+        : 0;
+      const isClassification = epResult.mode === "CLASSIFICATION";
       const latencyMs = frameResult ? frameResult.latency_ms : epResult.latency_ms;
-      return { epResult, frameResult, cardOk, cardErrCode, validCnt, latencyMs };
+      return {
+        epResult,
+        frameResult,
+        cardOk,
+        cardErrCode,
+        validCnt,
+        positiveJudgmentCnt,
+        isClassification,
+        latencyMs,
+      };
     });
 
     const okCount = epEntries.filter((e) => e.cardOk).length;
@@ -1281,16 +1297,21 @@ export function mount(container, ctx = {}) {
     for (const entry of epEntries) {
       const epId = String(entry.epResult.endpoint_id);
       const isSelectedNarrow = epId === String(state.activeNarrowEndpointId);
+      const hasHit = entry.isClassification
+        ? entry.positiveJudgmentCnt > 0
+        : entry.validCnt > 0;
       const chipStatusText = !entry.cardOk
         ? `失败 (${entry.cardErrCode || "ERROR"})`
         : run.mode === "TARGET_SIMULATION"
-          ? entry.validCnt > 0
-            ? `命中 ${entry.validCnt} 框`
+          ? hasHit
+            ? entry.isClassification
+              ? `命中 ${entry.positiveJudgmentCnt} 类`
+              : `命中 ${entry.validCnt} 框`
             : "成功 · 零命中"
           : "成功";
       const chipTone = !entry.cardOk
         ? "false"
-        : run.mode === "TARGET_SIMULATION" && entry.validCnt === 0
+        : run.mode === "TARGET_SIMULATION" && !hasHit
           ? "zero"
           : "true";
       const chip = el(
@@ -1324,7 +1345,16 @@ export function mount(container, ctx = {}) {
     compareSummaryBar.appendChild(chipStrip);
 
     for (const entry of epEntries) {
-      const { epResult, frameResult, cardOk, cardErrCode, validCnt, latencyMs } = entry;
+      const {
+        epResult,
+        frameResult,
+        cardOk,
+        cardErrCode,
+        validCnt,
+        positiveJudgmentCnt,
+        isClassification,
+        latencyMs,
+      } = entry;
       const epId = String(epResult.endpoint_id);
       const isNarrowActive = epId === String(state.activeNarrowEndpointId);
       const card = el("article", {
@@ -1332,16 +1362,19 @@ export function mount(container, ctx = {}) {
         dataset: { endpointId: epId, narrowActive: String(isNarrowActive) },
       });
 
+      const hasHit = isClassification ? positiveJudgmentCnt > 0 : validCnt > 0;
       const badgeText = !cardOk
         ? `失败 · ${cardErrCode || "ERROR"}`
         : run.mode === "TARGET_SIMULATION"
-          ? validCnt > 0
-            ? `成功 · 命中 ${validCnt} 框`
+          ? hasHit
+            ? isClassification
+              ? `成功 · 命中 ${positiveJudgmentCnt} 类`
+              : `成功 · 命中 ${validCnt} 框`
             : "成功 · 零命中"
           : "成功";
       const badgeTone = !cardOk
         ? "false"
-        : run.mode === "TARGET_SIMULATION" && validCnt === 0
+        : run.mode === "TARGET_SIMULATION" && !hasHit
           ? "zero"
           : "true";
 
@@ -1523,10 +1556,12 @@ export function mount(container, ctx = {}) {
     }
 
     const previousSid = state.session?.session_id ?? null;
+    const pickedAtUploadStart = fileInput.files?.[0] || null;
     setError("");
     setUploadError("");
     setInfo("");
     state.uploading = true;
+    state.pendingUnuploadedFile = false;
     updateControlsState();
     try {
       const uploaded = await apiFetch("/api/playground/upload", {
@@ -1537,9 +1572,17 @@ export function mount(container, ctx = {}) {
         bestEffortDeleteSession(uploaded?.session_id);
         return;
       }
+      const pickedNow = fileInput.files?.[0] || null;
+      if (pickedNow && pickedAtUploadStart && pickedNow !== pickedAtUploadStart) {
+        bestEffortDeleteSession(uploaded?.session_id);
+        state.pendingUnuploadedFile = true;
+        setInfo("上传期间已更换待传文件，请重新点击“上传素材”后再开始测试。");
+        return;
+      }
       state.session = uploaded;
       state.selectedFrameName = uploaded.frames?.[0]?.file_name ?? null;
       state.lastRun = null;
+      state.pendingUnuploadedFile = false;
       if (previousSid && previousSid !== uploaded.session_id) {
         bestEffortDeleteSession(previousSid);
       }
@@ -1614,6 +1657,10 @@ export function mount(container, ctx = {}) {
 
   async function handleRun() {
     if (state.running || state.uploading || state.clearing) {
+      return;
+    }
+    if (state.pendingUnuploadedFile) {
+      setError("已选择新素材但尚未上传，请先点击“上传素材”再开始测试。");
       return;
     }
     if (!state.session) {
@@ -1703,6 +1750,9 @@ export function mount(container, ctx = {}) {
 
   fileInput.addEventListener("change", () => {
     setUploadError("");
+    if (fileInput.files?.[0]) {
+      state.pendingUnuploadedFile = true;
+    }
     syncVideoOptionsVisibility();
   });
   tileOverlapInput.addEventListener("input", () => setParamError(""));

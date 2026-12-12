@@ -868,7 +868,7 @@ class TaskEngine:
             with self._runner_state_lock:
                 self._shutting_down = True
             try:
-                report = pause_fn() if pause_fn is not None else None
+                report = await asyncio.to_thread(pause_fn) if pause_fn is not None else None
             finally:
                 await self.stop_active_runner()
             return report
@@ -1399,7 +1399,7 @@ class TaskEngine:
                     if dedup_index is not None and dhash is not None:
                         dup_match = dedup_index.find_match(dhash)
                         if dup_match is not None:
-                            self._commit_duplicate_frame(
+                            committed_dup = self._commit_duplicate_frame(
                                 frame_id=frame_id,
                                 width=extracted.width,
                                 height=extracted.height,
@@ -1408,7 +1408,8 @@ class TaskEngine:
                                 dhash=dhash,
                                 match=dup_match,
                             )
-                            continue
+                            if committed_dup:
+                                continue
 
                     dest_path = self.config.frames_dir / task_id / file_name
                     try:
@@ -1653,9 +1654,15 @@ class TaskEngine:
         blank_result: BlankFilterResult,
         dhash: str,
         match: DedupMatch,
-    ) -> None:
+    ) -> bool:
         now = utc_now()
         with self.database.write_tx() as conn:
+            ref_exists = conn.execute(
+                "SELECT 1 FROM frames WHERE frame_id = ? AND preprocess_status = 'RETAINED'",
+                (match.duplicate_of,),
+            ).fetchone()
+            if ref_exists is None:
+                return False
             conn.execute(
                 """
                 UPDATE frames
@@ -1684,6 +1691,7 @@ class TaskEngine:
                     frame_id,
                 ),
             )
+        return True
 
     def _commit_retained_frame_and_batches(
         self,
@@ -2869,9 +2877,13 @@ class TaskEngine:
         finally:
             await asyncio.to_thread(shutil.rmtree, sample_dir, True)
 
+        extract_failed_count = sum(
+            1 for item in frames_out if item.get("preprocess_status") == "EXTRACT_FAILED"
+        )
         return {
             "sample_count": len(chosen_samples),
-            "extracted_count": len(frames_out),
+            "extracted_count": retained_count + skipped_blank_count,
+            "extract_failed_count": extract_failed_count,
             "retained_count": retained_count,
             "skipped_blank_count": skipped_blank_count,
             "mode": mode,

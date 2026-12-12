@@ -868,12 +868,22 @@ export function mount(container, ctx = {}) {
     updateAdvancedParamsSummary();
   }
 
+  let lastEndpointComboKey = "";
+
   function getSelectedEndpoints() {
     return endpointsList.filter((ep) => selectedEndpointIds.has(ep.endpoint_id));
   }
 
   function updateEndpointCompatUI() {
     const selected = getSelectedEndpoints();
+    const comboKey = selected
+      .map((ep) => `${ep.endpoint_id}@${ep.config_version ?? ""}`)
+      .sort()
+      .join(",");
+    if (comboKey !== lastEndpointComboKey) {
+      lastEndpointComboKey = comboKey;
+      allowMixedCheckbox.checked = false;
+    }
     epSelectedNote.textContent = `已选 ${selected.length} 个节点`;
     const check = evaluateEndpointSelection(selected);
     if (!selected.length) {
@@ -1224,10 +1234,26 @@ export function mount(container, ctx = {}) {
         max_hamming: maxHamming,
       },
       guardrails: {
-        min_box_px: Number(minBoxPxInput.value === "" ? 8 : minBoxPxInput.value),
-        max_box_coverage: Number(maxBoxCovInput.value || 0.95),
-        full_tile_coverage: Number(fullTileCovInput.value === "" ? 0.95 : fullTileCovInput.value),
-        nms_iou: Number(nmsIouInput.value || 0.5),
+        min_box_px: Number(
+          minBoxPxInput.value === ""
+            ? (settingsCache?.inference_defaults?.min_box_px ?? 8)
+            : minBoxPxInput.value
+        ),
+        max_box_coverage: Number(
+          maxBoxCovInput.value === ""
+            ? (settingsCache?.inference_defaults?.max_box_coverage ?? 0.95)
+            : maxBoxCovInput.value
+        ),
+        full_tile_coverage: Number(
+          fullTileCovInput.value === ""
+            ? (settingsCache?.inference_defaults?.full_tile_coverage ?? 0.95)
+            : fullTileCovInput.value
+        ),
+        nms_iou: Number(
+          nmsIouInput.value === ""
+            ? (settingsCache?.inference_defaults?.nms_iou ?? 0.5)
+            : nmsIouInput.value
+        ),
       },
       max_retries: Math.max(
         0,
@@ -1542,6 +1568,8 @@ export function mount(container, ctx = {}) {
       if (destroyed || seq !== sampleTestSeq) {
         return;
       }
+      lastSampleData = null;
+      renderSampleResults();
       setFormNotice(error.message || "小样试测失败", "danger");
       showToast(error.message || "小样试测失败", "error");
     } finally {
@@ -1816,17 +1844,20 @@ export function mount(container, ctx = {}) {
     const rSeq = ++refreshSeq;
     const tSeq = ++tasksSeq;
     setFormNotice("");
-    try {
-      const [settings, targetsData, endpointsData, tasksData] = await Promise.all([
-        apiFetch("/api/settings"),
-        apiFetch("/api/targets?include_archived=false"),
-        apiFetch("/api/endpoints?include_archived=false"),
-        apiFetch("/api/tasks"),
-      ]);
-      if (destroyed) {
-        return;
-      }
-      if (rSeq === refreshSeq) {
+    const [settingsRes, targetsRes, endpointsRes, tasksRes] = await Promise.allSettled([
+      apiFetch("/api/settings"),
+      apiFetch("/api/targets?include_archived=false"),
+      apiFetch("/api/endpoints?include_archived=false"),
+      apiFetch("/api/tasks"),
+    ]);
+    if (destroyed) {
+      return;
+    }
+
+    const coreErrors = [];
+    if (rSeq === refreshSeq) {
+      if (settingsRes.status === "fulfilled") {
+        const settings = settingsRes.value;
         const isInitial = settingsCache === null;
         const prevRootsJson = JSON.stringify(settingsCache?.allowed_video_roots ?? null);
         const nextRootsJson = JSON.stringify(settings?.allowed_video_roots ?? null);
@@ -1843,19 +1874,51 @@ export function mount(container, ctx = {}) {
         if (!isInitial && prevRootsJson !== nextRootsJson) {
           dirPicker.reload();
         }
-        targetsList = Array.isArray(targetsData.items) ? targetsData.items : [];
-        endpointsList = Array.isArray(endpointsData.items) ? endpointsData.items : [];
+      } else {
+        coreErrors.push(settingsRes.reason?.message || "加载全局设置失败");
+      }
+
+      let targetGroupsChanged = false;
+      if (targetsRes.status === "fulfilled") {
+        const prevGroupSig = targetsList
+          .filter((t) => selectedTargetIds.has(t.target_id))
+          .map((t) => `${t.target_id}:${t.group_name || ""}`)
+          .sort()
+          .join("|");
+        targetsList = Array.isArray(targetsRes.value?.items) ? targetsRes.value.items : [];
+        const nextGroupSig = targetsList
+          .filter((t) => selectedTargetIds.has(t.target_id))
+          .map((t) => `${t.target_id}:${t.group_name || ""}`)
+          .sort()
+          .join("|");
+        targetGroupsChanged = prevGroupSig !== nextGroupSig;
         renderTargetsSelector();
+      } else {
+        coreErrors.push(targetsRes.reason?.message || "加载对象库失败");
+      }
+
+      if (endpointsRes.status === "fulfilled") {
+        endpointsList = Array.isArray(endpointsRes.value?.items) ? endpointsRes.value.items : [];
         renderEndpointsSelector();
-        updateActionState();
+      } else {
+        coreErrors.push(endpointsRes.reason?.message || "加载模型节点失败");
       }
-      if (tSeq === tasksSeq) {
-        tasksList = Array.isArray(tasksData.items) ? tasksData.items : [];
+
+      updateActionState();
+      if (targetGroupsChanged && selectedVideoPaths.length > 0 && selectedTargetIds.size > 0) {
+        scheduleEstimate();
+      }
+      if (coreErrors.length) {
+        setFormNotice(coreErrors.join("；"), "danger");
+      }
+    }
+
+    if (tSeq === tasksSeq) {
+      if (tasksRes.status === "fulfilled") {
+        tasksList = Array.isArray(tasksRes.value?.items) ? tasksRes.value.items : [];
         renderTaskHistory();
-      }
-    } catch (error) {
-      if (!destroyed && rSeq === refreshSeq) {
-        setFormNotice(error.message || "加载任务配置数据失败", "danger");
+      } else {
+        showToast(tasksRes.reason?.message || "加载任务列表失败", "error");
       }
     }
   }

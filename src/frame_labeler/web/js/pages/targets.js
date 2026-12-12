@@ -709,13 +709,13 @@ export function mount(container, ctx = {}) {
   descField.appendChild(
     createEl("label", { text: "外观描述 / 英文别名（可选）", attrs: { for: `${idPrefix}-desc` } })
   );
-  const descInput = createEl("input", {
-    className: "targets-input",
+  const descInput = createEl("textarea", {
+    className: "targets-textarea",
     attrs: {
       id: `${idPrefix}-desc`,
-      type: "text",
+      rows: "3",
       maxlength: "1000",
-      placeholder: "例如：excavator, yellow crawler digger",
+      placeholder: "例如：excavator, yellow crawler digger（支持多行）",
     },
   });
   descField.appendChild(descInput);
@@ -1263,6 +1263,7 @@ export function mount(container, ctx = {}) {
         if (nextArchived) {
           state.lastArchivedTarget = { ...target, archived: true };
           archiveRecoveryText.textContent = `已归档目标“${target.name}”（历史任务快照不受影响）。`;
+          undoArchiveBtn.disabled = false;
           archiveRecoveryBanner.hidden = false;
           setInlineNotice("");
         } else {
@@ -1279,6 +1280,9 @@ export function mount(container, ctx = {}) {
       }
     } finally {
       busyTargetIds.delete(target.target_id);
+      if (triggerButton) {
+        triggerButton.disabled = false;
+      }
       if (!signal.aborted) {
         renderTable();
       }
@@ -1549,15 +1553,17 @@ export function mount(container, ctx = {}) {
     importCommitBtn.disabled = true;
     try {
       const report = await submitImportRequest(false);
-      if (signal.aborted || reqId !== importSeq) {
+      if (signal.aborted) {
         return;
       }
       if (!report) {
         return;
       }
-      state.importPreview = null;
-      renderImportReport(report);
       if (report.committed) {
+        if (reqId === importSeq) {
+          state.importPreview = null;
+          renderImportReport(report);
+        }
         await loadTargets();
         if (!signal.aborted) {
           notify(
@@ -1565,7 +1571,9 @@ export function mount(container, ctx = {}) {
             "success"
           );
         }
-      } else {
+      } else if (reqId === importSeq) {
+        state.importPreview = null;
+        renderImportReport(report);
         const errCnt = Number(report.error_count ?? 0);
         const confCnt = Number(report.conflict_count ?? 0);
         notify(

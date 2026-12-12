@@ -246,6 +246,7 @@ export function mount(container, ctx = {}) {
   let serviceRunning = false;
   let shutdownPending = false;
   let shutdownAccepted = false;
+  let shutdownRetryable = false;
   let includeArchived = false;
   let endpoints = [];
   let endpointsSeq = 0;
@@ -256,6 +257,7 @@ export function mount(container, ctx = {}) {
   const probeResults = new Map();
   let currentSettings = null;
   let draftRoots = [];
+  let rootsDirty = false;
 
   function closeActiveEndpointDialog() {
     const dlg = activeEndpointDialog;
@@ -368,10 +370,28 @@ export function mount(container, ctx = {}) {
       ? `运行中：${status.active_task.name}`
       : "无活跃任务";
 
-    if (shutdownAccepted || status.status === "shutting_down") {
+    shutdownRetryable = Boolean(status.shutdown_retryable) && !shutdownAccepted;
+    if (shutdownAccepted) {
       serviceRunning = false;
       serviceStatePill.textContent = "正在停止";
       serviceStatePill.dataset.tone = "warn";
+      shutdownBtn.textContent = "停止服务";
+      if (!shutdownMsg.textContent) {
+        shutdownMsg.textContent = "服务正在暂停任务并安全退出...";
+      }
+    } else if (shutdownRetryable) {
+      serviceRunning = false;
+      serviceStatePill.textContent = "待重试停服";
+      serviceStatePill.dataset.tone = "warn";
+      shutdownBtn.textContent = "重试停止服务";
+      if (!shutdownMsg.textContent) {
+        shutdownMsg.textContent = "上次停服检查点未完成，可点击重试停止服务。";
+      }
+    } else if (status.status === "shutting_down") {
+      serviceRunning = false;
+      serviceStatePill.textContent = "正在停止";
+      serviceStatePill.dataset.tone = "warn";
+      shutdownBtn.textContent = "停止服务";
       if (!shutdownMsg.textContent) {
         shutdownMsg.textContent = "服务正在暂停任务并安全退出...";
       }
@@ -379,8 +399,10 @@ export function mount(container, ctx = {}) {
       serviceRunning = true;
       serviceStatePill.textContent = `PID ${status.pid}`;
       serviceStatePill.dataset.tone = "ok";
+      shutdownBtn.textContent = "停止服务";
     }
-    shutdownBtn.disabled = !serviceRunning || shutdownPending || shutdownAccepted;
+    shutdownBtn.disabled =
+      (!serviceRunning && !shutdownRetryable) || shutdownPending || shutdownAccepted;
 
     const warnings = [];
     if (status.disk_warning === "ENOSPC") {
@@ -462,10 +484,14 @@ export function mount(container, ctx = {}) {
       serviceStatePill.dataset.tone = "warn";
     } catch (error) {
       shutdownMsg.textContent = `停服失败：${error.message}`;
+      if (error && error.status === 503) {
+        shutdownRetryable = true;
+        shutdownBtn.textContent = "重试停止服务";
+      }
       showToast(error.message, "error");
     } finally {
       shutdownPending = false;
-      shutdownBtn.disabled = !serviceRunning || shutdownAccepted;
+      shutdownBtn.disabled = (!serviceRunning && !shutdownRetryable) || shutdownAccepted;
     }
   });
 
@@ -615,6 +641,7 @@ export function mount(container, ctx = {}) {
         if (testingEndpointIds.has(ep.endpoint_id) || mutatingEndpointIds.has(ep.endpoint_id)) {
           return;
         }
+        const probedVersion = ep.config_version;
         testingEndpointIds.add(ep.endpoint_id);
         renderEndpointsTable();
         try {
@@ -624,7 +651,7 @@ export function mount(container, ctx = {}) {
           if (unmounted) {
             return;
           }
-          probeResults.set(ep.endpoint_id, result);
+          probeResults.set(ep.endpoint_id, { ...result, _configVersion: probedVersion });
           if (!result.ok) {
             showToast(result.message, "error");
           }
@@ -637,6 +664,7 @@ export function mount(container, ctx = {}) {
             error_code: error.code || "ERROR",
             http_status: error.status ?? null,
             message: error.message,
+            _configVersion: probedVersion,
           });
           showToast(error.message, "error");
         } finally {
@@ -764,7 +792,12 @@ export function mount(container, ctx = {}) {
 
       colOps.appendChild(opsRow);
 
-      const probe = probeResults.get(ep.endpoint_id);
+      const rawProbe = probeResults.get(ep.endpoint_id);
+      const probe =
+        rawProbe &&
+        (rawProbe._configVersion === undefined || rawProbe._configVersion === ep.config_version)
+          ? rawProbe
+          : null;
       const diag = document.createElement("div");
       diag.className = "fl-probe-result";
       if (isTesting) {
@@ -1030,6 +1063,9 @@ export function mount(container, ctx = {}) {
       if (clearKeyInput?.checked) {
         payload.clear_api_key = true;
       }
+      if (isEdit && existing?.config_version !== undefined && existing?.config_version !== null) {
+        payload.expected_config_version = Number(existing.config_version);
+      }
 
       try {
         if (isEdit) {
@@ -1163,6 +1199,7 @@ export function mount(container, ctx = {}) {
       removeBtn.textContent = "移除";
       removeBtn.addEventListener("click", () => {
         draftRoots = draftRoots.filter((item) => item !== rootPath);
+        rootsDirty = true;
         renderRootsList();
       });
       li.appendChild(removeBtn);
@@ -1185,6 +1222,7 @@ export function mount(container, ctx = {}) {
     }
     if (!draftRoots.includes(val)) {
       draftRoots = [...draftRoots, val];
+      rootsDirty = true;
       renderRootsList();
     }
     newRootInput.value = "";
@@ -1205,6 +1243,7 @@ export function mount(container, ctx = {}) {
       if (seq === settingsSeq) {
         currentSettings = updated;
         draftRoots = [...(updated.allowed_video_roots ?? [])];
+        rootsDirty = false;
         renderRootsList();
       }
       await dirPicker.reload();
@@ -1599,10 +1638,19 @@ export function mount(container, ctx = {}) {
       : "参数已与服务端同步。";
   }
 
-  function fillSettingsForm(settings) {
+  function fillSettingsForm(
+    settings,
+    { preserveRootsDraft = false, preserveParamsDraft = false } = {}
+  ) {
     currentSettings = settings;
-    draftRoots = [...(settings.allowed_video_roots ?? [])];
-    renderRootsList();
+    if (!preserveRootsDraft) {
+      draftRoots = [...(settings.allowed_video_roots ?? [])];
+      rootsDirty = false;
+      renderRootsList();
+    }
+    if (preserveParamsDraft) {
+      return;
+    }
 
     minDiskInput.value = String(settings.min_free_disk_gb ?? 10.0);
     intervalInput.value = String(settings.default_frame_interval_sec ?? 2.0);
@@ -1758,7 +1806,7 @@ export function mount(container, ctx = {}) {
       });
       if (!unmounted) {
         if (seq === settingsSeq) {
-          fillSettingsForm(updated);
+          fillSettingsForm(updated, { preserveRootsDraft: rootsDirty });
         }
         showToast("全局默认参数已保存", "success");
       }
@@ -1774,12 +1822,15 @@ export function mount(container, ctx = {}) {
     }
   });
 
-  async function loadSettings() {
+  async function loadSettings({ preserveDirty = false } = {}) {
     const seq = ++settingsSeq;
     try {
       const settings = await apiFetch("/api/settings");
       if (!unmounted && seq === settingsSeq) {
-        fillSettingsForm(settings);
+        fillSettingsForm(settings, {
+          preserveRootsDraft: preserveDirty && rootsDirty,
+          preserveParamsDraft: preserveDirty && paramsDirty,
+        });
       }
     } catch (error) {
       if (!unmounted && seq === settingsSeq) {
@@ -1803,7 +1854,7 @@ export function mount(container, ctx = {}) {
   return {
     refresh() {
       if (!unmounted) {
-        loadSettings();
+        loadSettings({ preserveDirty: true });
         loadEndpoints();
       }
     },

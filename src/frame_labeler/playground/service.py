@@ -1667,7 +1667,7 @@ class PlaygroundService:
             min_box_px = _parse_gr_float(
                 "min_box_px",
                 gr_src.get("min_box_px", inference_defaults.get("min_box_px", 8.0)),
-                low=1.0,
+                low=0.0,
                 high=10000.0,
             )
             max_box_coverage = _parse_gr_float(

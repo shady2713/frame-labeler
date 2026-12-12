@@ -222,6 +222,10 @@ def system_status(request: Request) -> dict:
     return {
         **_health_payload(),
         "status": "shutting_down" if _is_shutting_down(state) else "running",
+        "shutdown_retryable": bool(
+            getattr(state, "shutdown_in_progress", False)
+            and not getattr(state, "shutdown_requested", False)
+        ),
         "host": config.host,
         "port": config.port,
         "data_dir": str(config.data_dir),
@@ -244,7 +248,9 @@ def cleanup_pending_frames(request: Request) -> dict[str, Any]:
     with lock:
         task_ids = sorted(pending)
 
-    active_exports = getattr(state, "active_exports", None) or {}
+    active_exports = getattr(state, "active_exports", None)
+    if active_exports is None:
+        active_exports = {}
     active_exports_lock = getattr(state, "active_exports_lock", None)
 
     cleaned: list[str] = []
@@ -319,25 +325,30 @@ async def shutdown(request: Request, background: BackgroundTasks) -> dict:
         if engine is not None and hasattr(engine, "begin_shutdown"):
             report = await engine.begin_shutdown(pause_fn=_pause_under_lock)
         else:
-            report = _pause_under_lock()
+            report = await asyncio.to_thread(_pause_under_lock)
             if engine is not None:
                 await engine.stop_active_runner()
 
-        with state.shutdown_lock:
-            if state.shutdown_requested:
-                return {"status": "shutting_down"}
-            try:
+        def _checkpoint_and_arm_shutdown() -> bool:
+            with state.shutdown_lock:
+                if state.shutdown_requested:
+                    return False
                 state.database.checkpoint()
-            except sqlite3.OperationalError as error:
-                if is_disk_full(error):
-                    raise
-                raise HTTPException(
-                    503,
-                    "WAL 检查点未完成，请稍后重试"
-                    f"（活动任务已暂停 {report.paused_tasks} 个，"
-                    f"已回收租约 {report.reclaimed_batches} 个；"
-                    "停服保护已生效，禁止启动或继续任务）",
-                ) from error
-            state.shutdown_requested = True
+                state.shutdown_requested = True
+                return True
+
+        try:
+            newly_requested = await asyncio.to_thread(_checkpoint_and_arm_shutdown)
+        except sqlite3.OperationalError as error:
+            if is_disk_full(error):
+                raise
+            raise HTTPException(
+                503,
+                "WAL 检查点未完成，请稍后重试"
+                f"（活动任务已暂停 {report.paused_tasks} 个，"
+                f"已回收租约 {report.reclaimed_batches} 个；"
+                "停服保护已生效，禁止启动或继续任务）",
+            ) from error
+        if newly_requested:
             background.add_task(state.request_shutdown)
         return {"status": "shutting_down", **asdict(report)}

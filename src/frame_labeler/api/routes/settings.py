@@ -394,6 +394,35 @@ def update_settings(payload: SettingsUpdateRequest, request: Request) -> Any:
         updates: dict[str, Any] = {}
 
         if "allowed_video_roots" in fields_set:
+            config = getattr(request.app.state, "config", None)
+            if config is not None and payload.allowed_video_roots:
+                managed_dirs = (
+                    config.tmp_dir.resolve(),
+                    config.playground_tmp_dir.resolve(),
+                    config.frames_dir.resolve(),
+                    config.exports_dir.resolve(),
+                )
+                data_root = config.data_dir.resolve()
+                for root_str in payload.allowed_video_roots:
+                    root_resolved = Path(os.path.realpath(root_str))
+                    if root_resolved == data_root:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"视频根目录白名单禁止指向应用数据目录: {root_str}",
+                        )
+                    for mdir in managed_dirs:
+                        if (
+                            root_resolved == mdir
+                            or mdir in root_resolved.parents
+                            or root_resolved in mdir.parents
+                        ):
+                            raise HTTPException(
+                                status_code=422,
+                                detail=(
+                                    "视频根目录白名单禁止与应用自管目录重叠"
+                                    f"（避免清理误删原视频）: {root_str}"
+                                ),
+                            )
             updates["allowed_video_roots"] = payload.allowed_video_roots
         if "min_free_disk_gb" in fields_set:
             updates["min_free_disk_gb"] = float(payload.min_free_disk_gb)  # type: ignore[arg-type]
@@ -479,22 +508,23 @@ def _collect_directory_contents(
     direct_videos = 0
     seen_files: set[str] = set()
     visited_dirs: set[tuple[int, int]] = set()
+    stack: list[tuple[Path, bool]] = [(real_dir, True)]
 
-    def _walk(directory: Path, *, is_top: bool) -> None:
-        nonlocal direct_subdirs, direct_videos
+    while stack:
+        directory, is_top = stack.pop()
         try:
             st = os.stat(directory)
         except OSError:
-            return
+            continue
         key = (st.st_dev, st.st_ino)
         if key in visited_dirs:
-            return
+            continue
         visited_dirs.add(key)
 
         try:
             entries = list(os.scandir(directory))
         except OSError:
-            return
+            continue
 
         for entry in entries:
             candidate_real = os.path.realpath(entry.path)
@@ -504,7 +534,7 @@ def _collect_directory_contents(
             if candidate_path.is_dir():
                 if is_top:
                     direct_subdirs += 1
-                _walk(candidate_path, is_top=False)
+                stack.append((candidate_path, False))
             elif (
                 candidate_path.is_file()
                 and is_supported_video(entry.name)
@@ -514,7 +544,6 @@ def _collect_directory_contents(
                     direct_videos += 1
                 seen_files.add(candidate_real)
 
-    _walk(real_dir, is_top=True)
     return direct_subdirs, direct_videos, seen_files
 
 

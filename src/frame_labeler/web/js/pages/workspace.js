@@ -1034,7 +1034,18 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function applyMonitorPayload(monitor, { skipPreviewSync = false } = {}) {
+  function applyMonitorPayload(monitor, { skipPreviewSync = false, allowEpochReset = false } = {}) {
+    if (
+      !allowEpochReset &&
+      currentMonitor &&
+      monitor &&
+      currentMonitor.task_id === monitor.task_id &&
+      typeof currentMonitor.run_epoch === "number" &&
+      typeof monitor.run_epoch === "number" &&
+      monitor.run_epoch < currentMonitor.run_epoch
+    ) {
+      return;
+    }
     currentMonitor = monitor;
     renderBanners(monitor);
     updateControlsState(monitor);
@@ -1481,19 +1492,22 @@ export function mount(container, ctx = {}) {
       if (destroyed || seq !== monitorSeq || selectedTaskId !== normalizedTaskId) {
         return;
       }
-      applyMonitorPayload(monitor, { skipPreviewSync: activeTab === "preview" });
+      applyMonitorPayload(monitor, {
+        skipPreviewSync: activeTab === "preview",
+        allowEpochReset: true,
+      });
+      connectStream(selectedTaskId);
       if (activeTab === "preview") {
         await loadTaskFrames(selectedTaskId, 1);
       } else {
         customTabs.get(activeTab)?.onActivate?.(selectedTaskId, currentMonitor);
       }
-      if (destroyed || seq !== monitorSeq || selectedTaskId !== normalizedTaskId) {
-        return;
-      }
-      connectStream(selectedTaskId);
     } catch (error) {
-      if (!destroyed && seq === monitorSeq) {
+      if (!destroyed && seq === monitorSeq && selectedTaskId === normalizedTaskId) {
         showToast(error.message || "加载任务监控数据失败", "error");
+        if (!(error && error.status === 404)) {
+          startFallbackPolling(selectedTaskId);
+        }
       }
     }
   }

@@ -64,6 +64,12 @@ class Config:
         return self.data_dir / "exports"
 
     def prepare_directories(self) -> None:
+        resolved_root = self.data_dir.resolve()
+        home_resolved = Path.home().resolve()
+        if resolved_root == Path(resolved_root.anchor) or resolved_root == home_resolved:
+            raise ValueError(
+                f"DATA_DIR cannot be filesystem root or user home directory: {resolved_root}"
+            )
         self.data_dir.mkdir(parents=True, exist_ok=True)
         for path in (
             self.frames_dir,

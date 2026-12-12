@@ -121,9 +121,13 @@ async function copyPathText(fullPath, label, showToast) {
     ta.style.position = "fixed";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
-    ta.select();
-    const ok = typeof document.execCommand === "function" && document.execCommand("copy");
-    ta.remove();
+    let ok = false;
+    try {
+      ta.select();
+      ok = typeof document.execCommand === "function" && document.execCommand("copy");
+    } finally {
+      ta.remove();
+    }
     if (ok) {
       showToast(`已复制${label}完整路径`, "success");
       return true;
@@ -664,7 +668,10 @@ export function mount(container, ctx = {}) {
     }
     resultBlock.hidden = false;
 
-    const incompleteCount = Number(selectedExport.incomplete_frame_count ?? 0);
+    const rawIncomplete = selectedExport.incomplete_frame_count;
+    const parsedIncomplete = rawIncomplete === null || rawIncomplete === undefined ? 0 : Number(rawIncomplete);
+    const incompleteInvalid = !Number.isFinite(parsedIncomplete) || parsedIncomplete < 0;
+    const incompleteCount = incompleteInvalid ? 0 : parsedIncomplete;
     const durabilityUnconfirmed =
       selectedExport.durability_confirmed === false || Boolean(selectedExport.durability_warning);
     const cvatStatus = selectedExport.cvat_roundtrip || "UNVERIFIED";
@@ -685,8 +692,12 @@ export function mount(container, ctx = {}) {
     );
     resultBadges.appendChild(
       makeBadge(
-        incompleteCount > 0 ? `覆盖不足 ${incompleteCount} 帧` : "覆盖完整",
-        incompleteCount > 0 ? "warn" : "ok"
+        incompleteInvalid
+          ? "覆盖统计异常"
+          : incompleteCount > 0
+            ? `覆盖不足 ${incompleteCount} 帧`
+            : "覆盖完整",
+        incompleteInvalid || incompleteCount > 0 ? "warn" : "ok"
       )
     );
     if (selectedExport.task_mode === "DETECTION") {
@@ -809,6 +820,7 @@ export function mount(container, ctx = {}) {
       ["原视频溯源表", art.sources_csv],
       ["类别映射表", art.class_map_json],
       ["导出原图目录", art.images_dir],
+      ["导出说明 (README.txt)", art.readme_txt],
     ].filter(([, value]) => Boolean(value));
 
     artifactsCompactGrid.replaceChildren();
@@ -1032,6 +1044,9 @@ export function mount(container, ctx = {}) {
         const match = historyItems.find(
           (item) => item.export_id === selectedExport.export_id
         );
+        if (!match && historyItems.length > 0) {
+          showToast(`原查看的导出快照 ${selectedExport.export_id} 已不存在，已切换至最新快照`, "info");
+        }
         renderSelectedExport(match || historyItems[0] || null);
       } else {
         renderSelectedExport(historyItems[0] || null);

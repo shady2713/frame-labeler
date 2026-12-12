@@ -15,9 +15,9 @@ fail() {
     exec 9>&-
     local message="$1"$'\n'"配置：$env_file"$'\n'"日志：$LOG_FILE"
     printf '%s\n' "$message" >&2
-    if command -v zenity >/dev/null; then
+    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v zenity >/dev/null; then
         zenity --error --no-markup --title="frame-labeler" --text="$message" || true
-    elif command -v notify-send >/dev/null; then
+    elif [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v notify-send >/dev/null; then
         notify-send --urgency=critical "frame-labeler" "$message" || true
     fi
     exit 1
@@ -35,6 +35,15 @@ if [[ "$DATA_DIR" == "~" ]]; then
 elif [[ "$DATA_DIR" == "~/"* ]]; then
     DATA_DIR="$HOME/${DATA_DIR#\~/}"
 fi
+if [[ "$DATA_DIR" != /* ]]; then
+    fail "DATA_DIR 必须为绝对路径，当前为：$DATA_DIR"
+fi
+resolved_data_dir=$(realpath -m "$DATA_DIR" 2>/dev/null || printf '%s' "$DATA_DIR")
+resolved_home=$(realpath -m "$HOME" 2>/dev/null || printf '%s' "$HOME")
+if [[ -z "$resolved_data_dir" || "$resolved_data_dir" == "/" || "$resolved_data_dir" == "$resolved_home" ]]; then
+    fail "DATA_DIR 不能指向根目录或用户家目录（避免启动清理误删个人文件）：$resolved_data_dir"
+fi
+DATA_DIR="$resolved_data_dir"
 export HOST PORT DATA_DIR
 LOG_FILE="$DATA_DIR/logs/server.log"
 

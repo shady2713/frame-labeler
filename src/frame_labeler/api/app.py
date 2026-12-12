@@ -225,9 +225,14 @@ def create_app(
         attached_filter_targets: list[logging.Filterer] = []
         try:
             config.prepare_directories()
+            db_existed_before_startup = config.database_path.exists()
             database = Database(config.database_path)
             migrate(database)
-            recover_startup(config, database)
+            recover_startup(
+                config,
+                database,
+                db_existed_before_startup=db_existed_before_startup,
+            )
 
             existing_store = getattr(app.state, "secret_store", None)
             secret_store = (
