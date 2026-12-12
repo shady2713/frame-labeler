@@ -81,7 +81,7 @@ def test_registry_exports_profiles_versions_and_mode_compatibility() -> None:
     assert isinstance(json_cls, JsonClassificationParser)
 
     assert wevisone.mode == "DETECTION"
-    assert wevisone.version == "wevisone_token:phase0-candidate-v1"
+    assert wevisone.version == "wevisone_token:v1"
     assert json_bbox.mode == "DETECTION"
     assert json_bbox.version == "json_bbox:v1"
     assert json_cls.mode == "CLASSIFICATION"
@@ -254,7 +254,7 @@ def test_wevisone_token_explicit_none_and_multiple_records_with_chinese_names() 
     empty = parser.parse("  None\n", ["挖掘机", "安全帽"])
     assert empty.mode == "DETECTION"
     assert empty.detections == ()
-    assert empty.parser_version == "wevisone_token:phase0-candidate-v1"
+    assert empty.parser_version == "wevisone_token:v1"
 
     multi = parser.parse(
         "<|object_ref_start|>挖掘机<|object_ref_end|>"
@@ -338,6 +338,68 @@ def test_wevisone_token_rejects_non_string() -> None:
     parser = get_parser("wevisone_token", mode="DETECTION")
     with pytest.raises(ParserError):
         parser.parse(None, ["A"])  # type: ignore[arg-type]
+
+
+def test_wevisone_token_calibrated_ref_box_records_multi_box_and_none() -> None:
+    parser = get_parser("wevisone_token", mode="DETECTION")
+
+    absent_only = parser.parse(
+        "<ref>helicopter</ref><box>none</box>, <ref>sailboat</ref><box>None</box>",
+        ["helicopter", "sailboat"],
+    )
+    assert absent_only.mode == "DETECTION"
+    assert absent_only.detections == ()
+    assert absent_only.parser_version == "wevisone_token:v1"
+
+    mixed = parser.parse(
+        "<ref>white van</ref><box><157><876><187><904>,<616><563><650><582></box>, "
+        "<ref>白色面包车</ref><box><10><20><30><40></box>, "
+        "<ref>直升机</ref><box>none</box>",
+        ["white van", "白色面包车", "直升机"],
+    )
+    assert mixed.detections == (
+        RawDetection(target_name="white van", bbox=(157.0, 876.0, 187.0, 904.0), confidence=None),
+        RawDetection(target_name="white van", bbox=(616.0, 563.0, 650.0, 582.0), confidence=None),
+        RawDetection(target_name="白色面包车", bbox=(10.0, 20.0, 30.0, 40.0), confidence=None),
+    )
+
+    unknown_with_box = parser.parse(
+        "<ref>幻觉目标</ref><box><100><100><300><300></box>",
+        ["挖掘机"],
+    )
+    assert len(unknown_with_box.detections) == 1
+    assert unknown_with_box.detections[0].target_name == "幻觉目标"
+
+
+@pytest.mark.parametrize(
+    "bad_ref_content",
+    [
+        "<ref>unknown</ref><box>none</box>",
+        "<ref>   </ref><box>none</box>",
+        "<ref>A</ref><box></box>",
+        "<ref>A</ref><box>none, <10><20><30><40></box>",
+        "<ref>A</ref><box><10><20><30></box>",
+        "<ref>A</ref><box><10><20><30><40><50></box>",
+        "<ref>A</ref><box><10><20><30><40>,</box>",
+        "<ref>A</ref><box>,<10><20><30><40></box>",
+        "<ref>A</ref><box><10><NaN><30><40></box>",
+        "<ref>A</ref><box><10><inf><30><40></box>",
+        "<ref>A</ref><box><10><20><30><40></box>,",
+        "<ref>A</ref><box><10><20><30><40></box> trailing",
+        "<ref>A</ref><box><10><20><30><40></box>, <ref>B</ref><box><1><2><3>",
+        "<ref>A<ref></ref><box>none</box>",
+        "<ref>A</ref><box><box>none</box></box>",
+        (
+            "<ref>A</ref><box>none</box> "
+            "<|object_ref_start|>B<|object_ref_end|><|box_start|>(1,2),(3,4)<|box_end|>"
+        ),
+    ],
+)
+def test_wevisone_token_calibrated_ref_box_rejects_malformed(bad_ref_content: str) -> None:
+    parser = get_parser("wevisone_token", mode="DETECTION")
+    with pytest.raises(ParserError) as exc_info:
+        parser.parse(bad_ref_content, ["A", "B"])
+    assert exc_info.value.error_code == "PARSE_ERROR"
 
 
 # ---------------------------------------------------------------------------
@@ -539,14 +601,10 @@ def test_prompt_builders_cover_all_profiles_chinese_names_and_descriptions() -> 
     ]
 
     wevisone_prompt = build_detection_prompt(targets, parser_profile="wevisone_token")
-    assert wevisone_prompt.startswith('Targets: ["挖掘机", "安全帽", "吊车"]')
-    assert "- 挖掘机: excavator, yellow arm" in wevisone_prompt
-    assert "- 吊车: tower or mobile crane" in wevisone_prompt
-    assert "- 安全帽:" not in wevisone_prompt
-    assert "<|object_ref_start|>{target}<|object_ref_end|>" in wevisone_prompt
-    assert "<|box_start|>({x1},{y1}),({x2},{y2})<|box_end|>" in wevisone_prompt
-    assert "or None" in wevisone_prompt
-    assert "0-1000" in wevisone_prompt
+    assert (
+        wevisone_prompt
+        == "Locate all the instances that match the following description: 挖掘机. 安全帽. 吊车."
+    )
 
     bbox_prompt = build_detection_prompt(
         targets, parser_profile="json_bbox", coord_space="pixels"

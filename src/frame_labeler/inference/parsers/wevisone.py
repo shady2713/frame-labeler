@@ -1,7 +1,9 @@
 """Strict WeVisOne token bounding-box parser (wevisone_token profile).
 
-Pre-5090D2 calibration candidate grammar aligned with Phase 0 synthetic fixtures
-(`scripts/phase0_probe_model.py` and `tests/fixtures/phase0_model/synthetic_responses.json`).
+Supports the calibrated native `tencent/WeVisOne-VL-4B` output grammar:
+    <ref>{target}</ref><box><x1><y1><x2><y2>,<x1><y1><x2><y2></box>,
+    <ref>{target2}</ref><box>none</box>
+as well as backward-compatible Phase 0 legacy token records and bare `None`.
 """
 
 from __future__ import annotations
@@ -19,13 +21,30 @@ from frame_labeler.inference.parsers.base import (
 EMPTY_SENTINEL = "None"
 
 _FINITE_NUMBER_PATTERN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_NESTED_TOKEN_DELIMITERS: tuple[str, ...] = (
+_LEGACY_NESTED_DELIMITERS: tuple[str, ...] = (
     "<|object_ref_start|>",
     "<|object_ref_end|>",
     "<|box_start|>",
     "<|box_end|>",
 )
-_TOKEN_RECORD_PATTERN = re.compile(
+_REF_BOX_NESTED_DELIMITERS: tuple[str, ...] = (
+    "<ref>",
+    "</ref>",
+    "<box>",
+    "</box>",
+    *_LEGACY_NESTED_DELIMITERS,
+)
+_REF_BOX_RECORD_PATTERN = re.compile(
+    r"<ref>(?P<target>[^\r\n]+?)</ref>[ \t\r\n]*<box>(?P<body>.*?)</box>",
+    re.DOTALL,
+)
+_REF_BOX_QUAD_PATTERN = re.compile(
+    r"<(?P<x1>[^<> \t\r\n,]+)>[ \t]*"
+    r"<(?P<y1>[^<> \t\r\n,]+)>[ \t]*"
+    r"<(?P<x2>[^<> \t\r\n,]+)>[ \t]*"
+    r"<(?P<y2>[^<> \t\r\n,]+)>"
+)
+_LEGACY_RECORD_PATTERN = re.compile(
     r"<\|object_ref_start\|>(?P<target>[^\r\n]+?)<\|object_ref_end\|>\s*"
     r"<\|box_start\|>[ \t]*\([ \t]*(?P<x1>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y1>[^,()<>\s]+)[ \t]*\)"
     r"[ \t]*,[ \t]*"
@@ -42,15 +61,121 @@ def _parse_finite_coord(raw: str) -> float:
     return value
 
 
+def _parse_ref_box_records(
+    stripped: str,
+    expected_target_names: Sequence[str],
+) -> list[RawDetection]:
+    expected_set = {str(name).strip() for name in expected_target_names if str(name).strip()}
+    detections: list[RawDetection] = []
+    position = 0
+    length = len(stripped)
+
+    while position < length:
+        match = _REF_BOX_RECORD_PATTERN.match(stripped, position)
+        if match is None:
+            raise ParserError("wevisone_token 输出包含无法识别或截断的语法")
+
+        raw_target = match.group("target")
+        if any(delimiter in raw_target for delimiter in _REF_BOX_NESTED_DELIMITERS):
+            raise ParserError("wevisone_token 目标名称不允许包含嵌套协议标记")
+        target_name = raw_target.strip()
+        if not target_name:
+            raise ParserError("wevisone_token 目标名称不能为空")
+
+        raw_body = match.group("body")
+        if any(delimiter in raw_body for delimiter in _REF_BOX_NESTED_DELIMITERS):
+            raise ParserError("wevisone_token 框体不允许包含嵌套协议标记")
+        body = raw_body.strip()
+        if not body:
+            raise ParserError("wevisone_token 框体不能为空")
+
+        if body.lower() == "none":
+            if expected_set and target_name not in expected_set:
+                raise ParserError(f"wevisone_token 空框记录包含未知目标: {target_name!r}")
+        else:
+            bpos = 0
+            blen = len(body)
+            while bpos < blen:
+                qmatch = _REF_BOX_QUAD_PATTERN.match(body, bpos)
+                if qmatch is None:
+                    raise ParserError("wevisone_token 坐标框语法无效或被截断")
+                x1 = _parse_finite_coord(qmatch.group("x1"))
+                y1 = _parse_finite_coord(qmatch.group("y1"))
+                x2 = _parse_finite_coord(qmatch.group("x2"))
+                y2 = _parse_finite_coord(qmatch.group("y2"))
+                detections.append(
+                    RawDetection(
+                        target_name=target_name,
+                        bbox=(x1, y1, x2, y2),
+                        confidence=None,
+                    )
+                )
+                bpos = qmatch.end()
+                while bpos < blen and body[bpos].isspace():
+                    bpos += 1
+                if bpos < blen:
+                    if body[bpos] != ",":
+                        raise ParserError("wevisone_token 多个坐标框之间必须以逗号分隔")
+                    bpos += 1
+                    while bpos < blen and body[bpos].isspace():
+                        bpos += 1
+                    if bpos >= blen:
+                        raise ParserError("wevisone_token 坐标框列表尾部存在多余逗号")
+
+        position = match.end()
+        while position < length and stripped[position].isspace():
+            position += 1
+        if position < length and stripped[position] == ",":
+            position += 1
+            while position < length and stripped[position].isspace():
+                position += 1
+            if position >= length:
+                raise ParserError("wevisone_token 记录尾部存在多余逗号")
+
+    return detections
+
+
+def _parse_legacy_token_records(stripped: str) -> list[RawDetection]:
+    detections: list[RawDetection] = []
+    position = 0
+    length = len(stripped)
+    while position < length:
+        match = _LEGACY_RECORD_PATTERN.match(stripped, position)
+        if match is None:
+            raise ParserError("wevisone_token 输出包含无法识别或截断的语法")
+
+        raw_target = match.group("target")
+        if any(delimiter in raw_target for delimiter in _LEGACY_NESTED_DELIMITERS):
+            raise ParserError("wevisone_token 目标名称不允许包含嵌套协议标记")
+        target_name = raw_target.strip()
+        if not target_name:
+            raise ParserError("wevisone_token 目标名称不能为空")
+
+        x1 = _parse_finite_coord(match.group("x1"))
+        y1 = _parse_finite_coord(match.group("y1"))
+        x2 = _parse_finite_coord(match.group("x2"))
+        y2 = _parse_finite_coord(match.group("y2"))
+        detections.append(
+            RawDetection(
+                target_name=target_name,
+                bbox=(x1, y1, x2, y2),
+                confidence=None,
+            )
+        )
+        position = match.end()
+        while position < length and stripped[position].isspace():
+            position += 1
+    return detections
+
+
 class WeVisOneTokenParser:
-    """Parse strict WeVisOne token detection records or explicit 'None'."""
+    """Parse strict WeVisOne token detection records or explicit absent markers."""
 
     profile = "wevisone_token"
     mode = "DETECTION"
-    version = "wevisone_token:phase0-candidate-v1"
+    version = "wevisone_token:v1"
 
     def parse(self, content: str, expected_target_names: Sequence[str]) -> ParsedBatchResult:
-        del expected_target_names  # Target membership is audited in guardrails as UNKNOWN_TARGET.
         if not isinstance(content, str):
             raise ParserError("检测输出必须为字符串")
 
@@ -64,35 +189,12 @@ class WeVisOneTokenParser:
                 parser_version=self.version,
             )
 
-        detections: list[RawDetection] = []
-        position = 0
-        length = len(stripped)
-        while position < length:
-            match = _TOKEN_RECORD_PATTERN.match(stripped, position)
-            if match is None:
-                raise ParserError("wevisone_token 输出包含无法识别或截断的语法")
-
-            raw_target = match.group("target")
-            if any(delimiter in raw_target for delimiter in _NESTED_TOKEN_DELIMITERS):
-                raise ParserError("wevisone_token 目标名称不允许包含嵌套协议标记")
-            target_name = raw_target.strip()
-            if not target_name:
-                raise ParserError("wevisone_token 目标名称不能为空")
-
-            x1 = _parse_finite_coord(match.group("x1"))
-            y1 = _parse_finite_coord(match.group("y1"))
-            x2 = _parse_finite_coord(match.group("x2"))
-            y2 = _parse_finite_coord(match.group("y2"))
-            detections.append(
-                RawDetection(
-                    target_name=target_name,
-                    bbox=(x1, y1, x2, y2),
-                    confidence=None,
-                )
-            )
-            position = match.end()
-            while position < length and stripped[position].isspace():
-                position += 1
+        if stripped.startswith("<ref>"):
+            detections = _parse_ref_box_records(stripped, expected_target_names)
+        elif stripped.startswith("<|object_ref_start|>"):
+            detections = _parse_legacy_token_records(stripped)
+        else:
+            raise ParserError("wevisone_token 输出包含无法识别或截断的语法")
 
         return ParsedBatchResult(
             mode=self.mode,

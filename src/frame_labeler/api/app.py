@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
@@ -44,6 +44,15 @@ logger = logging.getLogger(__name__)
 
 class DataDirLockError(RuntimeError):
     """Raised when another service instance already holds the data-directory lock."""
+
+
+class RevalidatingStaticFiles(StaticFiles):
+    """Serve buildless frontend assets with Cache-Control: no-cache for ETag revalidation."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
 
 
 class DataDirLock:
@@ -381,5 +390,5 @@ def create_app(
     app.include_router(tasks_router)
     app.include_router(review_router)
     app.include_router(exports_router)
-    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+    app.mount("/", RevalidatingStaticFiles(directory=WEB_DIR, html=True), name="web")
     return app

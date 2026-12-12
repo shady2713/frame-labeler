@@ -519,3 +519,40 @@ def test_similar_frames_are_distinct_with_small_pixel_change():
         left, top, right, bottom = ImageChops.difference(frame_a, frame_b).getbbox()
         assert 0 < right - left <= 20
         assert 0 < bottom - top <= 15
+
+
+def test_calibrated_wevisone_ref_box_over_http(openai_server, tmp_path):
+    content = (
+        "<ref>white van</ref><box><100><110><210><230>,<500><500><600><600></box>, "
+        "<ref>helicopter</ref><box>none</box>"
+    )
+    url, requests = openai_server(lambda *_: (200, completion(content)))
+    report, _, _ = run_probe(
+        tmp_path,
+        "--profile",
+        "wevisone_token",
+        "--tile-mode",
+        "FULL",
+        "--target",
+        "white van",
+        "--target",
+        "helicopter",
+        SAMPLE,
+        base_url=url,
+    )
+    assert len(requests) == 1
+    sent_text = requests[0]["payload"]["messages"][0]["content"][1]["text"]
+    assert sent_text == (
+        "Locate all the instances that match the following description: white van. helicopter."
+    )
+    frame = report["scenarios"][0]["frames"][0]
+    assert frame["status"] == "COMPLETED"
+    assert frame["fully_judged"] is True
+    assert frame["judgments"] == {
+        "white van": {"status": "PRESENT", "label": 1, "partial_coverage": False},
+        "helicopter": {"status": "ABSENT", "label": 0, "partial_coverage": False},
+    }
+    valid_boxes = [
+        det for det in frame["batches"][0]["detections"] if det["filtered_reason"] is None
+    ]
+    assert len(valid_boxes) == 2

@@ -1947,3 +1947,49 @@ def test_e2e_round1_fixes_toast_cap_api_validation_detail_and_ui_polish() -> Non
     assert all(f"msg-{i}" in result["visibleTexts"][idx] for idx, i in enumerate((4, 5, 6)))
     assert "目标名称不可使用系统导出保留列名: file_name" in result["errMessage"]
     assert not result["errMessage"].startswith("Value error,")
+
+
+def test_live_wevisone_webui_fixes_toast_settings_playground_workspace() -> None:
+    """Regression coverage for UI/UX fixes found during live WeVisOne-VL-4B browser QA."""
+    toast_src = (WEB_ROOT / "js" / "components" / "toast.js").read_text(encoding="utf-8")
+    settings_src = (WEB_ROOT / "js" / "pages" / "settings.js").read_text(encoding="utf-8")
+    pg_src = (WEB_ROOT / "js" / "pages" / "playground.js").read_text(encoding="utf-8")
+    ws_src = (WEB_ROOT / "js" / "pages" / "workspace.js").read_text(encoding="utf-8")
+
+    # 1. Toast sits top-center so top-right status & card action buttons are never occluded
+    assert "left: 50%;" in toast_src
+    assert "transform: translateX(-50%);" in toast_src
+
+    # 2. Settings whitelist remove button & table headers do not wrap vertically
+    assert ".fl-root-item > button { white-space: nowrap; flex-shrink: 0; }" in settings_src
+    assert ".fl-table-wrap .data-table th { white-space: nowrap; }" in settings_src
+    assert "function computeParamsDirty()" in settings_src
+
+    # 3. Workspace monitor video table short column headers do not wrap mid-word
+    assert 'th.style.whiteSpace = "nowrap"' in ws_src
+
+    # 4. Playground error sanitizer preserves JPG/PNG/WebP while stripping local FS paths
+    result = _run_node_test(
+        """
+        const fs = await import("node:fs");
+        const src = fs.readFileSync(`${WEB_JS_DIR}/pages/playground.js`, "utf8");
+        const match = src.match(/function sanitizeUploadErrorMessage\\([\\s\\S]*?\\n\\}/);
+        if (!match) throw new Error("sanitizeUploadErrorMessage not found");
+        const fn = new Function(`${match[0]}; return sanitizeUploadErrorMessage;`)();
+        const preserved = fn("无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片");
+        const strippedPath = fn("读取失败: /tmp/fl_test/secret.jpg 无法打开");
+        const strippedQuoted = fn("失败 '/var/data/a.png' 格式错误");
+        console.log(JSON.stringify({ preserved, strippedPath, strippedQuoted }));
+        """
+    )
+    assert pg_src
+    assert "JPG/PNG/WebP" in result["preserved"]
+    assert "/tmp" not in result["strippedPath"]
+    assert "/var" not in result["strippedQuoted"]
+
+    # 5. Buildless frontend static assets advertise Cache-Control: no-cache
+    app_src = (
+        Path(__file__).resolve().parents[2] / "src" / "frame_labeler" / "api" / "app.py"
+    ).read_text(encoding="utf-8")
+    assert "class RevalidatingStaticFiles(StaticFiles):" in app_src
+    assert '"Cache-Control", "no-cache"' in app_src
