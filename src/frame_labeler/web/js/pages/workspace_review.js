@@ -1,7 +1,6 @@
 import { apiFetch as defaultApiFetch } from "../api.js";
 import {
   formatPtsMs,
-  formatTargetLabel,
   renderBboxViewer,
 } from "../components/bbox_viewer.js";
 import { showToast as defaultShowToast } from "../components/toast.js";
@@ -24,22 +23,51 @@ const THUMB_PALETTE = [
 const SCOPED_CSS = `
 .fl-review-root {
   display: grid;
-  gap: 1rem;
+  gap: 0.75rem;
 }
 
 .fl-review-toolbar {
   display: grid;
-  gap: 0.75rem;
-  padding: 0.85rem 1rem;
+  gap: 0.55rem;
+  padding: 0.65rem 0.8rem;
   border: 1px solid var(--line);
   border-radius: 0.55rem;
   background: #f8fbf9;
 }
 
-.fl-review-filter-grid {
+.fl-review-filter-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.6rem;
+}
+
+.fl-review-filter-primary select {
+  padding: 0.36rem 0.55rem;
+  font-size: 0.86rem;
+  max-width: 13rem;
+}
+
+.fl-review-filter-primary button {
+  padding: 0.36rem 0.62rem;
+  font-size: 0.85rem;
+}
+
+.fl-review-filter-spacer {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.fl-review-more-filters {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-  gap: 0.65rem 0.8rem;
+  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  gap: 0.55rem 0.75rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
+  align-items: end;
 }
 
 .fl-review-bar-row {
@@ -47,38 +75,46 @@ const SCOPED_CSS = `
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.55rem 0.9rem;
+  gap: 0.45rem 0.75rem;
+}
+
+.fl-review-batch-strip {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #c2dad0;
+  border-radius: 0.5rem;
+  background: #eff7f3;
 }
 
 .fl-review-btn-group {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.4rem;
 }
 
-.fl-review-mode-btn[aria-pressed="true"] {
+.fl-review-mode-btn[aria-pressed="true"],
+.fl-review-zoom-btn[aria-pressed="true"] {
   border-color: var(--accent);
   background: #eaf4ef;
   color: var(--accent);
 }
 
 .fl-review-shortcut-hint {
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   color: var(--muted);
 }
 
 .fl-review-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
-  gap: 0.85rem;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 0.75rem;
 }
 
 .fl-review-card {
   display: grid;
   grid-template-rows: auto auto 1fr auto;
-  gap: 0.5rem;
-  padding: 0.65rem;
+  gap: 0.45rem;
+  padding: 0.6rem;
   border: 1px solid var(--line);
   border-radius: 0.55rem;
   background: var(--paper);
@@ -104,7 +140,7 @@ const SCOPED_CSS = `
 .fl-review-thumb-wrap {
   position: relative;
   width: 100%;
-  max-height: 16rem;
+  max-height: 15rem;
   aspect-ratio: 16 / 9;
   border: 1px solid var(--line);
   border-radius: 0.42rem;
@@ -150,7 +186,7 @@ const SCOPED_CSS = `
 }
 
 .fl-review-card-title {
-  font-size: 0.86rem;
+  font-size: 0.85rem;
   font-weight: 650;
   color: #192a26;
   overflow-wrap: anywhere;
@@ -167,7 +203,7 @@ const SCOPED_CSS = `
 }
 
 .fl-review-card-actions button {
-  padding: 0.32rem 0.6rem;
+  padding: 0.3rem 0.58rem;
   font-size: 0.82rem;
 }
 
@@ -176,14 +212,14 @@ const SCOPED_CSS = `
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.65rem;
-  padding-top: 0.65rem;
+  gap: 0.55rem;
+  padding-top: 0.6rem;
   border-top: 1px solid var(--line);
 }
 
 .fl-review-detail-shell {
   display: grid;
-  gap: 1rem;
+  gap: 0.45rem;
 }
 
 .fl-review-detail-bar {
@@ -191,28 +227,186 @@ const SCOPED_CSS = `
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.6rem 0.85rem;
-  padding: 0.75rem 0.9rem;
+  gap: 0.35rem 0.6rem;
+  padding: 0.38rem 0.65rem;
   border: 1px solid var(--line);
-  border-radius: 0.55rem;
+  border-radius: 0.5rem;
   background: #f8fbf9;
 }
 
-.fl-review-target-row {
-  cursor: pointer;
+.fl-review-detail-bar button {
+  padding: 0.28rem 0.56rem;
+  font-size: 0.83rem;
 }
 
-.fl-review-target-row:hover {
+.fl-review-detail-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.3rem 0.65rem;
+  padding: 0 0.15rem;
+}
+
+.fl-review-detail-title-inline {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 650;
+  max-width: 24rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fl-review-risk-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding-left: 0.55rem;
+  border-left: 1px solid var(--line);
+}
+
+.fl-review-detail-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 23rem;
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.fl-review-canvas-col {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.fl-review-canvas-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+
+.fl-review-zoom-btn {
+  padding: 0.22rem 0.48rem;
+  font-size: 0.78rem;
+}
+
+.fl-review-targets-col {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: #fafcfa;
+}
+
+.fl-review-target-list {
+  display: grid;
+  gap: 0.38rem;
+  max-height: calc(100vh - 20rem);
+  overflow-y: auto;
+  padding-right: 0.15rem;
+}
+
+.fl-review-target-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.fl-target-toggle-btn {
+  width: 100%;
+  display: grid;
+  gap: 0.15rem;
+  text-align: left;
+  padding: 0.42rem 0.58rem;
+  border: 1px solid var(--line);
+  border-radius: 0.42rem;
+  background: var(--paper);
+  font-weight: 500;
+  font-size: 0.85rem;
+}
+
+.fl-target-toggle-btn:hover {
   background: #f2f7f4;
 }
 
-.fl-review-target-row[data-highlighted="true"] {
+.fl-target-toggle-btn[aria-pressed="true"] {
+  border-color: var(--accent);
   background: #e5f3ec;
+}
+
+.fl-target-toggle-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.fl-target-toggle-name {
+  font-weight: 650;
+  color: #192a26;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fl-target-toggle-meta {
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.fl-target-gray-btn {
+  padding: 0.28rem 0.46rem;
+  font-size: 0.76rem;
+  white-space: nowrap;
 }
 
 .fl-review-sub-section {
   display: grid;
-  gap: 0.55rem;
+  gap: 0.5rem;
+}
+
+@media (max-width: 1220px) {
+  .fl-review-detail-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.45rem;
+  }
+
+  .fl-review-detail-shell .bbox-stage {
+    max-height: min(41vh, 325px);
+  }
+
+  .fl-review-detail-shell .bbox-viewport {
+    max-height: min(42vh, 335px);
+  }
+
+  .fl-review-target-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-height: none;
+    overflow: visible;
+    gap: 0.3rem 0.45rem;
+  }
+
+  .fl-review-targets-col {
+    padding: 0.42rem 0.6rem;
+    gap: 0.32rem;
+  }
+
+  .fl-target-toggle-btn {
+    padding: 0.28rem 0.48rem;
+    font-size: 0.81rem;
+  }
+}
+
+@media (max-width: 720px) {
+  .fl-review-target-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 `;
 
@@ -264,6 +458,33 @@ const NON_EDITABLE_INPUT_TYPES = new Set([
 const TERMINAL_BATCH_STATUSES = new Set(["SUCCEEDED", "FAILED"]);
 const REVIEW_NOT_READY_MESSAGE =
   "该帧仍有未完成批次，待全部计划批次进入终态后可确认复核";
+
+const INFERENCE_STATUS_LABELS = {
+  COMPLETE: ["推理完成", "ok"],
+  PARTIAL_FAILED: ["部分失败", "warn"],
+  RUNNING: ["推理中", "info"],
+  PENDING: ["待推理", "default"],
+};
+
+const TARGET_STATUS_PRIMARY = {
+  PRESENT: "命中",
+  ABSENT: "未命中",
+  UNJUDGED: "未判定",
+};
+
+const TARGET_STATUS_RAW = {
+  PRESENT: "1",
+  ABSENT: "0",
+  UNJUDGED: "空",
+};
+
+function formatTargetPrimary(status) {
+  return TARGET_STATUS_PRIMARY[status] || "未判定";
+}
+
+function formatTargetRaw(status) {
+  return TARGET_STATUS_RAW[status] || "空";
+}
 
 function isDetailReviewReady(detail) {
   if (!detail) {
@@ -355,8 +576,11 @@ export function mount(container, ctx = {}) {
   let filterOptions = { targets: [], videos: [], endpoints: [] };
 
   let currentFrameId = null;
+  let lastGridAnchorFrameId = null;
   let currentDetail = null;
   let highlightTargetId = null;
+  let detailZoom = 1;
+  let moreFiltersOpen = false;
   let conflictNoticeText = "";
   let conflictNoticeFrameId = null;
   let isMutating = false;
@@ -382,13 +606,13 @@ export function mount(container, ctx = {}) {
   root.className = "fl-review-root";
   container.appendChild(root);
 
-  // --- Toolbar: Multi-dimensional Filters & Actions ---
+  // --- Toolbar: Compact Primary Filters + Collapsible Secondary Filters ---
   const toolbar = document.createElement("div");
   toolbar.className = "fl-review-toolbar";
   root.appendChild(toolbar);
 
-  const filterGrid = document.createElement("div");
-  filterGrid.className = "fl-review-filter-grid";
+  const filterPrimaryRow = document.createElement("div");
+  filterPrimaryRow.className = "fl-review-filter-primary";
 
   const targetSelect = document.createElement("select");
   targetSelect.setAttribute("aria-label", "按目标对象筛选");
@@ -400,9 +624,9 @@ export function mount(container, ctx = {}) {
   const coverageSelect = document.createElement("select");
   coverageSelect.setAttribute("aria-label", "按覆盖状态筛选");
   for (const [val, text] of [
-    ["", "全部覆盖状态"],
-    ["COMPLETE", "完整判定 (COMPLETE)"],
-    ["INCOMPLETE", "不完整 / 含失败或滤框未决"],
+    ["", "全部覆盖"],
+    ["COMPLETE", "覆盖完整"],
+    ["INCOMPLETE", "覆盖不足 / 含失败或滤框"],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -411,12 +635,12 @@ export function mount(container, ctx = {}) {
   }
 
   const hitSelect = document.createElement("select");
-  hitSelect.setAttribute("aria-label", "按命中状态筛选");
+  hitSelect.setAttribute("aria-label", "按命中与排除状态筛选");
   for (const [val, text] of [
-    ["ALL", "全部帧 (ALL)"],
-    ["HIT", "有命中 (HIT)"],
-    ["NEGATIVE", "全阴性确证 (NEGATIVE)"],
-    ["DELETED", "已人工删除 (DELETED)"],
+    ["ALL", "全部帧"],
+    ["HIT", "有命中"],
+    ["NEGATIVE", "模型未命中（全阴性）"],
+    ["DELETED", "已人工排除"],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -424,36 +648,14 @@ export function mount(container, ctx = {}) {
     hitSelect.appendChild(opt);
   }
 
-  filterGrid.appendChild(makeFieldWrap("目标对象", targetSelect));
-  filterGrid.appendChild(makeFieldWrap("所属视频", videoSelect));
-  filterGrid.appendChild(makeFieldWrap("执行模型节点", endpointSelect));
-  filterGrid.appendChild(makeFieldWrap("覆盖状态", coverageSelect));
-  filterGrid.appendChild(makeFieldWrap("命中状态", hitSelect));
-  toolbar.appendChild(filterGrid);
+  const summaryText = document.createElement("span");
+  summaryText.className = "muted-note";
+  summaryText.textContent = "暂无任务";
 
-  const toolbarRow2 = document.createElement("div");
-  toolbarRow2.className = "fl-review-bar-row";
-
-  const checkGroup = document.createElement("div");
-  checkGroup.className = "fl-review-btn-group";
-
-  const reReviewLabel = document.createElement("label");
-  reReviewLabel.className = "checkbox-label";
-  const reReviewCheck = document.createElement("input");
-  reReviewCheck.type = "checkbox";
-  const reReviewSpan = document.createElement("span");
-  reReviewSpan.textContent = "仅看结果已更新需重看";
-  reReviewLabel.appendChild(reReviewCheck);
-  reReviewLabel.appendChild(reReviewSpan);
-
-  const readyLabel = document.createElement("label");
-  readyLabel.className = "checkbox-label";
-  const readyCheck = document.createElement("input");
-  readyCheck.type = "checkbox";
-  const readySpan = document.createElement("span");
-  readySpan.textContent = "仅看已就绪帧（边跑边审）";
-  readyLabel.appendChild(readyCheck);
-  readyLabel.appendChild(readySpan);
+  const moreFiltersBtn = document.createElement("button");
+  moreFiltersBtn.type = "button";
+  moreFiltersBtn.setAttribute("aria-expanded", "false");
+  moreFiltersBtn.textContent = "更多筛选";
 
   const resetFiltersBtn = document.createElement("button");
   resetFiltersBtn.type = "button";
@@ -462,11 +664,6 @@ export function mount(container, ctx = {}) {
   const refreshBtn = document.createElement("button");
   refreshBtn.type = "button";
   refreshBtn.textContent = "刷新列表";
-
-  checkGroup.appendChild(reReviewLabel);
-  checkGroup.appendChild(readyLabel);
-  checkGroup.appendChild(resetFiltersBtn);
-  checkGroup.appendChild(refreshBtn);
 
   const modeGroup = document.createElement("div");
   modeGroup.className = "fl-review-btn-group";
@@ -486,17 +683,60 @@ export function mount(container, ctx = {}) {
   modeGroup.appendChild(gridModeBtn);
   modeGroup.appendChild(detailModeBtn);
 
-  toolbarRow2.appendChild(checkGroup);
-  toolbarRow2.appendChild(modeGroup);
-  toolbar.appendChild(toolbarRow2);
+  const primaryRight = document.createElement("div");
+  primaryRight.className = "fl-review-filter-spacer";
+  primaryRight.appendChild(summaryText);
+  primaryRight.appendChild(moreFiltersBtn);
+  primaryRight.appendChild(resetFiltersBtn);
+  primaryRight.appendChild(refreshBtn);
+  primaryRight.appendChild(modeGroup);
 
-  // --- Batch Action & Shortcut Status Strip ---
+  filterPrimaryRow.appendChild(targetSelect);
+  filterPrimaryRow.appendChild(videoSelect);
+  filterPrimaryRow.appendChild(coverageSelect);
+  filterPrimaryRow.appendChild(primaryRight);
+  toolbar.appendChild(filterPrimaryRow);
+
+  const moreFiltersBox = document.createElement("div");
+  moreFiltersBox.className = "fl-review-more-filters";
+  moreFiltersBox.hidden = true;
+
+  const reReviewLabel = document.createElement("label");
+  reReviewLabel.className = "checkbox-label";
+  const reReviewCheck = document.createElement("input");
+  reReviewCheck.type = "checkbox";
+  const reReviewSpan = document.createElement("span");
+  reReviewSpan.textContent = "仅看需重看";
+  reReviewLabel.appendChild(reReviewCheck);
+  reReviewLabel.appendChild(reReviewSpan);
+
+  const readyLabel = document.createElement("label");
+  readyLabel.className = "checkbox-label";
+  const readyCheck = document.createElement("input");
+  readyCheck.type = "checkbox";
+  const readySpan = document.createElement("span");
+  readySpan.textContent = "仅看已就绪帧";
+  readyLabel.appendChild(readyCheck);
+  readyLabel.appendChild(readySpan);
+
+  moreFiltersBox.appendChild(makeFieldWrap("执行模型节点", endpointSelect));
+  moreFiltersBox.appendChild(makeFieldWrap("命中与排除状态", hitSelect));
+  moreFiltersBox.appendChild(reReviewLabel);
+  moreFiltersBox.appendChild(readyLabel);
+  toolbar.appendChild(moreFiltersBox);
+
+  // --- Contextual Batch Action Strip (shown only when selection or undo exists) ---
   const actionStrip = document.createElement("div");
-  actionStrip.className = "fl-review-bar-row";
+  actionStrip.className = "fl-review-bar-row fl-review-batch-strip";
+  actionStrip.hidden = true;
   root.appendChild(actionStrip);
 
   const batchControls = document.createElement("div");
   batchControls.className = "fl-review-btn-group";
+
+  const batchScopeNote = document.createElement("strong");
+  batchScopeNote.style.fontSize = "0.86rem";
+  batchScopeNote.textContent = "已选 0 帧";
 
   const selectPageBtn = document.createElement("button");
   selectPageBtn.type = "button";
@@ -522,21 +762,15 @@ export function mount(container, ctx = {}) {
   undoBtn.textContent = "撤销上次操作 (Z)";
   undoBtn.disabled = true;
 
-  const summaryText = document.createElement("span");
-  summaryText.className = "muted-note";
-  summaryText.textContent = "暂无任务";
-
-  batchControls.appendChild(selectPageBtn);
+  batchControls.appendChild(batchScopeNote);
   batchControls.appendChild(clearSelBtn);
   batchControls.appendChild(batchDeleteBtn);
   batchControls.appendChild(batchRestoreBtn);
   batchControls.appendChild(undoBtn);
-  batchControls.appendChild(summaryText);
 
   const shortcutHint = document.createElement("span");
   shortcutHint.className = "fl-review-shortcut-hint";
-  shortcutHint.textContent =
-    "快捷键：左/右方向键切图 · Delete 或 X 删除当前帧 · Z 撤销（仅看图删错，不支持手动画框改框）";
+  shortcutHint.textContent = "快捷键：Del / X 排除所选帧 · Z 撤销";
 
   actionStrip.appendChild(batchControls);
   actionStrip.appendChild(shortcutHint);
@@ -557,8 +791,12 @@ export function mount(container, ctx = {}) {
 
   const pagerBar = document.createElement("div");
   pagerBar.className = "fl-review-pager";
+  const pagerLeft = document.createElement("div");
+  pagerLeft.className = "fl-review-btn-group";
   const pagerInfo = document.createElement("span");
   pagerInfo.className = "muted-note";
+  pagerLeft.appendChild(selectPageBtn);
+  pagerLeft.appendChild(pagerInfo);
   const pagerControls = document.createElement("div");
   pagerControls.className = "fl-review-btn-group";
 
@@ -584,11 +822,11 @@ export function mount(container, ctx = {}) {
   pagerControls.appendChild(pageSizeSelect);
   pagerControls.appendChild(prevPageBtn);
   pagerControls.appendChild(nextPageBtn);
-  pagerBar.appendChild(pagerInfo);
+  pagerBar.appendChild(pagerLeft);
   pagerBar.appendChild(pagerControls);
   gridPane.appendChild(pagerBar);
 
-  // --- Detail Pane ---
+  // --- Detail Pane (Same-Screen Canvas + Target Judgments + 1-Line Nav) ---
   const detailPane = document.createElement("div");
   detailPane.className = "fl-review-detail-shell";
   detailPane.hidden = true;
@@ -610,6 +848,12 @@ export function mount(container, ctx = {}) {
   const nextFrameBtn = document.createElement("button");
   nextFrameBtn.type = "button";
   nextFrameBtn.textContent = "下一帧";
+  const detailTitle = document.createElement("h3");
+  detailTitle.className = "fl-review-detail-title-inline";
+  detailTitle.textContent = "未选择帧";
+  const detailBadges = document.createElement("div");
+  detailBadges.className = "fl-review-badges";
+
   detailNavGroup.appendChild(backToGridBtn);
   detailNavGroup.appendChild(prevFrameBtn);
   detailNavGroup.appendChild(frameIndexLabel);
@@ -618,99 +862,151 @@ export function mount(container, ctx = {}) {
   const detailActionGroup = document.createElement("div");
   detailActionGroup.className = "fl-review-btn-group";
 
-  const showFilteredLabel = document.createElement("label");
-  showFilteredLabel.className = "checkbox-label";
-  const showFilteredCheckbox = document.createElement("input");
-  showFilteredCheckbox.type = "checkbox";
-  const showFilteredText = document.createElement("span");
-  showFilteredText.textContent = "显示被护栏过滤灰框";
-  showFilteredLabel.appendChild(showFilteredCheckbox);
-  showFilteredLabel.appendChild(showFilteredText);
+  const markReviewedBtn = document.createElement("button");
+  markReviewedBtn.type = "button";
+  markReviewedBtn.className = "btn-primary";
+  markReviewedBtn.textContent = "确认复核";
 
+  const riskGroup = document.createElement("div");
+  riskGroup.className = "fl-review-risk-group";
   const toggleDeleteBtn = document.createElement("button");
   toggleDeleteBtn.type = "button";
   toggleDeleteBtn.className = "danger";
-  toggleDeleteBtn.textContent = "删除当前帧 (X)";
-
+  toggleDeleteBtn.textContent = "删除当前帧";
   const detailUndoBtn = document.createElement("button");
   detailUndoBtn.type = "button";
   detailUndoBtn.textContent = "撤销 (Z)";
   detailUndoBtn.disabled = true;
+  riskGroup.appendChild(toggleDeleteBtn);
+  riskGroup.appendChild(detailUndoBtn);
 
-  const markReviewedBtn = document.createElement("button");
-  markReviewedBtn.type = "button";
-  markReviewedBtn.className = "btn-primary";
-  markReviewedBtn.textContent = "标记已复核";
-
-  detailActionGroup.appendChild(showFilteredLabel);
-  detailActionGroup.appendChild(toggleDeleteBtn);
-  detailActionGroup.appendChild(detailUndoBtn);
   detailActionGroup.appendChild(markReviewedBtn);
+  detailActionGroup.appendChild(riskGroup);
 
   detailBar.appendChild(detailNavGroup);
   detailBar.appendChild(detailActionGroup);
   detailPane.appendChild(detailBar);
 
+  const detailMetaStrip = document.createElement("div");
+  detailMetaStrip.className = "fl-review-detail-meta-strip";
+  detailMetaStrip.appendChild(detailTitle);
+  detailMetaStrip.appendChild(detailBadges);
+  detailPane.appendChild(detailMetaStrip);
+
   const detailAlertsHost = document.createElement("div");
   detailAlertsHost.className = "alerts";
+  detailAlertsHost.hidden = true;
   detailPane.appendChild(detailAlertsHost);
 
-  const detailHeader = document.createElement("div");
-  detailHeader.className = "section-bar";
-  const detailTitle = document.createElement("h3");
-  detailTitle.textContent = "未选择帧";
-  const detailBadges = document.createElement("div");
-  detailBadges.className = "fl-review-badges";
-  detailHeader.appendChild(detailTitle);
-  detailHeader.appendChild(detailBadges);
-  detailPane.appendChild(detailHeader);
+  // Two-column desktop workspace (Canvas left, Target Judgments right; compact stacked on <= 1220px)
+  const detailWorkspace = document.createElement("div");
+  detailWorkspace.className = "fl-review-detail-workspace";
+  detailPane.appendChild(detailWorkspace);
 
-  const detailMetaLine = document.createElement("p");
-  detailMetaLine.className = "muted-note frame-meta-line";
-  detailPane.appendChild(detailMetaLine);
+  const canvasCol = document.createElement("div");
+  canvasCol.className = "fl-review-canvas-col";
+  detailWorkspace.appendChild(canvasCol);
 
   const bboxHost = document.createElement("div");
-  detailPane.appendChild(bboxHost);
+  canvasCol.appendChild(bboxHost);
 
-  // Per-target labels table
+  const canvasToolBar = document.createElement("div");
+  canvasToolBar.className = "fl-review-canvas-bar";
+
+  const zoomGroup = document.createElement("div");
+  zoomGroup.className = "fl-review-btn-group";
+  const zoomLabel = document.createElement("span");
+  zoomLabel.className = "muted-note";
+  zoomLabel.style.fontSize = "0.8rem";
+  zoomLabel.textContent = "缩放：";
+  zoomGroup.appendChild(zoomLabel);
+  const zoomButtons = [1, 1.5, 2].map((level) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fl-review-zoom-btn";
+    btn.dataset.zoom = String(level);
+    btn.setAttribute("aria-pressed", String(level === detailZoom));
+    btn.textContent = `${Math.round(level * 100)}%`;
+    btn.addEventListener("click", () => {
+      detailZoom = level;
+      syncZoomButtons();
+      renderCanvasOnly();
+    });
+    zoomGroup.appendChild(btn);
+    return btn;
+  });
+
+  const showFilteredLabel = document.createElement("label");
+  showFilteredLabel.className = "checkbox-label";
+  const showFilteredCheckbox = document.createElement("input");
+  showFilteredCheckbox.type = "checkbox";
+  const showFilteredText = document.createElement("span");
+  showFilteredText.textContent = "显示过滤灰框";
+  showFilteredLabel.appendChild(showFilteredCheckbox);
+  showFilteredLabel.appendChild(showFilteredText);
+
+  canvasToolBar.appendChild(zoomGroup);
+  canvasToolBar.appendChild(showFilteredLabel);
+  canvasCol.appendChild(canvasToolBar);
+
+  // Right / Below Column: Target Judgments Summary with Keyboard Highlight Toggle
   const targetSection = document.createElement("div");
-  targetSection.className = "fl-review-sub-section";
+  targetSection.className = "fl-review-targets-col";
   const targetHeadRow = document.createElement("div");
-  targetHeadRow.className = "section-bar";
-  const targetTitle = document.createElement("h3");
-  targetTitle.textContent = "逐目标三态结论（1 / 0 / 空，点击行可高亮对应检测框）";
+  targetHeadRow.className = "fl-review-bar-row";
+  const targetTitle = document.createElement("strong");
+  targetTitle.style.fontSize = "0.9rem";
+  targetTitle.textContent = "目标判定";
+  const targetHeadRight = document.createElement("div");
+  targetHeadRight.className = "fl-review-btn-group";
+  const targetCountNote = document.createElement("span");
+  targetCountNote.className = "muted-note";
+  targetCountNote.style.fontSize = "0.8rem";
   const clearHighlightBtn = document.createElement("button");
   clearHighlightBtn.type = "button";
+  clearHighlightBtn.style.padding = "0.2rem 0.5rem";
+  clearHighlightBtn.style.fontSize = "0.78rem";
   clearHighlightBtn.textContent = "取消高亮";
   clearHighlightBtn.hidden = true;
+  targetHeadRight.appendChild(targetCountNote);
+  targetHeadRight.appendChild(clearHighlightBtn);
   targetHeadRow.appendChild(targetTitle);
-  targetHeadRow.appendChild(clearHighlightBtn);
+  targetHeadRow.appendChild(targetHeadRight);
   targetSection.appendChild(targetHeadRow);
 
-  const targetTableWrap = document.createElement("div");
-  targetTableWrap.className = "fl-table-scroll";
-  const targetTable = document.createElement("table");
-  targetTable.className = "data-table";
-  const targetThead = document.createElement("thead");
-  const targetHeadTr = document.createElement("tr");
-  for (const col of ["目标名称", "分组", "帧级标签", "视图覆盖", "说明 / 原因"]) {
-    const th = document.createElement("th");
-    th.textContent = col;
-    targetHeadTr.appendChild(th);
-  }
-  targetThead.appendChild(targetHeadTr);
-  targetTable.appendChild(targetThead);
-  const targetTbody = document.createElement("tbody");
-  targetTable.appendChild(targetTbody);
-  targetTableWrap.appendChild(targetTable);
-  targetSection.appendChild(targetTableWrap);
-  detailPane.appendChild(targetSection);
+  const targetListEl = document.createElement("div");
+  targetListEl.className = "fl-review-target-list";
+  targetListEl.setAttribute("role", "group");
+  targetListEl.setAttribute("aria-label", "目标判定与检测框高亮");
+  targetSection.appendChild(targetListEl);
+  detailWorkspace.appendChild(targetSection);
 
-  // Filtered detections summary
+  // Nearby Collapsible Disclosure: Source Metadata, Filtered Detections & Batch Diagnostics
+  const metaDisclosure = document.createElement("details");
+  metaDisclosure.className = "fl-disclosure";
+  const metaSummary = document.createElement("summary");
+  const metaSummaryTitle = document.createElement("span");
+  metaSummaryTitle.textContent = "帧元信息、过滤明细与批次诊断";
+  const metaSummaryPreview = document.createElement("span");
+  metaSummaryPreview.className = "muted-note";
+  metaSummaryPreview.style.fontSize = "0.8rem";
+  metaSummary.appendChild(metaSummaryTitle);
+  metaSummary.appendChild(metaSummaryPreview);
+  metaDisclosure.appendChild(metaSummary);
+
+  const metaDisclosureBody = document.createElement("div");
+  metaDisclosureBody.className = "fl-disclosure-body";
+  const detailMetaLine = document.createElement("p");
+  detailMetaLine.className = "muted-note frame-meta-line";
+  detailMetaLine.style.marginBottom = "0";
+  metaDisclosureBody.appendChild(detailMetaLine);
+
+  // Filtered detections summary (inside disclosure)
   const filteredSection = document.createElement("div");
   filteredSection.className = "fl-review-sub-section";
   filteredSection.hidden = true;
-  const filteredTitle = document.createElement("h3");
+  const filteredTitle = document.createElement("strong");
+  filteredTitle.style.fontSize = "0.88rem";
   filteredTitle.textContent = "被护栏过滤的检测框（仅审计参考，不作为有效框导出）";
   filteredSection.appendChild(filteredTitle);
   const filteredTableWrap = document.createElement("div");
@@ -730,12 +1026,13 @@ export function mount(container, ctx = {}) {
   filteredTable.appendChild(filteredTbody);
   filteredTableWrap.appendChild(filteredTable);
   filteredSection.appendChild(filteredTableWrap);
-  detailPane.appendChild(filteredSection);
+  metaDisclosureBody.appendChild(filteredSection);
 
-  // Active batches provenance
+  // Active batches provenance (inside disclosure)
   const batchSection = document.createElement("div");
   batchSection.className = "fl-review-sub-section";
-  const batchTitle = document.createElement("h3");
+  const batchTitle = document.createElement("strong");
+  batchTitle.style.fontSize = "0.88rem";
   batchTitle.textContent = "活跃批次执行来源与原始响应摘要（纯文本转义展示）";
   batchSection.appendChild(batchTitle);
   const batchTableWrap = document.createElement("div");
@@ -756,10 +1053,50 @@ export function mount(container, ctx = {}) {
   batchTable.appendChild(batchTbody);
   batchTableWrap.appendChild(batchTable);
   batchSection.appendChild(batchTableWrap);
-  detailPane.appendChild(batchSection);
+  metaDisclosureBody.appendChild(batchSection);
+
+  metaDisclosure.appendChild(metaDisclosureBody);
+  detailPane.appendChild(metaDisclosure);
+
+  function syncZoomButtons() {
+    for (const btn of zoomButtons) {
+      btn.setAttribute("aria-pressed", String(Number(btn.dataset.zoom) === detailZoom));
+    }
+  }
+
+  function getCanvasMaxHeight() {
+    const w = typeof window !== "undefined" ? Number(window.innerWidth || 1440) : 1440;
+    return w <= 1220 ? "min(41vh, 308px)" : "min(62vh, 34rem)";
+  }
+
+  function renderCanvasOnly() {
+    if (!currentDetail) {
+      renderBboxViewer(bboxHost, null);
+      return;
+    }
+    renderBboxViewer(bboxHost, currentDetail, {
+      showFiltered: showFilteredCheckbox.checked,
+      highlightTargetId,
+      zoom: detailZoom,
+      maxHeight: getCanvasMaxHeight(),
+    });
+  }
+
+  function countSecondaryFilters() {
+    let count = 0;
+    if (filters.endpoint_id) count += 1;
+    if (filters.hit_status && filters.hit_status !== "ALL") count += 1;
+    if (filters.needs_re_review) count += 1;
+    if (filters.review_ready_only) count += 1;
+    return count;
+  }
 
   function updateToolbarButtons() {
     const selCount = selectedIds.size;
+    batchScopeNote.textContent =
+      selCount > 0
+        ? `已选 ${selCount} 帧（本页共 ${framesList.length} 帧）`
+        : "可撤销上次删帧/恢复操作";
     batchDeleteBtn.disabled = isMutating || !currentTaskId || selCount === 0;
     batchRestoreBtn.disabled = isMutating || !currentTaskId || selCount === 0;
     batchDeleteBtn.textContent = selCount > 0 ? `批量删除 (${selCount})` : "批量删除";
@@ -768,6 +1105,16 @@ export function mount(container, ctx = {}) {
     const canUndo = !isMutating && Boolean(currentTaskId) && undoStack.length > 0;
     undoBtn.disabled = !canUndo;
     detailUndoBtn.disabled = !canUndo;
+    detailUndoBtn.hidden = !canUndo;
+
+    const showBatchBar =
+      viewMode === "grid" && Boolean(currentTaskId) && (selCount > 0 || undoStack.length > 0);
+    actionStrip.hidden = !showBatchBar;
+
+    const secCount = countSecondaryFilters();
+    moreFiltersBtn.setAttribute("aria-expanded", String(moreFiltersOpen));
+    moreFiltersBtn.textContent = secCount > 0 ? `更多筛选 (${secCount})` : "更多筛选";
+    moreFiltersBox.hidden = !moreFiltersOpen;
 
     gridModeBtn.setAttribute("aria-pressed", String(viewMode === "grid"));
     detailModeBtn.setAttribute("aria-pressed", String(viewMode === "detail"));
@@ -779,11 +1126,17 @@ export function mount(container, ctx = {}) {
   function updateViewVisibility() {
     const hasTask = Boolean(currentTaskId);
     const hasFrames = framesList.length > 0;
+    const isDetailVisible = hasTask && hasFrames && viewMode === "detail";
+
+    toolbar.hidden = isDetailVisible;
+    if (typeof ctx.onDetailModeChange === "function") {
+      ctx.onDetailModeChange(isDetailVisible);
+    }
 
     if (!hasTask) {
       summaryText.textContent = "暂无任务";
       emptyHost.hidden = false;
-      emptyHost.textContent = "请先在顶部选择一个任务，再进行复核与删错。";
+      emptyHost.textContent = "请先在顶部选择一个任务，再进行复核。";
       gridPane.hidden = true;
       detailPane.hidden = true;
       updateToolbarButtons();
@@ -947,13 +1300,11 @@ export function mount(container, ctx = {}) {
       checkLbl.appendChild(idSpan);
       topRow.appendChild(checkLbl);
 
-      const infBadgeTone =
-        frame.inference_status === "COMPLETE"
-          ? "ok"
-          : frame.inference_status === "PARTIAL_FAILED"
-            ? "warn"
-            : "info";
-      topRow.appendChild(makeBadge(frame.inference_status, infBadgeTone));
+      const [infLabel, infBadgeTone] = INFERENCE_STATUS_LABELS[frame.inference_status] || [
+        frame.inference_status || "未知",
+        "info",
+      ];
+      topRow.appendChild(makeBadge(infLabel, infBadgeTone));
       card.appendChild(topRow);
 
       // Thumbnail with lightweight SVG boxes
@@ -981,26 +1332,29 @@ export function mount(container, ctx = {}) {
       });
       card.appendChild(thumbWrap);
 
-      // Meta & status badges
+      // Meta & status badges (prioritize review, exclusion, and coverage states)
       const metaBox = document.createElement("div");
       metaBox.className = "fl-review-card-meta";
 
       const badges = document.createElement("div");
       badges.className = "fl-review-badges";
       if (frame.deleted_by_user) {
-        badges.appendChild(makeBadge("已删除", "danger"));
+        badges.appendChild(makeBadge("已人工排除", "danger"));
       }
       if (frame.needs_re_review) {
-        badges.appendChild(makeBadge("结果已更新需重看", "warn"));
+        badges.appendChild(makeBadge("需重看", "warn"));
       } else if (frame.reviewed_revision !== null && frame.reviewed_revision !== undefined) {
         badges.appendChild(makeBadge(`已复核 v${frame.reviewed_revision}`, "ok"));
+      } else {
+        badges.appendChild(makeBadge("待复核", "default"));
       }
-      if (frame.has_partial_coverage) {
-        badges.appendChild(makeBadge("覆盖不完整", "warn"));
-      }
-      if (badges.childElementCount > 0) {
-        metaBox.appendChild(badges);
-      }
+      badges.appendChild(
+        makeBadge(
+          frame.has_partial_coverage ? "覆盖不足" : "覆盖完整",
+          frame.has_partial_coverage ? "warn" : "ok"
+        )
+      );
+      metaBox.appendChild(badges);
 
       const nameLine = document.createElement("div");
       nameLine.className = "fl-review-card-title";
@@ -1012,9 +1366,12 @@ export function mount(container, ctx = {}) {
       const filteredBoxCount = Array.isArray(frame.filtered_detections)
         ? frame.filtered_detections.length
         : 0;
+      const hitSummary =
+        Number(frame.hit_target_count || 0) > 0
+          ? `命中 ${frame.hit_target_count} 类 · 有效框 ${validBoxCount}`
+          : "模型未命中";
       statLine.textContent =
-        `命中 ${frame.hit_target_count} 类 · 有效框 ${validBoxCount}` +
-        (filteredBoxCount > 0 ? ` · 过滤框 ${filteredBoxCount}` : "");
+        hitSummary + (filteredBoxCount > 0 ? ` · 过滤框 ${filteredBoxCount}` : "");
       metaBox.appendChild(statLine);
 
       const ptsLine = document.createElement("div");
@@ -1029,6 +1386,7 @@ export function mount(container, ctx = {}) {
 
       const inspectBtn = document.createElement("button");
       inspectBtn.type = "button";
+      inspectBtn.dataset.inspectFrame = String(fid);
       inspectBtn.textContent = "查看大图";
       inspectBtn.addEventListener("click", () => {
         openDetailForFrame(fid);
@@ -1038,12 +1396,14 @@ export function mount(container, ctx = {}) {
       delBtn.type = "button";
       if (frame.deleted_by_user) {
         delBtn.textContent = "恢复";
+        delBtn.setAttribute("aria-label", `恢复帧 #${fid}`);
         delBtn.addEventListener("click", () => {
           mutateDeleteState([fid], false);
         });
       } else {
         delBtn.className = "danger";
         delBtn.textContent = "删除";
+        delBtn.setAttribute("aria-label", `排除帧 #${fid}`);
         delBtn.addEventListener("click", () => {
           mutateDeleteState([fid], true);
         });
@@ -1057,7 +1417,12 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function renderDetailView() {
+  function renderDetailView(options = {}) {
+    const activeEl = document.activeElement;
+    const focusedTargetId =
+      options.restoreTargetId ??
+      (activeEl && activeEl.dataset?.targetToggleId ? activeEl.dataset.targetToggleId : null);
+
     detailAlertsHost.replaceChildren();
     detailBadges.replaceChildren();
 
@@ -1065,7 +1430,9 @@ export function mount(container, ctx = {}) {
     const idx = framesList.findIndex((f) => Number(f.frame_id) === Number(currentFrameId));
     const displayPos = idx >= 0 ? idx + 1 : 0;
     frameIndexLabel.textContent =
-      `本页第 ${displayPos} / ${framesList.length} 帧（第 ${page}/${Math.max(1, totalPages)} 页）`;
+      totalPages > 1
+        ? `${displayPos}/${framesList.length}（第 ${page}/${totalPages} 页）`
+        : `${displayPos} / ${framesList.length}`;
 
     const hasPrev = idx > 0 || page > 1;
     const hasNext = (idx >= 0 && idx < framesList.length - 1) || page < totalPages;
@@ -1075,16 +1442,19 @@ export function mount(container, ctx = {}) {
     if (!detail) {
       detailTitle.textContent = "未选择帧";
       detailMetaLine.textContent = "";
+      metaSummaryPreview.textContent = "";
+      targetCountNote.textContent = "";
       toggleDeleteBtn.disabled = true;
       markReviewedBtn.disabled = true;
       markReviewedBtn.title = "";
       renderBboxViewer(bboxHost, null);
-      targetTbody.replaceChildren();
+      targetListEl.replaceChildren();
       filteredSection.hidden = true;
       batchTbody.replaceChildren();
       return;
     }
 
+    lastGridAnchorFrameId = Number(detail.frame_id);
     const reviewReady = isDetailReviewReady(detail);
 
     if (conflictNoticeText) {
@@ -1106,8 +1476,8 @@ export function mount(container, ctx = {}) {
       const box = document.createElement("div");
       box.className = "notice";
       box.textContent =
-        `结果已更新需重看：上次复核修订为 v${detail.reviewed_revision}，` +
-        `当前最新修订为 v${detail.result_revision}。`;
+        `结果已更新需重看：上次复核修订 v${detail.reviewed_revision}，` +
+        `当前最新修订 v${detail.result_revision}。`;
       detailAlertsHost.appendChild(box);
     }
 
@@ -1116,19 +1486,22 @@ export function mount(container, ctx = {}) {
       box.className = "notice";
       box.dataset.tone = "danger";
       box.textContent =
-        "当前帧已标记为人工删除（DELETED_BY_USER），导出时自动排除，物理帧文件未被删除，可随时恢复。";
+        "当前帧已人工排除，导出时自动跳过；物理原图仍保留，可随时恢复。";
       detailAlertsHost.appendChild(box);
     }
+    detailAlertsHost.hidden = detailAlertsHost.children.length === 0;
 
-    detailTitle.textContent = `帧 #${detail.frame_id} · ${detail.file_name}`;
+    detailTitle.textContent = `#${detail.frame_id} · ${detail.file_name}`;
+    detailTitle.title = detail.file_name || `帧 #${detail.frame_id}`;
+
+    detailBadges.appendChild(makeBadge(`修订 v${detail.result_revision}`, "default"));
     if (detail.deleted_by_user) {
-      detailBadges.appendChild(makeBadge("已删除", "danger"));
+      detailBadges.appendChild(makeBadge("已人工排除", "danger"));
     }
     if (!reviewReady) {
       detailBadges.appendChild(makeBadge("批次未完成", "info"));
-    }
-    if (detail.needs_re_review) {
-      detailBadges.appendChild(makeBadge("结果已更新需重看", "warn"));
+    } else if (detail.needs_re_review) {
+      detailBadges.appendChild(makeBadge("需重看", "warn"));
     } else if (detail.reviewed_revision !== null && detail.reviewed_revision !== undefined) {
       detailBadges.appendChild(makeBadge(`已复核 v${detail.reviewed_revision}`, "ok"));
     } else {
@@ -1136,20 +1509,36 @@ export function mount(container, ctx = {}) {
     }
     detailBadges.appendChild(
       makeBadge(
-        detail.has_partial_coverage ? "覆盖不完整" : "覆盖完整",
+        detail.has_partial_coverage ? "覆盖不足" : "覆盖完整",
         detail.has_partial_coverage ? "warn" : "ok"
       )
     );
 
+    const [infLabel] = INFERENCE_STATUS_LABELS[detail.inference_status] || [
+      detail.inference_status || "未知",
+      "default",
+    ];
     const revNote =
       detail.reviewed_revision !== null && detail.reviewed_revision !== undefined
         ? `已复核 v${detail.reviewed_revision}`
         : "未复核";
+    const filteredDets = Array.isArray(detail.filtered_detections)
+      ? detail.filtered_detections
+      : [];
+    const batches = Array.isArray(detail.batches) ? detail.batches : [];
+    showFilteredText.textContent =
+      filteredDets.length > 0 ? `显示过滤灰框 (${filteredDets.length})` : "显示过滤灰框";
+
+    metaSummaryPreview.textContent =
+      `${detail.width ?? "—"}x${detail.height ?? "—"} · ${infLabel} (${detail.inference_status}) · ` +
+      `${batches.length} 批次` +
+      (filteredDets.length > 0 ? ` · ${filteredDets.length} 过滤框` : "");
+
     detailMetaLine.textContent =
       `落盘尺寸: ${detail.width ?? "—"}x${detail.height ?? "—"} | ` +
       `目标时刻: ${detail.target_t_ms} ms | ` +
       `实测 PTS: ${formatPtsMs(detail.actual_pts_ms)} | ` +
-      `推理状态: ${detail.inference_status} | ` +
+      `推理终态: ${infLabel} (${detail.inference_status}) | ` +
       `修订: v${detail.result_revision}（${revNote}） | ` +
       `源视频: ${detail.source_path}`;
 
@@ -1159,7 +1548,7 @@ export function mount(container, ctx = {}) {
       toggleDeleteBtn.textContent = "恢复当前帧";
     } else {
       toggleDeleteBtn.className = "danger";
-      toggleDeleteBtn.textContent = "删除当前帧 (Del/X)";
+      toggleDeleteBtn.textContent = "删除当前帧 (X)";
     }
 
     const alreadyReviewedLatest =
@@ -1171,73 +1560,137 @@ export function mount(container, ctx = {}) {
     markReviewedBtn.textContent = !reviewReady
       ? "待批次完成后可确认复核"
       : alreadyReviewedLatest
-        ? `重新确认已复核 (v${detail.result_revision})`
-        : `标记已复核 (v${detail.result_revision})`;
+        ? "已确认复核"
+        : "确认复核";
 
-    renderBboxViewer(bboxHost, detail, {
-      showFiltered: showFilteredCheckbox.checked,
-      highlightTargetId,
-    });
-
+    renderCanvasOnly();
     clearHighlightBtn.hidden = highlightTargetId === null;
 
-    // Render targets table
-    targetTbody.replaceChildren();
+    // Render keyboard-accessible Target Judgments list
+    targetListEl.replaceChildren();
     const targets = Array.isArray(detail.targets) ? detail.targets : [];
+    const filteredByTarget = new Map();
+    for (const fd of filteredDets) {
+      const key = String(fd.target_id);
+      if (!filteredByTarget.has(key)) {
+        filteredByTarget.set(key, []);
+      }
+      filteredByTarget.get(key).push(fd);
+    }
+
+    let hitCount = 0;
+    let missCount = 0;
+    let unjudgedCount = 0;
+    for (const t of targets) {
+      if (t.status === "PRESENT") hitCount += 1;
+      else if (t.status === "ABSENT") missCount += 1;
+      else unjudgedCount += 1;
+    }
+    targetCountNote.textContent = `命中 ${hitCount} · 未命中 ${missCount} · 未判定 ${unjudgedCount}`;
+
     if (!targets.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 5;
-      td.className = "muted-note";
-      td.textContent = "暂无目标判定记录。";
-      tr.appendChild(td);
-      targetTbody.appendChild(tr);
+      const emptyNote = document.createElement("p");
+      emptyNote.className = "muted-note";
+      emptyNote.textContent = "暂无目标判定记录。";
+      targetListEl.appendChild(emptyNote);
     } else {
       for (const t of targets) {
-        const tr = document.createElement("tr");
-        tr.className = "fl-review-target-row";
-        tr.dataset.highlighted = String(
-          highlightTargetId !== null && String(highlightTargetId) === String(t.target_id)
+        const tid = String(t.target_id);
+        const isHighlighted = highlightTargetId !== null && String(highlightTargetId) === tid;
+        const primaryText = formatTargetPrimary(t.status);
+        const rawText = formatTargetRaw(t.status);
+        const judged = Number(t.positive_views) + Number(t.negative_views);
+        const covText = `${judged}/${t.total_views} 视图${t.partial_coverage ? "（覆盖不足）" : ""}`;
+        const targetFiltered = filteredByTarget.get(tid) || [];
+        const reasonsList = Array.isArray(t.reasons) ? t.reasons : [];
+        const isFilteredOnly = reasonsList.includes("FILTERED_ONLY") || targetFiltered.length > 0;
+        const filterReasons = [
+          ...new Set([
+            ...reasonsList,
+            ...targetFiltered.map((fd) => fd.filtered_reason).filter(Boolean),
+          ]),
+        ];
+
+        const itemWrap = document.createElement("div");
+        itemWrap.className = "fl-review-target-item";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "fl-target-toggle-btn";
+        toggleBtn.dataset.targetToggleId = tid;
+        toggleBtn.setAttribute("aria-pressed", String(isHighlighted));
+        toggleBtn.setAttribute(
+          "aria-label",
+          `${isHighlighted ? "取消高亮" : "高亮"}目标 ${t.name}，${primaryText}（原始值 ${rawText}），${covText}`
         );
-        tr.addEventListener("click", () => {
-          highlightTargetId =
-            highlightTargetId === t.target_id ? null : t.target_id;
-          renderDetailView();
-        });
 
-        const nameTd = document.createElement("td");
-        nameTd.textContent = t.name;
-        tr.appendChild(nameTd);
-
-        const groupTd = document.createElement("td");
-        groupTd.textContent = t.group_name || "—";
-        tr.appendChild(groupTd);
-
-        const lblTd = document.createElement("td");
+        const topRow = document.createElement("span");
+        topRow.className = "fl-target-toggle-top";
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "fl-target-toggle-name";
+        nameSpan.textContent = t.name;
+        nameSpan.title = t.group_name ? `${t.name}（${t.group_name}）` : t.name;
         const pill = document.createElement("span");
         pill.className = "label-pill";
         pill.dataset.state = t.status;
-        pill.textContent = formatTargetLabel(t);
-        lblTd.appendChild(pill);
-        tr.appendChild(lblTd);
+        pill.textContent = primaryText;
+        pill.title = `原始判定值: ${rawText}`;
+        topRow.appendChild(nameSpan);
+        topRow.appendChild(pill);
 
-        const covTd = document.createElement("td");
-        const judged = Number(t.positive_views) + Number(t.negative_views);
-        covTd.textContent = `${judged}/${t.total_views}${t.partial_coverage ? "（不完整）" : ""}`;
-        tr.appendChild(covTd);
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "fl-target-toggle-meta";
+        const metaParts = [`原值 ${rawText}`, covText];
+        if (filterReasons.length > 0) {
+          metaParts.push(filterReasons.join(" / "));
+        }
+        metaSpan.textContent = metaParts.join(" · ");
 
-        const reasonTd = document.createElement("td");
-        reasonTd.textContent = t.reasons?.length ? t.reasons.join("; ") : "—";
-        tr.appendChild(reasonTd);
+        toggleBtn.appendChild(topRow);
+        toggleBtn.appendChild(metaSpan);
+        toggleBtn.addEventListener("click", () => {
+          highlightTargetId = isHighlighted ? null : t.target_id;
+          renderDetailView({ restoreTargetId: tid });
+        });
+        itemWrap.appendChild(toggleBtn);
 
-        targetTbody.appendChild(tr);
+        if (isFilteredOnly && targetFiltered.length > 0) {
+          const grayBtn = document.createElement("button");
+          grayBtn.type = "button";
+          grayBtn.className = "fl-target-gray-btn";
+          grayBtn.textContent = "看灰框";
+          grayBtn.setAttribute("aria-label", `显示并高亮 ${t.name} 的过滤灰框`);
+          grayBtn.addEventListener("click", () => {
+            showFilteredCheckbox.checked = true;
+            highlightTargetId = t.target_id;
+            renderDetailView({ restoreTargetId: tid });
+          });
+          itemWrap.appendChild(grayBtn);
+        }
+
+        targetListEl.appendChild(itemWrap);
       }
     }
 
+    // Restore keyboard focus cleanly after target list rebuild or nav button disablement
+    if (focusedTargetId) {
+      const targetBtn = [...targetListEl.querySelectorAll(".fl-target-toggle-btn")].find(
+        (btn) => String(btn.dataset?.targetToggleId) === String(focusedTargetId)
+      );
+      if (targetBtn && typeof targetBtn.focus === "function") {
+        targetBtn.focus();
+      } else if (options.focusFallback && typeof options.focusFallback.focus === "function") {
+        options.focusFallback.focus();
+      }
+    } else if (options.focusFallback && typeof options.focusFallback.focus === "function") {
+      options.focusFallback.focus();
+    } else if (activeEl === prevFrameBtn && prevFrameBtn.disabled) {
+      (nextFrameBtn.disabled ? backToGridBtn : nextFrameBtn).focus?.();
+    } else if (activeEl === nextFrameBtn && nextFrameBtn.disabled) {
+      (prevFrameBtn.disabled ? backToGridBtn : prevFrameBtn).focus?.();
+    }
+
     // Render filtered detections table
-    const filteredDets = Array.isArray(detail.filtered_detections)
-      ? detail.filtered_detections
-      : [];
     filteredTbody.replaceChildren();
     if (filteredDets.length > 0) {
       filteredSection.hidden = false;
@@ -1269,7 +1722,6 @@ export function mount(container, ctx = {}) {
 
     // Render active batches provenance table
     batchTbody.replaceChildren();
-    const batches = Array.isArray(detail.batches) ? detail.batches : [];
     if (!batches.length) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
@@ -1376,12 +1828,21 @@ export function mount(container, ctx = {}) {
   }
 
   async function openDetailForFrame(frameId) {
+    lastGridAnchorFrameId = Number(frameId);
     viewMode = "detail";
     highlightTargetId = null;
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
     updateViewVisibility();
     await loadFrameDetail(frameId);
+    if (!destroyed && viewMode === "detail") {
+      const targetFocus = !nextFrameBtn.disabled
+        ? nextFrameBtn
+        : !prevFrameBtn.disabled
+          ? prevFrameBtn
+          : backToGridBtn;
+      targetFocus?.focus?.();
+    }
   }
 
   async function loadFrames({
@@ -1719,6 +2180,38 @@ export function mount(container, ctx = {}) {
     return container.getClientRects().length > 0;
   }
 
+  function isTabControlFocused(el) {
+    if (!el || typeof el !== "object") {
+      return false;
+    }
+    if (el.getAttribute?.("role") === "tab") {
+      return true;
+    }
+    if (typeof el.closest === "function" && el.closest('[role="tablist"]')) {
+      return true;
+    }
+    return false;
+  }
+
+  function returnToGrid() {
+    const anchorId = currentFrameId ?? lastGridAnchorFrameId;
+    detailSeq += 1;
+    viewMode = "grid";
+    conflictNoticeText = "";
+    conflictNoticeFrameId = null;
+    updateViewVisibility();
+    if (anchorId !== null && anchorId !== undefined) {
+      const card = gridContainer.querySelector(`[data-frame-id="${anchorId}"]`);
+      if (card) {
+        card.scrollIntoView?.({ block: "nearest" });
+        const btn =
+          card.querySelector(`[data-inspect-frame="${anchorId}"]`) ||
+          card.querySelector("button");
+        btn?.focus?.();
+      }
+    }
+  }
+
   function handleKeyDown(event) {
     if (!isReviewPaneVisible() || !currentTaskId) {
       return;
@@ -1729,9 +2222,15 @@ export function mount(container, ctx = {}) {
     if (isEditableElement(event.target) || isEditableElement(document.activeElement)) {
       return;
     }
+    if (isTabControlFocused(event.target) || isTabControlFocused(document.activeElement)) {
+      return;
+    }
 
     const key = event.key;
-    if (key === "ArrowLeft") {
+    if (key === "Escape" && viewMode === "detail") {
+      event.preventDefault();
+      returnToGrid();
+    } else if (key === "ArrowLeft") {
       event.preventDefault();
       navigateFrame(-1);
     } else if (key === "ArrowRight") {
@@ -1758,9 +2257,21 @@ export function mount(container, ctx = {}) {
     }
   }
 
+  function handleResize() {
+    if (!destroyed && viewMode === "detail" && currentDetail) {
+      renderCanvasOnly();
+    }
+  }
+
   window.addEventListener("keydown", handleKeyDown);
+  window.addEventListener("resize", handleResize);
 
   // --- Wire UI Events ---
+  moreFiltersBtn.addEventListener("click", () => {
+    moreFiltersOpen = !moreFiltersOpen;
+    updateToolbarButtons();
+  });
+
   function onFilterChanged() {
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
@@ -1771,6 +2282,7 @@ export function mount(container, ctx = {}) {
     filters.hit_status = hitSelect.value || "ALL";
     filters.needs_re_review = reReviewCheck.checked;
     filters.review_ready_only = readyCheck.checked;
+    updateToolbarButtons();
     loadFrames({ targetPage: 1, clearSelectionOnSuccess: true });
   }
 
@@ -1799,6 +2311,7 @@ export function mount(container, ctx = {}) {
     hitSelect.value = "ALL";
     reReviewCheck.checked = false;
     readyCheck.checked = false;
+    updateToolbarButtons();
     loadFrames({ targetPage: 1, clearSelectionOnSuccess: true });
   });
 
@@ -1809,11 +2322,7 @@ export function mount(container, ctx = {}) {
   });
 
   gridModeBtn.addEventListener("click", () => {
-    detailSeq += 1;
-    viewMode = "grid";
-    conflictNoticeText = "";
-    conflictNoticeFrameId = null;
-    updateViewVisibility();
+    returnToGrid();
   });
 
   detailModeBtn.addEventListener("click", () => {
@@ -1879,28 +2388,23 @@ export function mount(container, ctx = {}) {
   });
 
   backToGridBtn.addEventListener("click", () => {
-    detailSeq += 1;
-    viewMode = "grid";
-    conflictNoticeText = "";
-    conflictNoticeFrameId = null;
-    updateViewVisibility();
+    returnToGrid();
   });
 
   prevFrameBtn.addEventListener("click", () => navigateFrame(-1));
   nextFrameBtn.addEventListener("click", () => navigateFrame(1));
 
   showFilteredCheckbox.addEventListener("change", () => {
-    if (currentDetail) {
-      renderBboxViewer(bboxHost, currentDetail, {
-        showFiltered: showFilteredCheckbox.checked,
-        highlightTargetId,
-      });
-    }
+    renderCanvasOnly();
   });
 
   clearHighlightBtn.addEventListener("click", () => {
+    const prevId = highlightTargetId;
     highlightTargetId = null;
-    renderDetailView();
+    renderDetailView({
+      restoreTargetId: prevId !== null ? String(prevId) : null,
+      focusFallback: targetListEl.querySelector(".fl-target-toggle-btn") || backToGridBtn,
+    });
   });
 
   toggleDeleteBtn.addEventListener("click", () => {
@@ -1912,7 +2416,7 @@ export function mount(container, ctx = {}) {
 
   markReviewedBtn.addEventListener("click", () => markCurrentReviewed());
 
-  function onActivate(taskId) {
+  function onActivate(taskId, _monitor = null, tabOptions = null) {
     const normalized = taskId || null;
     if (normalized !== currentTaskId) {
       currentTaskId = normalized;
@@ -1927,8 +2431,12 @@ export function mount(container, ctx = {}) {
       filterOptions = { targets: [], videos: [], endpoints: [] };
       viewMode = "grid";
       currentFrameId = null;
+      lastGridAnchorFrameId = null;
       currentDetail = null;
       highlightTargetId = null;
+      detailZoom = 1;
+      syncZoomButtons();
+      moreFiltersOpen = false;
       conflictNoticeText = "";
       conflictNoticeFrameId = null;
       selectedIds.clear();
@@ -1952,6 +2460,14 @@ export function mount(container, ctx = {}) {
       renderDetailView();
       updateViewVisibility();
     }
+    if (tabOptions && typeof tabOptions === "object") {
+      if (typeof tabOptions.coverage === "string") {
+        viewMode = "grid";
+        filters.coverage = tabOptions.coverage;
+        coverageSelect.value = tabOptions.coverage;
+        updateViewVisibility();
+      }
+    }
     loadFrames();
   }
 
@@ -1963,6 +2479,7 @@ export function mount(container, ctx = {}) {
     destroy() {
       destroyed = true;
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", handleResize);
     },
   };
 }

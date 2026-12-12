@@ -69,6 +69,11 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
 
   const showFiltered = Boolean(options.showFiltered);
   const highlightTargetId = options.highlightTargetId ?? null;
+  const zoom =
+    typeof options.zoom === "number" && Number.isFinite(options.zoom) && options.zoom > 0
+      ? options.zoom
+      : 1;
+  const maxHeight = options.maxHeight ?? null;
   const imageUrl =
     options.imageUrl ??
     `/api/tasks/${encodeURIComponent(frameDetail.task_id)}/frames/${encodeURIComponent(frameDetail.frame_id)}/image`;
@@ -76,6 +81,12 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
   const stage = document.createElement("div");
   stage.className = "bbox-stage";
   stage.style.aspectRatio = `${width} / ${height}`;
+  if (zoom > 1) {
+    stage.style.width = `${Math.round(zoom * 100)}%`;
+    stage.style.maxHeight = "none";
+  } else if (maxHeight) {
+    stage.style.maxHeight = String(maxHeight);
+  }
 
   const img = document.createElement("img");
   img.className = "bbox-image";
@@ -184,5 +195,15 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
 
   stage.appendChild(img);
   stage.appendChild(svg);
-  container.appendChild(stage);
+  if (zoom > 1) {
+    const viewport = document.createElement("div");
+    viewport.className = "bbox-viewport";
+    if (maxHeight) {
+      viewport.style.maxHeight = String(maxHeight);
+    }
+    viewport.appendChild(stage);
+    container.appendChild(viewport);
+  } else {
+    container.appendChild(stage);
+  }
 }

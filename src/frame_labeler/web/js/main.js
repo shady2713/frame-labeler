@@ -39,6 +39,14 @@ function openWorkspace(taskId = null) {
   }
 }
 
+function openSettings() {
+  if (window.location.hash !== "#settings") {
+    window.location.hash = "#settings";
+  } else {
+    renderPage();
+  }
+}
+
 const pageContext = {
   apiFetch,
   subscribeEvents,
@@ -46,6 +54,7 @@ const pageContext = {
   confirmDialog,
   toast: toastBridge,
   openWorkspace,
+  openSettings,
 };
 
 function renderPage() {

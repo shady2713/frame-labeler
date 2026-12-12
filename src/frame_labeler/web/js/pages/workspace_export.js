@@ -1,6 +1,140 @@
 import { apiFetch as defaultApiFetch } from "../api.js";
 import { showToast as defaultShowToast } from "../components/toast.js";
 
+const EXPORT_STYLE_ID = "fl-export-styles";
+
+const EXPORT_SCOPED_CSS = `
+.fl-export-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.48rem;
+  background: #f6faf7;
+  font-size: 0.86rem;
+}
+
+.fl-export-status-strip {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid #c2dad0;
+  border-radius: 0.55rem;
+  background: #f2f9f5;
+}
+
+.fl-export-primary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+}
+
+.fl-export-artifact-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
+  gap: 0.45rem 0.65rem;
+}
+
+.fl-export-artifact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: var(--paper);
+  min-width: 0;
+}
+
+.fl-export-artifact-info {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.fl-export-artifact-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.84rem;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fl-export-artifact-role {
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fl-export-artifact-row button {
+  padding: 0.25rem 0.52rem;
+  font-size: 0.78rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+`;
+
+function ensureExportStyles() {
+  if (document.getElementById(EXPORT_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement("style");
+  style.id = EXPORT_STYLE_ID;
+  style.textContent = EXPORT_SCOPED_CSS;
+  document.head.appendChild(style);
+}
+
+function shortPathName(fullPath) {
+  const cleaned = String(fullPath || "").replace(/\/+$/, "");
+  if (!cleaned) {
+    return "—";
+  }
+  const parts = cleaned.split("/");
+  return parts[parts.length - 1] || cleaned;
+}
+
+async function copyPathText(fullPath, label, showToast) {
+  const value = String(fullPath || "");
+  if (!value) {
+    return false;
+  }
+  try {
+    if (navigator?.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(value);
+      showToast(`已复制${label}完整路径`, "success");
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+    ta.remove();
+    if (ok) {
+      showToast(`已复制${label}完整路径`, "success");
+      return true;
+    }
+  } catch {
+    // Fallback notice below
+  }
+  showToast(`路径：${value}`, "info", { durationMs: 6000 });
+  return false;
+}
+
 const EXPORT_MODE_LABELS = {
   CVAT_PREANNOTATION: "CVAT 预标注包",
   STRICT_COMPLETE: "模型全覆盖严格包",
@@ -92,6 +226,7 @@ function formatTimestamp(isoString) {
 }
 
 export function mount(container, ctx = {}) {
+  ensureExportStyles();
   const apiFetch = ctx.apiFetch ?? defaultApiFetch;
   const showToast = ctx.showToast ?? ctx.toast?.showToast ?? defaultShowToast;
 
@@ -142,16 +277,29 @@ export function mount(container, ctx = {}) {
   formTitleGroup.appendChild(formTitle);
   formTitleGroup.appendChild(taskModeBadge);
 
-  const refreshHistoryBtn = document.createElement("button");
-  refreshHistoryBtn.type = "button";
-  refreshHistoryBtn.textContent = "刷新导出历史";
-  formHead.appendChild(formTitleGroup);
-  formHead.appendChild(refreshHistoryBtn);
-  formBlock.appendChild(formHead);
-
   const taskSummaryLine = document.createElement("p");
   taskSummaryLine.className = "muted-note";
-  formBlock.appendChild(taskSummaryLine);
+  formHead.appendChild(formTitleGroup);
+  formHead.appendChild(taskSummaryLine);
+  formBlock.appendChild(formHead);
+
+  const configSummaryBar = document.createElement("div");
+  configSummaryBar.className = "fl-export-summary-bar";
+  formBlock.appendChild(configSummaryBar);
+
+  function renderConfigSummary() {
+    const frozenTargets = Array.isArray(currentTaskSummary?.snapshot?.targets)
+      ? currentTaskSummary.snapshot.targets
+      : [];
+    const targetDesc = useTargetSubset
+      ? `自定义子集 ${selectedTargetIds.size}/${frozenTargets.length} 类`
+      : `全部 ${frozenTargets.length || currentMonitor?.target_count || 0} 类`;
+    const omitDesc = omitZeroHit ? "忽略 0 命中" : "保留 0 命中";
+    configSummaryBar.textContent =
+      `当前配置：${EXPORT_MODE_LABELS[selectedMode] || selectedMode} · ` +
+      `${SPLIT_MODE_LABELS[selectedSplitMode] || selectedSplitMode} · ` +
+      `类别：${targetDesc}（${omitDesc}）`;
+  }
 
   // Mode radio group
   const modeGroupTitle = document.createElement("strong");
@@ -169,6 +317,7 @@ export function mount(container, ctx = {}) {
       item.input.checked = item.input.value === selectedMode;
       item.label.dataset.selected = String(item.input.checked);
     }
+    renderConfigSummary();
   }
 
   const preannCard = makeRadioCard({
@@ -177,7 +326,7 @@ export function mount(container, ctx = {}) {
     checked: true,
     title: "CVAT 预标注包（默认）",
     description:
-      "纳入未被人工删除且至少命中 1 个所选目标的保留帧；生成 incomplete_review.csv 列出未判完及 FILTERED_ONLY 明细，供 CVAT 人工精修。",
+      "纳入规则：未被人工排除且至少命中 1 个所选目标的保留帧；自动生成 incomplete_review.csv 列出覆盖不足与滤框未决明细，供 CVAT 精修。",
     onChange(val) {
       selectedMode = val;
       syncModeCards();
@@ -189,7 +338,7 @@ export function mount(container, ctx = {}) {
     checked: false,
     title: "模型全覆盖严格包",
     description:
-      "仅纳入全部所选目标 × 计划视图零 UNJUDGED、零 FILTERED_ONLY、无缺失视图且至少命中 1 类的保留帧。仅保证模型覆盖完整性，用于训练前仍需人工复核或 CVAT 精修。",
+      "纳入规则：仅纳入所选目标 × 计划视图全部完成、零未判定、零滤框未决且至少命中 1 类的保留帧。仅保证模型覆盖完整，训练前仍需人工复核。",
     onChange(val) {
       selectedMode = val;
       syncModeCards();
@@ -214,6 +363,7 @@ export function mount(container, ctx = {}) {
       item.input.checked = item.input.value === selectedSplitMode;
       item.label.dataset.selected = String(item.input.checked);
     }
+    renderConfigSummary();
   }
 
   const noneSplitCard = makeRadioCard({
@@ -255,6 +405,7 @@ export function mount(container, ctx = {}) {
   omitCheckbox.checked = true;
   omitCheckbox.addEventListener("change", () => {
     omitZeroHit = omitCheckbox.checked;
+    renderConfigSummary();
   });
   const omitSpan = document.createElement("span");
   omitSpan.textContent = "忽略 0 命中目标（默认开启，class_map.json 仍完整保留被忽略目标）";
@@ -269,6 +420,7 @@ export function mount(container, ctx = {}) {
   subsetCheckbox.addEventListener("change", () => {
     useTargetSubset = subsetCheckbox.checked;
     targetSubsetBox.hidden = !useTargetSubset;
+    renderConfigSummary();
     updateExportButtonState();
   });
   const subsetSpan = document.createElement("span");
@@ -295,46 +447,77 @@ export function mount(container, ctx = {}) {
   const actionNote = document.createElement("span");
   actionNote.className = "muted-note";
   actionNote.textContent =
-    "导出期间持有实体帧保护锁（阻止并发删除任务），在暂存目录完成全量自检后原子发布。";
+    "导出期间持有实体帧保护锁，完成全量自检后原子发布。";
   actionRow.appendChild(exportBtn);
   actionRow.appendChild(actionNote);
   formBlock.appendChild(actionRow);
 
-  // --- Section 2: Active / Selected Export Result ---
+  // --- Section 2: Active / Selected Export Result (ZIP + Coverage + Follow-ups First) ---
   const resultBlock = document.createElement("div");
   resultBlock.className = "fl-block";
   resultBlock.hidden = true;
   workspaceBody.appendChild(resultBlock);
 
+  const resultStatusStrip = document.createElement("div");
+  resultStatusStrip.className = "fl-export-status-strip";
+  resultBlock.appendChild(resultStatusStrip);
+
   const resultHead = document.createElement("div");
   resultHead.className = "fl-section-head";
   resultHead.style.marginBottom = "0";
   const resultTitle = document.createElement("h3");
-  resultTitle.textContent = "导出结果与产物路径";
+  resultTitle.textContent = "导出快照";
   const resultBadges = document.createElement("div");
   resultBadges.className = "fl-action-row";
   resultHead.appendChild(resultTitle);
   resultHead.appendChild(resultBadges);
-  resultBlock.appendChild(resultHead);
+  resultStatusStrip.appendChild(resultHead);
+
+  const resultClarifyLine = document.createElement("p");
+  resultClarifyLine.className = "muted-note";
+  resultClarifyLine.style.fontSize = "0.84rem";
+  resultStatusStrip.appendChild(resultClarifyLine);
+
+  const primaryActionsRow = document.createElement("div");
+  primaryActionsRow.className = "fl-export-primary-actions";
+  resultStatusStrip.appendChild(primaryActionsRow);
 
   const resultStats = document.createElement("div");
   resultStats.className = "fl-funnel-grid";
   resultBlock.appendChild(resultStats);
 
+  const artifactsCompactGrid = document.createElement("div");
+  artifactsCompactGrid.className = "fl-export-artifact-list";
+  resultBlock.appendChild(artifactsCompactGrid);
+
+  const fullPathsDisclosure = document.createElement("details");
+  fullPathsDisclosure.className = "fl-disclosure";
+  const fullPathsSummary = document.createElement("summary");
+  fullPathsSummary.textContent = "展开查看全部完整绝对路径";
+  fullPathsDisclosure.appendChild(fullPathsSummary);
+  const fullPathsBody = document.createElement("div");
+  fullPathsBody.className = "fl-disclosure-body";
   const artifactsList = document.createElement("dl");
   artifactsList.className = "system-details";
   artifactsList.style.marginTop = "0";
-  resultBlock.appendChild(artifactsList);
+  fullPathsBody.appendChild(artifactsList);
+  fullPathsDisclosure.appendChild(fullPathsBody);
+  resultBlock.appendChild(fullPathsDisclosure);
 
-  const readmeTitle = document.createElement("strong");
-  readmeTitle.textContent = "导出摘要（README.txt）";
-  resultBlock.appendChild(readmeTitle);
-
+  const readmeDisclosure = document.createElement("details");
+  readmeDisclosure.className = "fl-disclosure";
+  const readmeSummary = document.createElement("summary");
+  readmeSummary.textContent = "导出摘要（README.txt）";
+  readmeDisclosure.appendChild(readmeSummary);
+  const readmeBody = document.createElement("div");
+  readmeBody.className = "fl-disclosure-body";
   const readmePre = document.createElement("pre");
   readmePre.className = "fl-raw-pre";
-  resultBlock.appendChild(readmePre);
+  readmeBody.appendChild(readmePre);
+  readmeDisclosure.appendChild(readmeBody);
+  resultBlock.appendChild(readmeDisclosure);
 
-  // --- Section 3: Export History ---
+  // --- Section 3: Export History (with Refresh History right next to History) ---
   const historyBlock = document.createElement("div");
   historyBlock.className = "fl-block";
   workspaceBody.appendChild(historyBlock);
@@ -342,13 +525,20 @@ export function mount(container, ctx = {}) {
   const historyHead = document.createElement("div");
   historyHead.className = "fl-section-head";
   historyHead.style.marginBottom = "0";
+  const historyTitleGroup = document.createElement("div");
+  historyTitleGroup.className = "fl-action-row";
   const historyTitle = document.createElement("h3");
   historyTitle.textContent = "历史导出记录";
   const historyCountNote = document.createElement("span");
   historyCountNote.className = "muted-note";
   historyCountNote.textContent = "0 条记录";
-  historyHead.appendChild(historyTitle);
-  historyHead.appendChild(historyCountNote);
+  historyTitleGroup.appendChild(historyTitle);
+  historyTitleGroup.appendChild(historyCountNote);
+  const refreshHistoryBtn = document.createElement("button");
+  refreshHistoryBtn.type = "button";
+  refreshHistoryBtn.textContent = "刷新导出历史";
+  historyHead.appendChild(historyTitleGroup);
+  historyHead.appendChild(refreshHistoryBtn);
   historyBlock.appendChild(historyHead);
 
   const historyScroll = document.createElement("div");
@@ -407,6 +597,7 @@ export function mount(container, ctx = {}) {
         selectedTargetIds.add(target.target_id);
       }
       renderTargetSubsetSelector();
+      renderConfigSummary();
       updateExportButtonState();
     });
 
@@ -416,6 +607,7 @@ export function mount(container, ctx = {}) {
     clearBtn.addEventListener("click", () => {
       selectedTargetIds.clear();
       renderTargetSubsetSelector();
+      renderConfigSummary();
       updateExportButtonState();
     });
 
@@ -452,6 +644,7 @@ export function mount(container, ctx = {}) {
           selectedTargetIds.delete(target.target_id);
         }
         info.textContent = `已选 ${selectedTargetIds.size} / ${frozenTargets.length} 个任务冻结目标`;
+        renderConfigSummary();
         updateExportButtonState();
       });
       const text = document.createElement("span");
@@ -471,8 +664,19 @@ export function mount(container, ctx = {}) {
     }
     resultBlock.hidden = false;
 
-    resultTitle.textContent = `导出快照 ${selectedExport.export_id}`;
+    const incompleteCount = Number(selectedExport.incomplete_frame_count ?? 0);
+    const durabilityUnconfirmed =
+      selectedExport.durability_confirmed === false || Boolean(selectedExport.durability_warning);
+    const cvatStatus = selectedExport.cvat_roundtrip || "UNVERIFIED";
+
+    resultTitle.textContent = `快照 ${selectedExport.export_id}`;
     resultBadges.replaceChildren();
+    resultBadges.appendChild(
+      makeBadge(
+        durabilityUnconfirmed ? "产物已发布（落盘同步待确认）" : "产物已发布",
+        durabilityUnconfirmed ? "warn" : "ok"
+      )
+    );
     resultBadges.appendChild(
       makeBadge(
         EXPORT_MODE_LABELS[selectedExport.mode] || selectedExport.mode,
@@ -481,19 +685,84 @@ export function mount(container, ctx = {}) {
     );
     resultBadges.appendChild(
       makeBadge(
-        SPLIT_MODE_LABELS[selectedExport.split_mode] || selectedExport.split_mode,
-        "default"
+        incompleteCount > 0 ? `覆盖不足 ${incompleteCount} 帧` : "覆盖完整",
+        incompleteCount > 0 ? "warn" : "ok"
       )
     );
     if (selectedExport.task_mode === "DETECTION") {
       resultBadges.appendChild(
         makeBadge(
-          `CVAT 往返: ${selectedExport.cvat_roundtrip || "UNVERIFIED"}`,
-          "warn"
+          cvatStatus === "VERIFIED"
+            ? "CVAT 往返：已实机验收"
+            : `CVAT 往返：未实机验收 (${cvatStatus})`,
+          cvatStatus === "VERIFIED" ? "ok" : "default"
         )
       );
     } else {
       resultBadges.appendChild(makeBadge("纯分类导出", "default"));
+    }
+
+    const clarifyParts = [
+      `发布状态：快照已写入并自检通过（${SPLIT_MODE_LABELS[selectedExport.split_mode] || selectedExport.split_mode}）。`,
+      incompleteCount > 0
+        ? `覆盖风险：含 ${incompleteCount} 帧未判完或滤框未决，请核查 incomplete_review.csv。`
+        : "覆盖风险：本次导出帧全部达到目标与视图全覆盖。",
+    ];
+    if (selectedExport.task_mode === "DETECTION") {
+      clarifyParts.push(
+        cvatStatus === "VERIFIED"
+          ? "往返验收：已在目标 CVAT 实例完成导入再导出验证。"
+          : "往返验收：当前仅代表本地静态打包自检通过，目标 CVAT 实例实机导入往返标记为 UNVERIFIED。"
+      );
+    }
+    resultClarifyLine.textContent = clarifyParts.join(" ");
+
+    const art = selectedExport.artifacts || {};
+    primaryActionsRow.replaceChildren();
+    if (art.cvat_yolo_ultralytics_zip) {
+      const zipBtn = document.createElement("button");
+      zipBtn.type = "button";
+      zipBtn.className = "btn-primary";
+      zipBtn.dataset.copyPath = String(art.cvat_yolo_ultralytics_zip);
+      zipBtn.textContent = `复制 CVAT ZIP 路径（${shortPathName(art.cvat_yolo_ultralytics_zip)}）`;
+      zipBtn.addEventListener("click", () =>
+        copyPathText(art.cvat_yolo_ultralytics_zip, "CVAT ZIP ", showToast)
+      );
+      primaryActionsRow.appendChild(zipBtn);
+    }
+    if (selectedExport.export_dir) {
+      const dirBtn = document.createElement("button");
+      dirBtn.type = "button";
+      if (!art.cvat_yolo_ultralytics_zip) {
+        dirBtn.className = "btn-primary";
+      }
+      dirBtn.dataset.copyPath = String(selectedExport.export_dir);
+      dirBtn.textContent = "复制导出目录路径";
+      dirBtn.addEventListener("click", () =>
+        copyPathText(selectedExport.export_dir, "导出目录", showToast)
+      );
+      primaryActionsRow.appendChild(dirBtn);
+    }
+    if (incompleteCount > 0) {
+      if (art.incomplete_review_csv) {
+        const incBtn = document.createElement("button");
+        incBtn.type = "button";
+        incBtn.dataset.copyPath = String(art.incomplete_review_csv);
+        incBtn.textContent = "复制复核清单 (incomplete_review.csv)";
+        incBtn.addEventListener("click", () =>
+          copyPathText(art.incomplete_review_csv, "复核清单 ", showToast)
+        );
+        primaryActionsRow.appendChild(incBtn);
+      }
+      if (typeof ctx.openReviewTab === "function") {
+        const goReviewBtn = document.createElement("button");
+        goReviewBtn.type = "button";
+        goReviewBtn.textContent = `前往复核覆盖不足帧 (${incompleteCount})`;
+        goReviewBtn.addEventListener("click", () => {
+          ctx.openReviewTab({ coverage: "INCOMPLETE" });
+        });
+        primaryActionsRow.appendChild(goReviewBtn);
+      }
     }
 
     resultStats.replaceChildren();
@@ -506,18 +775,18 @@ export function mount(container, ctx = {}) {
     );
     resultStats.appendChild(
       makeStatCard(
-        "覆盖不完整帧数",
-        selectedExport.incomplete_frame_count ?? 0,
+        "覆盖不足帧数",
+        incompleteCount,
         selectedExport.mode === "CVAT_PREANNOTATION"
           ? "明细见 incomplete_review.csv"
-          : "严格包已排除所有不完整帧"
+          : "严格包已排除所有覆盖不足帧"
       )
     );
     resultStats.appendChild(
       makeStatCard(
-        "人工删除排除",
+        "人工排除帧数",
         selectedExport.deleted_frame_count ?? 0,
-        "复核删帧均未纳入本次快照"
+        "复核排除帧均未纳入本次快照"
       )
     );
     const classSub =
@@ -528,23 +797,51 @@ export function mount(container, ctx = {}) {
       makeStatCard("导出类别数", selectedExport.exported_target_count ?? 0, classSub)
     );
 
-    const art = selectedExport.artifacts || {};
-    const artifactRows = [
+    const artifactSpecs = [
       ["导出根目录", selectedExport.export_dir],
-      ["CVAT YOLO ZIP（一键导入）", art.cvat_yolo_ultralytics_zip],
-      ["COCO 1.0 标注（annotations_coco.json）", art.annotations_coco_json],
+      ["CVAT 一键导入 ZIP", art.cvat_yolo_ultralytics_zip],
+      ["COCO 1.0 标注", art.annotations_coco_json],
       ["COCO train 子集", art.annotations_coco_train_json],
       ["COCO val 子集", art.annotations_coco_val_json],
-      ["YOLO 目录（yolo/）", art.yolo_dir],
-      ["未覆盖复核清单（incomplete_review.csv）", art.incomplete_review_csv],
-      ["多标签文件（labels.csv）", art.labels_csv],
-      ["溯源文件（sources.csv）", art.sources_csv],
-      ["类别映射表（class_map.json）", art.class_map_json],
-      ["原图目录（images/）", art.images_dir],
+      ["YOLO 目录", art.yolo_dir],
+      ["覆盖不足复核清单", art.incomplete_review_csv],
+      ["多标签总表", art.labels_csv],
+      ["原视频溯源表", art.sources_csv],
+      ["类别映射表", art.class_map_json],
+      ["导出原图目录", art.images_dir],
     ].filter(([, value]) => Boolean(value));
 
+    artifactsCompactGrid.replaceChildren();
+    for (const [roleLabel, pathValue] of artifactSpecs) {
+      const row = document.createElement("div");
+      row.className = "fl-export-artifact-row";
+      const info = document.createElement("div");
+      info.className = "fl-export-artifact-info";
+      const nameEl = document.createElement("span");
+      nameEl.className = "fl-export-artifact-name";
+      nameEl.textContent = shortPathName(pathValue);
+      nameEl.title = String(pathValue);
+      const roleEl = document.createElement("span");
+      roleEl.className = "fl-export-artifact-role";
+      roleEl.textContent = roleLabel;
+      info.appendChild(nameEl);
+      info.appendChild(roleEl);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.dataset.copyPath = String(pathValue);
+      copyBtn.textContent = "复制路径";
+      copyBtn.setAttribute("aria-label", `复制 ${shortPathName(pathValue)} 完整路径`);
+      copyBtn.addEventListener("click", () =>
+        copyPathText(pathValue, `${shortPathName(pathValue)} `, showToast)
+      );
+      row.appendChild(info);
+      row.appendChild(copyBtn);
+      artifactsCompactGrid.appendChild(row);
+    }
+
     artifactsList.replaceChildren();
-    for (const [labelText, pathValue] of artifactRows) {
+    for (const [labelText, pathValue] of artifactSpecs) {
       const cell = document.createElement("div");
       const dt = document.createElement("dt");
       dt.textContent = labelText;
@@ -599,11 +896,17 @@ export function mount(container, ctx = {}) {
       tr.appendChild(countTd);
 
       const dirTd = document.createElement("td");
-      dirTd.style.overflowWrap = "anywhere";
-      dirTd.textContent = item.export_dir || "—";
+      const dirSpan = document.createElement("span");
+      dirSpan.style.fontFamily = "ui-monospace, SFMono-Regular, Menlo, monospace";
+      dirSpan.style.fontSize = "0.82rem";
+      dirSpan.textContent = shortPathName(item.export_dir);
+      dirSpan.title = item.export_dir || "";
+      dirTd.appendChild(dirSpan);
       tr.appendChild(dirTd);
 
       const opTd = document.createElement("td");
+      const opGroup = document.createElement("div");
+      opGroup.className = "fl-action-row";
       const viewBtn = document.createElement("button");
       viewBtn.type = "button";
       viewBtn.textContent =
@@ -612,7 +915,18 @@ export function mount(container, ctx = {}) {
         renderSelectedExport(item);
         renderHistoryTable();
       });
-      opTd.appendChild(viewBtn);
+      opGroup.appendChild(viewBtn);
+      if (item.export_dir) {
+        const cpBtn = document.createElement("button");
+        cpBtn.type = "button";
+        cpBtn.dataset.copyPath = String(item.export_dir);
+        cpBtn.textContent = "复制路径";
+        cpBtn.addEventListener("click", () =>
+          copyPathText(item.export_dir, "导出目录", showToast)
+        );
+        opGroup.appendChild(cpBtn);
+      }
+      opTd.appendChild(opGroup);
       tr.appendChild(opTd);
 
       historyTbody.appendChild(tr);
@@ -633,7 +947,8 @@ export function mount(container, ctx = {}) {
     const targetCount =
       currentTaskSummary?.snapshot?.targets?.length ?? currentMonitor?.target_count ?? "—";
     taskSummaryLine.textContent =
-      `当前任务：${taskName}（${currentTaskId}）· 模式 ${mode} · 保留帧 ${retained} · 冻结目标 ${targetCount}`;
+      `当前任务：${taskName} · 模式 ${mode} · 保留帧 ${retained} · 冻结目标 ${targetCount}`;
+    renderConfigSummary();
   }
 
   function resetTargetSubsetState() {

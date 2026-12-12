@@ -1270,22 +1270,30 @@ def test_issue17_settings_rejects_blank_numeric_inputs_while_allowing_explicit_z
           .filter((i) => i.type === "number")
           .every((i) => i.required === true);
 
-        // 1. Blank minDiskInput -> blocked, error toast naming field, focused.
+        // 1. Blank minDiskInput -> blocked, inline error naming field, aria-invalid, focused.
         minDisk.value = "   ";
         paramsForm.dispatchEvent({ type: "submit" });
         await flushMicrotasks();
         const focusedMinDisk = doc.activeElement === minDisk && minDisk.focusCount >= 1;
         const putCountAfterBlankDisk = putPayloads.length;
-        const diskToast = toasts[toasts.length - 1];
+        const diskErrId = minDisk.getAttribute("aria-describedby");
+        const diskInlineErr = {
+          invalid: minDisk.getAttribute("aria-invalid"),
+          msg: diskErrId ? container.querySelector(`#${diskErrId}`)?.textContent || "" : "",
+        };
 
-        // 2. Restore minDisk, blank fullTileCovInput -> blocked, error toast naming field, focused.
+        // 2. Restore minDisk, blank fullTileCovInput -> blocked, inline error naming field.
         minDisk.value = "10";
         fullTile.value = "";
         paramsForm.dispatchEvent({ type: "submit" });
         await flushMicrotasks();
         const focusedFullTile = doc.activeElement === fullTile && fullTile.focusCount >= 1;
         const putCountAfterBlankTile = putPayloads.length;
-        const tileToast = toasts[toasts.length - 1];
+        const tileErrId = fullTile.getAttribute("aria-describedby");
+        const tileInlineErr = {
+          invalid: fullTile.getAttribute("aria-invalid"),
+          msg: tileErrId ? container.querySelector(`#${tileErrId}`)?.textContent || "" : "",
+        };
 
         // 3. Restore fullTile, blank interval -> blocked.
         fullTile.value = "0.95";
@@ -1307,10 +1315,10 @@ def test_issue17_settings_rejects_blank_numeric_inputs_while_allowing_explicit_z
           allNumbersRequired,
           focusedMinDisk,
           putCountAfterBlankDisk,
-          diskToast,
+          diskInlineErr,
           focusedFullTile,
           putCountAfterBlankTile,
-          tileToast,
+          tileInlineErr,
           putCountAfterBlankInterval,
           putPayloads,
         }));
@@ -1320,12 +1328,12 @@ def test_issue17_settings_rejects_blank_numeric_inputs_while_allowing_explicit_z
     assert result["allNumbersRequired"] is True
     assert result["focusedMinDisk"] is True
     assert result["putCountAfterBlankDisk"] == 0
-    assert result["diskToast"]["type"] == "error"
-    assert "磁盘告警阈值" in result["diskToast"]["msg"]
+    assert result["diskInlineErr"]["invalid"] == "true"
+    assert "磁盘告警阈值" in result["diskInlineErr"]["msg"]
     assert result["focusedFullTile"] is True
     assert result["putCountAfterBlankTile"] == 0
-    assert result["tileToast"]["type"] == "error"
-    assert "满切片伪框阈值" in result["tileToast"]["msg"]
+    assert result["tileInlineErr"]["invalid"] == "true"
+    assert "满切片伪框阈值" in result["tileInlineErr"]["msg"]
     assert result["putCountAfterBlankInterval"] == 0
     assert len(result["putPayloads"]) == 1
     saved = result["putPayloads"][0]
