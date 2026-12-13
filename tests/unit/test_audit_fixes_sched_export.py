@@ -1716,6 +1716,7 @@ async def test_item15_playground_default_secret_store_parity(tmp_path: Path) -> 
                 ),
                 encoding="utf-8",
             )
+            secrets_path.chmod(0o600)
             r_ok = await service.run_inference(
                 session_id=sess["session_id"],
                 endpoint_ids=["ep_port"],

@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from html import escape
@@ -436,6 +437,8 @@ def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
             parser_profile=profile,
             coord_space=coord_space,
         )
+    if coord_space not in ("normalized", "pixels"):
+        raise ValueError(f"不支持的坐标空间: {coord_space}")
     target_list = json.dumps(targets, ensure_ascii=False)
     if profile == "json_cls":
         return (
@@ -444,6 +447,8 @@ def make_prompt(profile: str, targets: list[str], coord_space: str) -> str:
             "using the exact target names with no omissions or extra keys."
         )
     if profile == "wevisone_token":
+        if coord_space == "pixels":
+            raise ValueError("wevisone_token 仅支持归一化坐标 (normalized)，不支持 pixels 坐标空间")
         desc = ". ".join(targets)
         if desc:
             desc += "."
@@ -488,9 +493,12 @@ def _parse_token_coord(raw: str) -> float:
     return value
 
 
-def _parse_response_standalone(
+def _parse_response_standalone_with_answered(
     content: str, profile: str, targets: list[str]
-) -> list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool]:
+) -> tuple[
+    list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool],
+    frozenset[str] | None,
+]:
     if not isinstance(content, str):
         raise ValueError("response content must be a string")
     stripped = content.strip()
@@ -498,10 +506,12 @@ def _parse_response_standalone(
         if not stripped:
             raise ValueError("empty token response")
         if stripped == "None":
-            return []
+            return [], None
         records: list[tuple[str, tuple[object, object, object, object], float | None]] = []
         if stripped.startswith("<ref>"):
             expected_set = {str(name).strip() for name in targets if str(name).strip()}
+            positive_targets: set[str] = set()
+            absent_targets: set[str] = set()
             position = 0
             length = len(stripped)
             while position < length:
@@ -523,7 +533,16 @@ def _parse_response_standalone(
                 if body.lower() == "none":
                     if expected_set and target_name not in expected_set:
                         raise ValueError(f"unknown target in none box: {target_name!r}")
+                    if target_name in positive_targets:
+                        raise ValueError(
+                            f"contradictory ref/box answer for target: {target_name!r}"
+                        )
+                    absent_targets.add(target_name)
                 else:
+                    if target_name in absent_targets:
+                        raise ValueError(
+                            f"contradictory ref/box answer for target: {target_name!r}"
+                        )
                     bpos = 0
                     blen = len(body)
                     while bpos < blen:
@@ -548,6 +567,7 @@ def _parse_response_standalone(
                                 bpos += 1
                             if bpos >= blen:
                                 raise ValueError("trailing comma in ref/box quads")
+                    positive_targets.add(target_name)
                 position = match.end()
                 while position < length and stripped[position].isspace():
                     position += 1
@@ -557,7 +577,7 @@ def _parse_response_standalone(
                         position += 1
                     if position >= length:
                         raise ValueError("trailing comma in ref/box records")
-            return records
+            return records, frozenset(positive_targets | absent_targets)
         if not stripped.startswith("<|object_ref_start|>"):
             raise ValueError("unrecognized token syntax")
         position = 0
@@ -583,7 +603,7 @@ def _parse_response_standalone(
                 position += 1
         if not records:
             raise ValueError("empty token response")
-        return records
+        return records, None
 
     if profile not in ("json_bbox", "json_cls"):
         raise ValueError(f"unsupported profile: {profile!r}")
@@ -601,7 +621,7 @@ def _parse_response_standalone(
             or not all(type(value) is bool for value in result.values())
         ):
             raise ValueError("classification requires one boolean per target")
-        return {name: result[name] for name in expected_ordered}
+        return {name: result[name] for name in expected_ordered}, None
 
     if not isinstance(result, list):
         raise ValueError("bounding box response must be a list")
@@ -636,20 +656,40 @@ def _parse_response_standalone(
                 raise ValueError("confidence must be a finite number")
             confidence = parsed_confidence
         records.append((target.strip(), (bbox[0], bbox[1], bbox[2], bbox[3]), confidence))
-    return records
+    return records, None
+
+
+def _parse_response_standalone(
+    content: str, profile: str, targets: list[str]
+) -> list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool]:
+    parsed, _answered = _parse_response_standalone_with_answered(content, profile, targets)
+    return parsed
+
+
+def _parse_response_with_answered(
+    content: str, profile: str, targets: list[str]
+) -> tuple[
+    list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool],
+    frozenset[str] | None,
+]:
+    if _PROD_GET_PARSER is not None:
+        parser = _PROD_GET_PARSER(profile)
+        parsed = parser.parse(content, targets)
+        if parsed.mode == "CLASSIFICATION":
+            return dict(parsed.classifications or {}), None
+        return (
+            [(det.target_name, det.bbox, det.confidence) for det in parsed.detections],
+            parsed.answered_targets,
+        )
+    return _parse_response_standalone_with_answered(content, profile, targets)
 
 
 def parse_response(
     content: str, profile: str, targets: list[str]
 ) -> list[tuple[str, tuple[object, object, object, object], float | None]] | dict[str, bool]:
     """Parse model content using production parsers when importable, else standalone parity."""
-    if _PROD_GET_PARSER is not None:
-        parser = _PROD_GET_PARSER(profile)
-        parsed = parser.parse(content, targets)
-        if parsed.mode == "CLASSIFICATION":
-            return dict(parsed.classifications or {})
-        return [(det.target_name, det.bbox, det.confidence) for det in parsed.detections]
-    return _parse_response_standalone(content, profile, targets)
+    parsed, _answered = _parse_response_with_answered(content, profile, targets)
+    return parsed
 
 
 def parse_content(content: str, profile: str, targets: list[str]) -> list | dict:
@@ -758,7 +798,13 @@ def judgment(status: str, reason: str | None = None) -> dict:
     return {"status": status, "reason": reason}
 
 
-def detection_judgments(detections: list[dict], targets: list[str], exhaustive: bool) -> dict:
+def detection_judgments(
+    detections: list[dict],
+    targets: list[str],
+    exhaustive: bool,
+    *,
+    answered_targets: AbstractSet[str] | None = None,
+) -> dict:
     unknown_target = any(box["filtered_reason"] == "UNKNOWN_TARGET" for box in detections)
     result = {}
     for target in targets:
@@ -771,6 +817,8 @@ def detection_judgments(detections: list[dict], targets: list[str], exhaustive: 
             result[target] = judgment("UNJUDGED", "FILTERED_ONLY:" + ",".join(sorted(reasons)))
         elif unknown_target:
             result[target] = judgment("UNJUDGED", "UNKNOWN_TARGET")
+        elif answered_targets is not None and target not in answered_targets:
+            result[target] = judgment("UNJUDGED", "OMITTED_TARGET")
         elif exhaustive:
             result[target] = judgment("NEGATIVE")
         else:
@@ -862,7 +910,9 @@ def probe_batch(
         if attempt["error"] is not None:
             continue
         try:
-            parsed = parse_response(content, args.profile, targets)
+            parsed, answered_targets = _parse_response_with_answered(
+                content, args.profile, targets
+            )
         except (TypeError, ValueError, RecursionError):
             attempt["error"] = "PARSE_ERROR"
             continue
@@ -888,7 +938,9 @@ def probe_batch(
                 )
                 for target, bbox, confidence in parsed
             ]
-            judgments = detection_judgments(detections, targets, exhaustive)
+            judgments = detection_judgments(
+                detections, targets, exhaustive, answered_targets=answered_targets
+            )
         return {
             "error": None,
             "attempts": attempts,
@@ -1335,6 +1387,8 @@ def validate_settings(args: argparse.Namespace, parser: argparse.ArgumentParser)
         parser.error("choose positional images or --manifest")
     if args.api_key_env and args.base_url is None:
         parser.error("--api-key-env requires --base-url")
+    if args.profile == "wevisone_token" and args.coord_space == "pixels":
+        parser.error("wevisone_token 仅支持归一化坐标 (normalized)，不支持 pixels 坐标空间")
 
 
 def main(argv: list[str] | None = None) -> int:

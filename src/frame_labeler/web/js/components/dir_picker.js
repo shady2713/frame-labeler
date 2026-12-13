@@ -110,6 +110,11 @@ function ensureDirPickerStyles() {
     "  font-variant-numeric: tabular-nums;",
     "  flex-shrink: 0;",
     "}",
+    ".fl-dir-picker-error {",
+    "  display: grid;",
+    "  gap: 0.5rem;",
+    "  justify-items: start;",
+    "}",
   ].join("\n");
   document.head.appendChild(style);
 }
@@ -143,6 +148,8 @@ export function createDirPicker(options = {}) {
   const fetchFn = options.apiFetch ?? defaultApiFetch;
   const onSelectionChange =
     typeof options.onSelectionChange === "function" ? options.onSelectionChange : null;
+  const onReload =
+    typeof options.onReload === "function" ? options.onReload : null;
 
   const selectedDirs = new Set();
   const selectedFiles = new Set();
@@ -595,10 +602,20 @@ export function createDirPicker(options = {}) {
   function renderTree() {
     body.replaceChildren();
     if (loadError) {
+      const errWrap = document.createElement("div");
+      errWrap.className = "fl-dir-picker-error";
       const notice = document.createElement("p");
       notice.className = "notice";
       notice.textContent = loadError;
-      body.appendChild(notice);
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.textContent = "重试读取目录";
+      retryBtn.addEventListener("click", () => {
+        reload();
+      });
+      errWrap.appendChild(notice);
+      errWrap.appendChild(retryBtn);
+      body.appendChild(errWrap);
       return;
     }
     if (!rootItems.length) {
@@ -642,9 +659,6 @@ export function createDirPicker(options = {}) {
   async function reload() {
     const seq = ++reloadSeq;
     loadError = "";
-    nodeCache.clear();
-    parentMap.clear();
-    expanded.clear();
     loadingDirs.clear();
 
     body.replaceChildren();
@@ -656,25 +670,29 @@ export function createDirPicker(options = {}) {
     try {
       const data = await fetchFn("/api/fs/browse");
       if (destroyed || seq !== reloadSeq) {
-        return;
+        return false;
       }
+      nodeCache.clear();
+      parentMap.clear();
+      expanded.clear();
+      loadingDirs.clear();
       rootItems = Array.isArray(data.roots) ? data.roots : [];
       const pruned = pruneSelectionsOutsideValidRoots();
       renderTree();
       if (pruned) {
         emitSelection();
       }
+      if (onReload) {
+        onReload(rootItems);
+      }
+      return true;
     } catch (error) {
       if (destroyed || seq !== reloadSeq) {
-        return;
+        return false;
       }
-      rootItems = [];
-      loadError = error.message || "无法读取允许的视频根目录";
-      const pruned = pruneSelectionsOutsideValidRoots();
+      loadError = error?.message || "无法读取允许的视频根目录";
       renderTree();
-      if (pruned) {
-        emitSelection();
-      }
+      return false;
     }
   }
 

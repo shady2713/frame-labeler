@@ -34,6 +34,8 @@ const TASKS_SCOPED_CSS = `
   display: grid;
   gap: 12px;
   min-width: 0;
+  max-height: calc(100vh - 88px);
+  overflow-y: auto;
 }
 
 .fl-tasks-summary-list {
@@ -160,7 +162,8 @@ const TASKS_SCOPED_CSS = `
 
   .fl-tasks-aside {
     position: static;
-    order: -1;
+    max-height: none;
+    overflow-y: visible;
   }
 }
 `;
@@ -257,6 +260,34 @@ function createSelect(id, options, selectedValue) {
   return select;
 }
 
+function isElementInside(containerEl, node) {
+  if (!containerEl || !node) {
+    return false;
+  }
+  if (typeof containerEl.contains === "function") {
+    return containerEl.contains(node);
+  }
+  let cur = node;
+  while (cur) {
+    if (cur === containerEl) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function isFocusDropped() {
+  const active = document.activeElement;
+  if (!active || active === document.body || active.tagName === "BODY") {
+    return true;
+  }
+  if (active.isConnected === false) {
+    return true;
+  }
+  return false;
+}
+
 function formatIsoTime(iso) {
   if (!iso) {
     return "—";
@@ -341,6 +372,8 @@ export function mount(container, ctx = {}) {
   let submittingTask = false;
   let runningSampleTest = false;
   let sampleTestSeq = 0;
+  let sampleConfigGen = 0;
+  let sampleResultStale = false;
   let lastSampleData = null;
   let selectedSampleIdx = 0;
   const busyTaskRowIds = new Set();
@@ -438,8 +471,15 @@ export function mount(container, ctx = {}) {
     apiFetch,
     onSelectionChange(paths) {
       selectedVideoPaths = paths;
+      bumpSampleConfigGen();
       scheduleEstimate();
       updateActionState();
+    },
+    onReload() {
+      bumpSampleConfigGen();
+      if (selectedVideoPaths.length > 0 && selectedTargetIds.size > 0) {
+        scheduleEstimate();
+      }
     },
   });
   videoBlock.appendChild(dirPicker.element);
@@ -566,9 +606,9 @@ export function mount(container, ctx = {}) {
     "normalized"
   );
   const minBoxPxInput = createNumberInput("tk-min-box-px", { min: 0, max: 4096, step: 1, value: 8 });
-  const maxBoxCovInput = createNumberInput("tk-max-box-cov", { min: 0.01, max: 1, step: 0.01, value: 0.95 });
+  const maxBoxCovInput = createNumberInput("tk-max-box-cov", { min: 0, max: 1, step: "any", value: 0.95 });
   const fullTileCovInput = createNumberInput("tk-full-tile-cov", { min: 0, max: 1, step: 0.01, value: 0.95 });
-  const nmsIouInput = createNumberInput("tk-nms-iou", { min: 0.01, max: 1, step: 0.01, value: 0.5 });
+  const nmsIouInput = createNumberInput("tk-nms-iou", { min: 0, max: 1, step: "any", value: 0.5 });
   const maxRetriesInput = createNumberInput("tk-max-retries", { min: 0, max: 10, step: 1, value: 2 });
   const cooldownInput = createNumberInput("tk-cooldown-sec", { min: 1, max: 3600, step: 1, value: 60 });
 
@@ -780,6 +820,14 @@ export function mount(container, ctx = {}) {
   sampleSummaryEl.style.marginBottom = "0.75rem";
   sampleCard.appendChild(sampleSummaryEl);
 
+  const sampleStaleNotice = document.createElement("p");
+  sampleStaleNotice.className = "notice";
+  sampleStaleNotice.style.marginBottom = "0.75rem";
+  sampleStaleNotice.textContent =
+    "配置或素材已变更，当前展示的小样试测结果已过期，请重新执行小样试测后再作为依据。";
+  sampleStaleNotice.hidden = true;
+  sampleCard.appendChild(sampleStaleNotice);
+
   const sampleFrameStrip = document.createElement("div");
   sampleFrameStrip.className = "fl-sample-strip";
   sampleFrameStrip.style.marginBottom = "0.9rem";
@@ -862,14 +910,100 @@ export function mount(container, ctx = {}) {
     };
   }
 
+  function syncSampleStaleBanner() {
+    sampleStaleNotice.hidden = !(lastSampleData && sampleResultStale);
+    sampleCard.dataset.stale = String(Boolean(lastSampleData && sampleResultStale));
+  }
+
+  function bumpSampleConfigGen() {
+    sampleConfigGen += 1;
+    if (lastSampleData) {
+      sampleResultStale = true;
+      syncSampleStaleBanner();
+    }
+  }
+
+  function parseBatchSize() {
+    const raw = String(batchSizeInput.value ?? "").trim();
+    if (raw === "") {
+      return { ok: false, message: "单批目标数不能为空，请输入 1–200 之间的整数。" };
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1 || num > 200) {
+      return { ok: false, message: "单批目标数必须是 1–200 之间的整数（不支持小数）。" };
+    }
+    return { ok: true, value: num };
+  }
+
+  function parseExclusiveUnitRange(inputEl, label) {
+    const raw = String(inputEl.value ?? "").trim();
+    if (raw === "") {
+      return { ok: false, message: `${label} 不能为空，允许范围 > 0 且 <= 1。` };
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0 || num > 1) {
+      return { ok: false, message: `${label} 必须大于 0 且不超过 1。` };
+    }
+    return { ok: true, value: num };
+  }
+
+  function syncParamInvalidAttributes() {
+    const batchCheck = parseBatchSize();
+    if (!batchCheck.ok) {
+      batchSizeInput.setAttribute("aria-invalid", "true");
+    } else {
+      batchSizeInput.removeAttribute("aria-invalid");
+    }
+    const maxCovCheck = parseExclusiveUnitRange(maxBoxCovInput, "整图满框阈值");
+    if (!maxCovCheck.ok) {
+      maxBoxCovInput.setAttribute("aria-invalid", "true");
+    } else {
+      maxBoxCovInput.removeAttribute("aria-invalid");
+    }
+    const nmsCheck = parseExclusiveUnitRange(nmsIouInput, "跨块 NMS IoU");
+    if (!nmsCheck.ok) {
+      nmsIouInput.setAttribute("aria-invalid", "true");
+    } else {
+      nmsIouInput.removeAttribute("aria-invalid");
+    }
+    return { batchCheck, maxCovCheck, nmsCheck };
+  }
+
+  function validateTaskParameters({ focusOnError = false } = {}) {
+    const { batchCheck, maxCovCheck, nmsCheck } = syncParamInvalidAttributes();
+    const checks = [
+      [batchCheck, batchSizeInput],
+      [maxCovCheck, maxBoxCovInput],
+      [nmsCheck, nmsIouInput],
+    ];
+    for (const [check, inputEl] of checks) {
+      if (!check.ok) {
+        if (focusOnError) {
+          paramDisclosure.open = true;
+          inputEl?.focus?.();
+        }
+        return { ok: false, message: check.message, inputEl };
+      }
+    }
+    return {
+      ok: true,
+      values: {
+        batchSize: batchCheck.value,
+        maxBoxCoverage: maxCovCheck.value,
+        nmsIou: nmsCheck.value,
+      },
+    };
+  }
+
   function updateAdvancedParamsSummary() {
+    const { batchCheck } = syncParamInvalidAttributes();
     const defs = getDefaultParamValues(settingsCache);
     let nonDefaultCount = 0;
     const numDiff = (inputEl, defVal) => Math.abs(Number(inputEl.value) - Number(defVal)) > 1e-6;
     if (numDiff(intervalInput, defs.interval)) nonDefaultCount += 1;
     if (tileModeSelect.value !== defs.tile_mode) nonDefaultCount += 1;
     if (numDiff(tileOverlapInput, defs.tile_overlap)) nonDefaultCount += 1;
-    if (numDiff(batchSizeInput, defs.batch_size)) nonDefaultCount += 1;
+    if (!batchCheck.ok || batchCheck.value !== defs.batch_size) nonDefaultCount += 1;
     if (coordSpaceSelect.value !== defs.coord_space) nonDefaultCount += 1;
     if (numDiff(minBoxPxInput, defs.min_box_px)) nonDefaultCount += 1;
     if (numDiff(maxBoxCovInput, defs.max_box_coverage)) nonDefaultCount += 1;
@@ -884,10 +1018,10 @@ export function mount(container, ctx = {}) {
 
     const effInterval = intervalInput.value || "2";
     const effTile = tileModeSelect.value || "FULL";
-    const effBatch = batchSizeInput.value || "8";
+    const effBatch = batchCheck.ok ? `${batchCheck.value} 目标/批` : "批大小无效";
     const effCoord = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
     paramSummaryMeta.textContent =
-      `抽帧 ${effInterval}s · ${effTile} · ${effBatch} 目标/批 · ${effCoord} · ` +
+      `抽帧 ${effInterval}s · ${effTile} · ${effBatch} · ${effCoord} · ` +
       (nonDefaultCount > 0 ? `${nonDefaultCount} 项非默认` : "全部默认");
   }
 
@@ -1026,9 +1160,48 @@ export function mount(container, ctx = {}) {
     estBtn.disabled = !(hasVideos && hasTargets);
   }
 
+  function captureTargetSelectorFocus() {
+    const active = document.activeElement;
+    if (!isElementInside(targetGroupsHost, active)) {
+      return null;
+    }
+    const kind = active.dataset?.focusKind ?? active.getAttribute?.("data-focus-kind") ?? "";
+    const groupName = active.dataset?.groupName ?? active.getAttribute?.("data-group-name") ?? "";
+    const targetId = active.dataset?.targetId ?? active.getAttribute?.("data-target-id") ?? "";
+    if (!kind) {
+      return null;
+    }
+    return { kind, groupName, targetId };
+  }
+
+  function restoreTargetSelectorFocus(spec) {
+    if (!spec) {
+      return;
+    }
+    const nodes = [
+      ...targetGroupsHost.querySelectorAll("input"),
+      ...targetGroupsHost.querySelectorAll("button"),
+    ];
+    const getKind = (el) => el.dataset?.focusKind ?? el.getAttribute?.("data-focus-kind") ?? "";
+    const getGroup = (el) => el.dataset?.groupName ?? el.getAttribute?.("data-group-name") ?? "";
+    const getTarget = (el) => el.dataset?.targetId ?? el.getAttribute?.("data-target-id") ?? "";
+    const match = nodes.find((el) => {
+      if (getKind(el) !== spec.kind) {
+        return false;
+      }
+      if (spec.kind === "target-check") {
+        return getTarget(el) === spec.targetId;
+      }
+      return getGroup(el) === spec.groupName;
+    });
+    match?.focus?.();
+  }
+
   function renderTargetsSelector() {
+    const focusSpec = captureTargetSelectorFocus();
     targetGroupsHost.replaceChildren();
-    const batchSize = Math.max(1, Number(batchSizeInput.value || 8));
+    const batchCheck = parseBatchSize();
+    const batchSize = batchCheck.ok ? batchCheck.value : null;
     const query = targetSearchText.trim().toLowerCase();
 
     const activeTargets = targetsList.filter((t) => !t.archived);
@@ -1041,6 +1214,7 @@ export function mount(container, ctx = {}) {
       }
     }
     if (prunedSelection) {
+      bumpSampleConfigGen();
       scheduleEstimate();
     }
     const groupMap = new Map();
@@ -1058,12 +1232,15 @@ export function mount(container, ctx = {}) {
       const selInGroup = items.filter((t) => selectedTargetIds.has(t.target_id)).length;
       if (selInGroup > 0) {
         selectedGroupCount += 1;
-        totalBatches += Math.ceil(selInGroup / batchSize);
+        if (batchSize !== null) {
+          totalBatches += Math.ceil(selInGroup / batchSize);
+        }
       }
     }
+    const batchDisplay = batchSize !== null ? String(totalBatches) : "—";
     targetSummary.textContent =
       `已选 ${selectedTargetIds.size} / ${activeTargets.length} 个目标` +
-      `（${selectedGroupCount} 个分组，预计 ${totalBatches} 批/视图）`;
+      `（${selectedGroupCount} 个分组，预计 ${batchDisplay} 批/视图）`;
 
     if (!activeTargets.length) {
       const empty = document.createElement("p");
@@ -1102,6 +1279,10 @@ export function mount(container, ctx = {}) {
       left.style.color = "inherit";
       const grpCheck = document.createElement("input");
       grpCheck.type = "checkbox";
+      grpCheck.dataset.focusKind = "group-check";
+      grpCheck.dataset.groupName = groupName;
+      grpCheck.setAttribute("data-focus-kind", "group-check");
+      grpCheck.setAttribute("data-group-name", groupName);
       grpCheck.checked = selectedInGroup === members.length && members.length > 0;
       grpCheck.indeterminate = selectedInGroup > 0 && selectedInGroup < members.length;
       grpCheck.addEventListener("change", () => {
@@ -1112,6 +1293,7 @@ export function mount(container, ctx = {}) {
             selectedTargetIds.delete(member.target_id);
           }
         }
+        bumpSampleConfigGen();
         renderTargetsSelector();
         scheduleEstimate();
         updateActionState();
@@ -1121,8 +1303,11 @@ export function mount(container, ctx = {}) {
       grpTitle.textContent = groupName;
       const grpMeta = document.createElement("span");
       grpMeta.className = "muted-note";
-      const batchesForGroup = selectedInGroup > 0 ? Math.ceil(selectedInGroup / batchSize) : 0;
-      grpMeta.textContent = `（已选 ${selectedInGroup}/${members.length}，${batchesForGroup} 批）`;
+      const groupBatchDisplay =
+        batchSize === null
+          ? "—"
+          : String(selectedInGroup > 0 ? Math.ceil(selectedInGroup / batchSize) : 0);
+      grpMeta.textContent = `（已选 ${selectedInGroup}/${members.length}，${groupBatchDisplay} 批）`;
       left.appendChild(grpCheck);
       left.appendChild(grpTitle);
       left.appendChild(grpMeta);
@@ -1131,6 +1316,10 @@ export function mount(container, ctx = {}) {
       const isExpanded = expandedGroups.has(groupName) || Boolean(query);
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
+      toggleBtn.dataset.focusKind = "group-toggle";
+      toggleBtn.dataset.groupName = groupName;
+      toggleBtn.setAttribute("data-focus-kind", "group-toggle");
+      toggleBtn.setAttribute("data-group-name", groupName);
       toggleBtn.style.padding = "0.2rem 0.55rem";
       toggleBtn.style.fontSize = "0.8rem";
       toggleBtn.textContent = isExpanded ? "收起" : "展开";
@@ -1155,6 +1344,10 @@ export function mount(container, ctx = {}) {
           itemLabel.title = member.description || member.name;
           const cb = document.createElement("input");
           cb.type = "checkbox";
+          cb.dataset.focusKind = "target-check";
+          cb.dataset.targetId = String(member.target_id);
+          cb.setAttribute("data-focus-kind", "target-check");
+          cb.setAttribute("data-target-id", String(member.target_id));
           cb.checked = selectedTargetIds.has(member.target_id);
           cb.addEventListener("change", () => {
             if (cb.checked) {
@@ -1162,6 +1355,7 @@ export function mount(container, ctx = {}) {
             } else {
               selectedTargetIds.delete(member.target_id);
             }
+            bumpSampleConfigGen();
             renderTargetsSelector();
             scheduleEstimate();
             updateActionState();
@@ -1184,15 +1378,22 @@ export function mount(container, ctx = {}) {
       noMatch.textContent = "没有匹配筛选条件的目标对象。";
       targetGroupsHost.appendChild(noMatch);
     }
+
+    restoreTargetSelectorFocus(focusSpec);
   }
 
   function renderEndpointsSelector() {
     epGrid.replaceChildren();
     const usable = endpointsList.filter((ep) => ep.enabled && !ep.archived);
+    let prunedEndpoints = false;
     for (const id of [...selectedEndpointIds]) {
       if (!usable.some((ep) => ep.endpoint_id === id)) {
         selectedEndpointIds.delete(id);
+        prunedEndpoints = true;
       }
+    }
+    if (prunedEndpoints) {
+      bumpSampleConfigGen();
     }
     if (!usable.length) {
       const empty = document.createElement("p");
@@ -1219,6 +1420,7 @@ export function mount(container, ctx = {}) {
           selectedEndpointIds.delete(ep.endpoint_id);
         }
         card.dataset.selected = String(cb.checked);
+        bumpSampleConfigGen();
         updateActionState();
       });
       card.appendChild(cb);
@@ -1248,7 +1450,7 @@ export function mount(container, ctx = {}) {
     updateActionState();
   }
 
-  function buildTaskPayloadBase() {
+  function buildTaskPayloadBase(validatedValues = null) {
     const baseBlank = settingsCache?.blank_filter || {};
     const baseDedup = settingsCache?.dedup || {};
     const maxHamming = Math.max(
@@ -1258,6 +1460,21 @@ export function mount(container, ctx = {}) {
         Math.round(Number(dedupHammingInput.value === "" ? 6 : dedupHammingInput.value))
       )
     );
+    const batchCheck = validatedValues?.batchSize ?? parseBatchSize().value ?? 8;
+    const maxBoxCoverage =
+      validatedValues?.maxBoxCoverage ??
+      Number(
+        maxBoxCovInput.value === ""
+          ? (settingsCache?.inference_defaults?.max_box_coverage ?? 0.95)
+          : maxBoxCovInput.value
+      );
+    const nmsIou =
+      validatedValues?.nmsIou ??
+      Number(
+        nmsIouInput.value === ""
+          ? (settingsCache?.inference_defaults?.nms_iou ?? 0.5)
+          : nmsIouInput.value
+      );
     return {
       video_paths: [...selectedVideoPaths],
       target_ids: [...selectedTargetIds],
@@ -1265,7 +1482,7 @@ export function mount(container, ctx = {}) {
       frame_interval_sec: Number(intervalInput.value || 2),
       tile_mode: tileModeSelect.value,
       tile_overlap: Number(tileOverlapInput.value === "" ? 0.15 : tileOverlapInput.value),
-      batch_size: Math.max(1, Math.round(Number(batchSizeInput.value || 8))),
+      batch_size: batchCheck,
       allow_mixed_endpoints: Boolean(allowMixedCheckbox.checked),
       coord_space: coordSpaceSelect.value,
       blank_filter: {
@@ -1285,21 +1502,13 @@ export function mount(container, ctx = {}) {
             ? (settingsCache?.inference_defaults?.min_box_px ?? 8)
             : minBoxPxInput.value
         ),
-        max_box_coverage: Number(
-          maxBoxCovInput.value === ""
-            ? (settingsCache?.inference_defaults?.max_box_coverage ?? 0.95)
-            : maxBoxCovInput.value
-        ),
+        max_box_coverage: maxBoxCoverage,
         full_tile_coverage: Number(
           fullTileCovInput.value === ""
             ? (settingsCache?.inference_defaults?.full_tile_coverage ?? 0.95)
             : fullTileCovInput.value
         ),
-        nms_iou: Number(
-          nmsIouInput.value === ""
-            ? (settingsCache?.inference_defaults?.nms_iou ?? 0.5)
-            : nmsIouInput.value
-        ),
+        nms_iou: nmsIou,
       },
       max_retries: Math.max(
         0,
@@ -1316,12 +1525,16 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function resetEstimateDisplay() {
+  function markEstimateStale(message = "参数或素材已变更，等待重新估算...") {
     estVideoVal.textContent = "—";
     estFrameVal.textContent = "—";
     estPlanVal.textContent = "—";
     estTotalVal.textContent = "—";
-    estHint.textContent = "请先勾选服务器视频和至少 1 个目标对象。";
+    estHint.textContent = message;
+  }
+
+  function resetEstimateDisplay() {
+    markEstimateStale("请先勾选服务器视频和至少 1 个目标对象。");
   }
 
   async function runEstimate() {
@@ -1331,8 +1544,15 @@ export function mount(container, ctx = {}) {
       resetEstimateDisplay();
       return;
     }
+    const batchCheck = parseBatchSize();
+    if (!batchCheck.ok) {
+      batchSizeInput.setAttribute("aria-invalid", "true");
+      markEstimateStale(batchCheck.message);
+      return;
+    }
+    batchSizeInput.removeAttribute("aria-invalid");
 
-    estHint.textContent = "正在探测视频时长并按分组计算批次...";
+    markEstimateStale("正在探测视频时长并按分组计算批次...");
     try {
       const data = await apiFetch("/api/tasks/estimate", {
         method: "POST",
@@ -1342,7 +1562,7 @@ export function mount(container, ctx = {}) {
           target_ids: [...selectedTargetIds],
           frame_interval_sec: Number(intervalInput.value || 2),
           tile_mode: tileModeSelect.value,
-          batch_size: Math.max(1, Math.round(Number(batchSizeInput.value || 8))),
+          batch_size: batchCheck.value,
         }),
       });
       if (destroyed || reqId !== estimateSeq) {
@@ -1363,11 +1583,7 @@ export function mount(container, ctx = {}) {
       if (destroyed || reqId !== estimateSeq) {
         return;
       }
-      estVideoVal.textContent = "—";
-      estFrameVal.textContent = "—";
-      estPlanVal.textContent = "—";
-      estTotalVal.textContent = "—";
-      estHint.textContent = `估算失败: ${error.message}`;
+      markEstimateStale(`估算失败: ${error.message}`);
     }
   }
 
@@ -1378,6 +1594,13 @@ export function mount(container, ctx = {}) {
       resetEstimateDisplay();
       return;
     }
+    const batchCheck = parseBatchSize();
+    if (!batchCheck.ok) {
+      batchSizeInput.setAttribute("aria-invalid", "true");
+      markEstimateStale(batchCheck.message);
+      return;
+    }
+    markEstimateStale("参数或素材已变更，等待重新估算...");
     estimateTimer = window.setTimeout(() => {
       estimateTimer = null;
       runEstimate();
@@ -1385,15 +1608,25 @@ export function mount(container, ctx = {}) {
   }
 
   function renderSampleResults() {
+    const activeInStrip = isElementInside(sampleFrameStrip, document.activeElement);
+    const prevSampleIdxFocus = activeInStrip
+      ? (document.activeElement.dataset?.sampleIdx ??
+          document.activeElement.getAttribute?.("data-sample-idx") ??
+          null)
+      : null;
+
     sampleFrameStrip.replaceChildren();
     sampleDetailHost.replaceChildren();
 
     if (!lastSampleData) {
+      sampleResultStale = false;
+      syncSampleStaleBanner();
       sampleCard.hidden = true;
       return;
     }
 
     sampleCard.hidden = false;
+    syncSampleStaleBanner();
     const frames = Array.isArray(lastSampleData.frames) ? lastSampleData.frames : [];
     sampleSummaryEl.textContent =
       `已抽样 ${lastSampleData.extracted_count} 帧（保留 ${lastSampleData.retained_count} 帧 · ` +
@@ -1412,10 +1645,13 @@ export function mount(container, ctx = {}) {
       selectedSampleIdx = 0;
     }
 
+    let focusedStripBtn = null;
     frames.forEach((frame, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "fl-sample-btn";
+      btn.dataset.sampleIdx = String(idx);
+      btn.setAttribute("data-sample-idx", String(idx));
       if (idx === selectedSampleIdx) {
         btn.setAttribute("aria-current", "true");
       }
@@ -1429,9 +1665,21 @@ export function mount(container, ctx = {}) {
       btn.addEventListener("click", () => {
         selectedSampleIdx = idx;
         renderSampleResults();
+        const nextBtn = sampleFrameStrip
+          .querySelectorAll("button")
+          .find(
+            (b) => (b.dataset?.sampleIdx ?? b.getAttribute?.("data-sample-idx")) === String(idx)
+          );
+        nextBtn?.focus?.();
       });
+      if (prevSampleIdxFocus !== null && String(idx) === String(prevSampleIdxFocus)) {
+        focusedStripBtn = btn;
+      }
       sampleFrameStrip.appendChild(btn);
     });
+    if (focusedStripBtn) {
+      focusedStripBtn?.focus?.();
+    }
 
     const activeFrame = frames[selectedSampleIdx];
     const metaLine = document.createElement("p");
@@ -1576,9 +1824,16 @@ export function mount(container, ctx = {}) {
       return;
     }
     setFormNotice("");
-    const base = buildTaskPayloadBase();
+    const validation = validateTaskParameters({ focusOnError: true });
+    if (!validation.ok) {
+      setFormNotice(validation.message, "danger");
+      showToast(validation.message, "error");
+      return;
+    }
+    const base = buildTaskPayloadBase(validation.values);
     const sampleCount = Math.max(1, Math.min(10, Math.round(Number(sampleCountInput.value || 5))));
     const seq = ++sampleTestSeq;
+    const configGenAtStart = sampleConfigGen;
     runningSampleTest = true;
     sampleTestBtn.textContent = "正在执行小样试测...";
     updateActionState();
@@ -1604,6 +1859,16 @@ export function mount(container, ctx = {}) {
       if (destroyed || seq !== sampleTestSeq) {
         return;
       }
+      if (configGenAtStart !== sampleConfigGen) {
+        if (lastSampleData) {
+          sampleResultStale = true;
+          syncSampleStaleBanner();
+        }
+        setFormNotice("任务配置或素材在试测期间已变更，已忽略旧小样结果，请重新试测。", "warn");
+        showToast("配置已变更，已丢弃过期小样试测结果", "warning");
+        return;
+      }
+      sampleResultStale = false;
       lastSampleData = data;
       const sampleFrames = Array.isArray(data?.frames) ? data.frames : [];
       const firstRetainedIdx = sampleFrames.findIndex((f) => f.preprocess_status === "RETAINED");
@@ -1614,7 +1879,11 @@ export function mount(container, ctx = {}) {
       if (destroyed || seq !== sampleTestSeq) {
         return;
       }
+      if (configGenAtStart !== sampleConfigGen) {
+        return;
+      }
       lastSampleData = null;
+      sampleResultStale = false;
       renderSampleResults();
       setFormNotice(error.message || "小样试测失败", "danger");
       showToast(error.message || "小样试测失败", "error");
@@ -1624,6 +1893,10 @@ export function mount(container, ctx = {}) {
         sampleTestBtn.textContent = "小样试测（零写入正式库）";
         if (!destroyed) {
           updateActionState();
+          if (isFocusDropped()) {
+            const targetFocus = !sampleTestBtn.disabled ? sampleTestBtn : closeSampleBtn;
+            targetFocus?.focus?.();
+          }
         }
       }
     }
@@ -1634,15 +1907,24 @@ export function mount(container, ctx = {}) {
       return;
     }
     setFormNotice("");
+    const validation = validateTaskParameters({ focusOnError: true });
+    if (!validation.ok) {
+      setFormNotice(validation.message, "danger");
+      showToast(validation.message, "error");
+      return;
+    }
+    const triggerBtn = autoStart ? createAndStartBtn : createOnlyBtn;
     const taskName =
       nameInput.value.trim() || `批处理任务 ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
     const payload = {
       name: taskName,
-      ...buildTaskPayloadBase(),
+      auto_start: Boolean(autoStart),
+      ...buildTaskPayloadBase(validation.values),
     };
 
     submittingTask = true;
     updateActionState();
+    let navigatedWorkspace = false;
     try {
       const created = await apiFetch("/api/tasks", {
         method: "POST",
@@ -1656,20 +1938,19 @@ export function mount(container, ctx = {}) {
         showToast(created.warnings.join("；"), "warning");
       }
       if (autoStart) {
-        try {
-          await apiFetch(`/api/tasks/${encodeURIComponent(created.task_id)}/start`, {
-            method: "POST",
-          });
-          if (destroyed) {
-            return;
-          }
+        if (created.started === false || created.start_error) {
+          const rawStartErr = created.start_error;
+          const errMsg =
+            (rawStartErr && typeof rawStartErr === "object"
+              ? rawStartErr.message || rawStartErr.detail || rawStartErr.error_code
+              : rawStartErr) || "未能自动启动（可能存在运行中任务或处于停服保护）";
+          setFormNotice(`任务“${created.name}”已创建（待启动），但自动启动失败：${errMsg}`, "warn");
+          showToast(`任务已创建，但启动失败：${errMsg}`, "warning");
+        } else {
           showToast(`任务“${created.name}”已创建并启动`, "success");
           if (openWorkspace) {
+            navigatedWorkspace = true;
             openWorkspace(created.task_id);
-          }
-        } catch (startErr) {
-          if (!destroyed) {
-            showToast(`任务已创建，但启动失败：${startErr.message}`, "warning");
           }
         }
       } else {
@@ -1685,6 +1966,10 @@ export function mount(container, ctx = {}) {
       submittingTask = false;
       if (!destroyed) {
         updateActionState();
+        if (!navigatedWorkspace && isFocusDropped()) {
+          const targetFocus = !triggerBtn.disabled ? triggerBtn : nameInput;
+          targetFocus?.focus?.();
+        }
       }
     }
   }
@@ -1980,12 +2265,17 @@ export function mount(container, ctx = {}) {
   }
 
   reloadBtn.addEventListener("click", () => {
+    bumpSampleConfigGen();
+    if (selectedVideoPaths.length > 0 && selectedTargetIds.size > 0) {
+      scheduleEstimate();
+    }
     dirPicker.reload();
     refresh(false);
   });
   resetDefaultsBtn.addEventListener("click", () => {
     if (settingsCache) {
       applySettingsDefaults(settingsCache);
+      bumpSampleConfigGen();
       renderTargetsSelector();
       scheduleEstimate();
       showToast("已恢复为全局默认参数", "info");
@@ -2001,24 +2291,36 @@ export function mount(container, ctx = {}) {
         selectedTargetIds.add(t.target_id);
       }
     }
+    bumpSampleConfigGen();
     renderTargetsSelector();
     scheduleEstimate();
     updateActionState();
   });
   clearTargetsBtn.addEventListener("click", () => {
     selectedTargetIds.clear();
+    bumpSampleConfigGen();
     renderTargetsSelector();
     scheduleEstimate();
     updateActionState();
   });
-  allowMixedCheckbox.addEventListener("change", updateActionState);
+  allowMixedCheckbox.addEventListener("change", () => {
+    bumpSampleConfigGen();
+    updateActionState();
+  });
+  const onEstimateParamChanged = () => {
+    bumpSampleConfigGen();
+    updateAdvancedParamsSummary();
+    renderTargetsSelector();
+    scheduleEstimate();
+  };
   for (const el of [intervalInput, tileModeSelect, batchSizeInput]) {
-    el.addEventListener("change", () => {
-      updateAdvancedParamsSummary();
-      renderTargetsSelector();
-      scheduleEstimate();
-    });
+    el.addEventListener("input", onEstimateParamChanged);
+    el.addEventListener("change", onEstimateParamChanged);
   }
+  const onOtherParamChanged = () => {
+    bumpSampleConfigGen();
+    updateAdvancedParamsSummary();
+  };
   for (const el of [
     tileOverlapInput,
     coordSpaceSelect,
@@ -2033,15 +2335,18 @@ export function mount(container, ctx = {}) {
     dedupScopeSelect,
     dedupHammingInput,
   ]) {
-    el.addEventListener("change", updateAdvancedParamsSummary);
-    el.addEventListener("input", updateAdvancedParamsSummary);
+    el.addEventListener("change", onOtherParamChanged);
+    el.addEventListener("input", onOtherParamChanged);
   }
+  sampleCountInput.addEventListener("input", bumpSampleConfigGen);
+  sampleCountInput.addEventListener("change", bumpSampleConfigGen);
   estBtn.addEventListener("click", runEstimate);
   sampleTestBtn.addEventListener("click", runSampleTest);
   sampleShowFiltered.addEventListener("change", renderSampleResults);
   closeSampleBtn.addEventListener("click", () => {
     sampleTestSeq += 1;
     runningSampleTest = false;
+    sampleResultStale = false;
     sampleTestBtn.textContent = "小样试测（零写入正式库）";
     lastSampleData = null;
     renderSampleResults();

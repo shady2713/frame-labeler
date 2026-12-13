@@ -21,6 +21,8 @@ from frame_labeler.db.repositories import (
     get_setting,
     get_targets_by_ids,
     get_task_summary,
+    is_frame_plan_terminal_complete,
+    planned_batch_keys_from_snapshot,
     recompute_frame_aggregates,
 )
 from frame_labeler.scheduler.batching import plan_appended_targets
@@ -341,7 +343,7 @@ class TaskStateMachine:
         now = utc_now()
         with self.database.write_tx() as conn:
             row = conn.execute(
-                "SELECT status, run_epoch FROM tasks WHERE task_id = ?",
+                "SELECT status, run_epoch, snapshot_json FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if row is None or row["status"] != "RUNNING" or row["run_epoch"] != expected_run_epoch:
@@ -361,6 +363,42 @@ class TaskStateMachine:
             ).fetchone()[0]
             if remaining > 0:
                 return None
+
+            snapshot = json.loads(row["snapshot_json"]) if row["snapshot_json"] else {}
+            planned_keys = planned_batch_keys_from_snapshot(snapshot)
+            retained_frame_ids = [
+                int(frow["frame_id"])
+                for frow in conn.execute(
+                    """
+                    SELECT frame_id
+                    FROM frames
+                    WHERE task_id = ? AND preprocess_status = 'RETAINED'
+                    """,
+                    (task_id,),
+                ).fetchall()
+            ]
+            if retained_frame_ids:
+                active_rows = conn.execute(
+                    """
+                    SELECT fb.frame_id, fb.tile_index, fb.batch_index, fb.status
+                    FROM frame_batches fb
+                    JOIN frames f ON f.frame_id = fb.frame_id
+                    WHERE fb.task_id = ?
+                      AND fb.is_active = 1
+                      AND f.preprocess_status = 'RETAINED'
+                    """,
+                    (task_id,),
+                ).fetchall()
+                batches_by_frame: dict[int, list[tuple[int, int, str]]] = {
+                    fid: [] for fid in retained_frame_ids
+                }
+                for brow in active_rows:
+                    batches_by_frame[int(brow["frame_id"])].append(
+                        (int(brow["tile_index"]), int(brow["batch_index"]), str(brow["status"]))
+                    )
+                for fid in retained_frame_ids:
+                    if not is_frame_plan_terminal_complete(batches_by_frame[fid], planned_keys):
+                        return None
 
             failed_batches = conn.execute(
                 """
@@ -855,6 +893,77 @@ class TaskStateMachine:
         assert summary is not None
         return summary, rerun_count
 
+    def retry_failed_video(
+        self, task_id: str, video_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Reset an ERROR video to PENDING/EXTRACTING in quiescent state without frame dupes."""
+        clean_video_id = str(video_id or "").strip()
+        if not clean_video_id:
+            raise InvalidTaskConfigError("必须指定要重试的视频 ID")
+
+        now = utc_now()
+        with self.database.write_tx() as conn:
+            task = conn.execute(
+                "SELECT task_id, status FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if task is None:
+                raise TaskNotFoundError(f"任务不存在: {task_id}")
+            if task["status"] not in QUIESCENT_TASK_STATUSES:
+                raise TaskConflictError(
+                    f"任务当前状态为 {task['status']}，仅停稳态允许重试失败视频"
+                )
+
+            video = conn.execute(
+                "SELECT * FROM videos WHERE task_id = ? AND video_id = ?",
+                (task_id, clean_video_id),
+            ).fetchone()
+            if video is None:
+                raise TaskNotFoundError(f"视频不存在: {clean_video_id}")
+            if str(video["status"]) != "ERROR":
+                raise TaskConflictError(
+                    f"视频当前状态为 {video['status']}，仅 ERROR 状态允许单独重试"
+                )
+
+            next_video_status = (
+                "EXTRACTING"
+                if video["sha256"] is not None and video["duration_ms"] is not None
+                else "PENDING"
+            )
+            conn.execute(
+                """
+                UPDATE videos
+                SET status = ?,
+                    failed_frame_count = 0,
+                    error_message = NULL,
+                    updated_at = ?
+                WHERE task_id = ? AND video_id = ?
+                """,
+                (next_video_status, now, task_id, clean_video_id),
+            )
+
+            if task["status"] in ("COMPLETED", "COMPLETED_WITH_FAILURES"):
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'PAUSED',
+                        pause_reason = 'RETRY_VIDEO_PENDING',
+                        completed_at = NULL,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (now, task_id),
+                )
+
+            updated_video = conn.execute(
+                "SELECT * FROM videos WHERE task_id = ? AND video_id = ?",
+                (task_id, clean_video_id),
+            ).fetchone()
+            summary = get_task_summary(conn, task_id)
+
+        assert summary is not None and updated_video is not None
+        return summary, dict(updated_video)
+
     def cleanup_task_frames_dir(self, task_id: str) -> FrameCleanupResult:
         """Remove frames/<task_id> safely while reporting any residual path or I/O failure."""
         if not _safe_path_component(task_id):
@@ -866,59 +975,71 @@ class TaskStateMachine:
             )
 
         frames_root = self.config.frames_dir
-        if frames_root.is_symlink():
-            return FrameCleanupResult(
-                task_id=task_id,
-                cleanup_status="FAILED",
-                remaining_path=str(frames_root / task_id),
-                error="帧根目录为符号链接，拒绝执行清理",
-            )
-
         task_frames_dir = frames_root / task_id
-        if task_frames_dir.is_symlink():
-            return FrameCleanupResult(
-                task_id=task_id,
-                cleanup_status="FAILED",
-                remaining_path=str(task_frames_dir),
-                error="任务帧目录为符号链接，已跳过删除以保护外部目标",
-            )
-        if not task_frames_dir.exists():
-            return FrameCleanupResult(task_id=task_id, cleanup_status="CLEANED")
-
-        resolved_root = frames_root.resolve()
-        resolved_dir = task_frames_dir.resolve()
-        if (
-            os.path.commonpath([str(resolved_dir), str(resolved_root)]) != str(resolved_root)
-            or resolved_dir == resolved_root
-        ):
-            return FrameCleanupResult(
-                task_id=task_id,
-                cleanup_status="FAILED",
-                remaining_path=str(task_frames_dir),
-                error="任务帧目录超出允许边界，拒绝执行清理",
-            )
-
-        errors: list[str] = []
-
-        def _record_error(_func: Any, path: str, exc_info: Any) -> None:
-            exc = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else exc_info
-            errors.append(f"{path}: {exc}")
-
         try:
-            shutil.rmtree(task_frames_dir, onerror=_record_error)
-        except OSError as exc:
-            errors.append(f"{task_frames_dir}: {exc}")
+            if frames_root.is_symlink():
+                return FrameCleanupResult(
+                    task_id=task_id,
+                    cleanup_status="FAILED",
+                    remaining_path=str(task_frames_dir),
+                    error="帧根目录为符号链接，拒绝执行清理",
+                )
 
-        if task_frames_dir.exists() or errors:
-            err_msg = "; ".join(errors[:5]) if errors else "物理帧目录清理后仍有残留"
+            if task_frames_dir.is_symlink():
+                return FrameCleanupResult(
+                    task_id=task_id,
+                    cleanup_status="FAILED",
+                    remaining_path=str(task_frames_dir),
+                    error="任务帧目录为符号链接，已跳过删除以保护外部目标",
+                )
+            if not task_frames_dir.exists():
+                return FrameCleanupResult(task_id=task_id, cleanup_status="CLEANED")
+
+            resolved_root = frames_root.resolve()
+            resolved_dir = task_frames_dir.resolve()
+            if (
+                os.path.commonpath([str(resolved_dir), str(resolved_root)]) != str(resolved_root)
+                or resolved_dir == resolved_root
+            ):
+                return FrameCleanupResult(
+                    task_id=task_id,
+                    cleanup_status="FAILED",
+                    remaining_path=str(task_frames_dir),
+                    error="任务帧目录超出允许边界，拒绝执行清理",
+                )
+
+            errors: list[str] = []
+
+            def _record_error(_func: Any, path: str, exc_info: Any) -> None:
+                exc = (
+                    exc_info[1]
+                    if isinstance(exc_info, tuple) and len(exc_info) > 1
+                    else exc_info
+                )
+                errors.append(f"{path}: {exc}")
+
+            try:
+                shutil.rmtree(task_frames_dir, onerror=_record_error)
+            except OSError as exc:
+                errors.append(f"{task_frames_dir}: {exc}")
+
+            if task_frames_dir.exists() or errors:
+                err_msg = "; ".join(errors[:5]) if errors else "物理帧目录清理后仍有残留"
+                return FrameCleanupResult(
+                    task_id=task_id,
+                    cleanup_status="FAILED",
+                    remaining_path=str(task_frames_dir),
+                    error=err_msg,
+                )
+
+            return FrameCleanupResult(task_id=task_id, cleanup_status="CLEANED")
+        except OSError as exc:
             return FrameCleanupResult(
                 task_id=task_id,
                 cleanup_status="FAILED",
                 remaining_path=str(task_frames_dir),
-                error=err_msg,
+                error=f"{task_frames_dir}: {exc}",
             )
-
-        return FrameCleanupResult(task_id=task_id, cleanup_status="CLEANED")
 
     def delete_task(
         self,

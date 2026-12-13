@@ -64,9 +64,11 @@ def _parse_finite_coord(raw: str) -> float:
 def _parse_ref_box_records(
     stripped: str,
     expected_target_names: Sequence[str],
-) -> list[RawDetection]:
+) -> tuple[list[RawDetection], frozenset[str]]:
     expected_set = {str(name).strip() for name in expected_target_names if str(name).strip()}
     detections: list[RawDetection] = []
+    positive_targets: set[str] = set()
+    absent_targets: set[str] = set()
     position = 0
     length = len(stripped)
 
@@ -92,7 +94,16 @@ def _parse_ref_box_records(
         if body.lower() == "none":
             if expected_set and target_name not in expected_set:
                 raise ParserError(f"wevisone_token 空框记录包含未知目标: {target_name!r}")
+            if target_name in positive_targets:
+                raise ParserError(
+                    f"wevisone_token 目标同时包含坐标框与 none 矛盾回答: {target_name!r}"
+                )
+            absent_targets.add(target_name)
         else:
+            if target_name in absent_targets:
+                raise ParserError(
+                    f"wevisone_token 目标同时包含坐标框与 none 矛盾回答: {target_name!r}"
+                )
             bpos = 0
             blen = len(body)
             while bpos < blen:
@@ -121,6 +132,7 @@ def _parse_ref_box_records(
                         bpos += 1
                     if bpos >= blen:
                         raise ParserError("wevisone_token 坐标框列表尾部存在多余逗号")
+            positive_targets.add(target_name)
 
         position = match.end()
         while position < length and stripped[position].isspace():
@@ -132,7 +144,7 @@ def _parse_ref_box_records(
             if position >= length:
                 raise ParserError("wevisone_token 记录尾部存在多余逗号")
 
-    return detections
+    return detections, frozenset(positive_targets | absent_targets)
 
 
 def _parse_legacy_token_records(stripped: str) -> list[RawDetection]:
@@ -189,8 +201,9 @@ class WeVisOneTokenParser:
                 parser_version=self.version,
             )
 
+        answered_targets: frozenset[str] | None = None
         if stripped.startswith("<ref>"):
-            detections = _parse_ref_box_records(stripped, expected_target_names)
+            detections, answered_targets = _parse_ref_box_records(stripped, expected_target_names)
         elif stripped.startswith("<|object_ref_start|>"):
             detections = _parse_legacy_token_records(stripped)
         else:
@@ -200,4 +213,5 @@ class WeVisOneTokenParser:
             mode=self.mode,
             detections=tuple(detections),
             parser_version=self.version,
+            answered_targets=answered_targets,
         )

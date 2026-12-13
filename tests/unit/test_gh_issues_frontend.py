@@ -1279,7 +1279,13 @@ def test_issue17_settings_rejects_blank_numeric_inputs_while_allowing_explicit_z
         const diskErrId = minDisk.getAttribute("aria-describedby");
         const diskInlineErr = {
           invalid: minDisk.getAttribute("aria-invalid"),
-          msg: diskErrId ? container.querySelector(`#${diskErrId}`)?.textContent || "" : "",
+          msg: diskErrId
+            ? diskErrId
+                .split(/\\s+/)
+                .filter(Boolean)
+                .map((id) => container.querySelector(`#${id}`)?.textContent || "")
+                .join(" ")
+            : "",
         };
 
         // 2. Restore minDisk, blank fullTileCovInput -> blocked, inline error naming field.
@@ -1292,7 +1298,13 @@ def test_issue17_settings_rejects_blank_numeric_inputs_while_allowing_explicit_z
         const tileErrId = fullTile.getAttribute("aria-describedby");
         const tileInlineErr = {
           invalid: fullTile.getAttribute("aria-invalid"),
-          msg: tileErrId ? container.querySelector(`#${tileErrId}`)?.textContent || "" : "",
+          msg: tileErrId
+            ? tileErrId
+                .split(/\\s+/)
+                .filter(Boolean)
+                .map((id) => container.querySelector(`#${id}`)?.textContent || "")
+                .join(" ")
+            : "",
         };
 
         // 3. Restore fullTile, blank interval -> blocked.

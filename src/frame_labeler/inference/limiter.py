@@ -64,6 +64,16 @@ def _validate_endpoint_id(endpoint_id: Any) -> str:
     return endpoint_id
 
 
+def _validate_limit_version(version: Any) -> int | None:
+    if version is None:
+        return None
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError("version must be an integer >= 0")
+    if version < 0:
+        raise ValueError("version must be >= 0")
+    return version
+
+
 def compute_interactive_cap(max_concurrency: int) -> int:
     """Compute max concurrent non-main slots when MAIN_TASK is active.
 
@@ -115,6 +125,7 @@ class _EndpointState:
     endpoint_id: str
     max_concurrency: int = 1
     explicit_limit: bool = False
+    limit_version: int | None = None
     in_flight_total: int = 0
     in_flight_by_class: dict[TrafficClass, int] = field(
         default_factory=lambda: {cls: 0 for cls in _ALL_TRAFFIC_CLASSES}
@@ -400,14 +411,36 @@ class EndpointLimiterPool:
         if to_wake:
             self._wake_waiters(to_wake)
 
-    def set_limit(self, endpoint_id: str, max_concurrency: int) -> None:
-        """Authoritatively update an endpoint's max_concurrency and wake eligible waiters."""
+    def set_limit(
+        self,
+        endpoint_id: str,
+        max_concurrency: int,
+        *,
+        version: int | None = None,
+    ) -> None:
+        """Authoritatively update an endpoint's max_concurrency and wake eligible waiters.
+
+        When ``version`` is provided, stale updates with ``version < state.limit_version``
+        are ignored under ``self._lock`` so late cold-start initialization cannot clobber
+        a newer persisted endpoint limit.
+        """
         validated_eid = _validate_endpoint_id(endpoint_id)
         validated_limit = _validate_max_concurrency(max_concurrency)
+        validated_version = _validate_limit_version(version)
         with self._lock:
+            existing = self._endpoints.get(validated_eid)
+            if (
+                existing is not None
+                and validated_version is not None
+                and existing.limit_version is not None
+                and validated_version < existing.limit_version
+            ):
+                return
             state = self._get_or_create_state(
                 validated_eid, max_concurrency=validated_limit, authoritative=True
             )
+            if validated_version is not None:
+                state.limit_version = validated_version
             to_wake = [(state, w) for w in self._dispatch_waiters_locked(state)]
         if to_wake:
             self._wake_waiters(to_wake)

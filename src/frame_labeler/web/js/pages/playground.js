@@ -896,11 +896,20 @@ const SCOPED_CSS = `
 
 .pg-result-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--paper);
+  min-width: 0;
+}
+
+.pg-result-card > * {
+  min-width: 0;
+}
+
+.pg-viewer-host {
   min-width: 0;
 }
 
@@ -936,6 +945,7 @@ const SCOPED_CSS = `
 }
 
 .pg-metrics-bar > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -985,6 +995,10 @@ const SCOPED_CSS = `
     position: static;
   }
 
+  .pg-compare-summary-bar {
+    position: static;
+  }
+
   .pg-compare-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1011,6 +1025,7 @@ const SCOPED_CSS = `
 }
 
 .pg-table-scroll {
+  min-width: 0;
   overflow-x: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -1242,6 +1257,101 @@ function countValidDetections(frameResult) {
   ).length;
 }
 
+function isNodeInside(ancestor, node) {
+  if (!ancestor || !node) {
+    return false;
+  }
+  if (ancestor === node) {
+    return true;
+  }
+  if (typeof ancestor.contains === "function") {
+    try {
+      return ancestor.contains(node);
+    } catch {
+      // fall back to parentNode walk
+    }
+  }
+  let cur = node;
+  while (cur) {
+    if (cur === ancestor) {
+      return true;
+    }
+    cur = cur.parentNode || null;
+  }
+  return false;
+}
+
+export function summarizeFrameOutcome(
+  runMode,
+  epMode,
+  frameResult,
+  fallbackOk = true,
+  fallbackErrCode = null
+) {
+  const ok = frameResult ? Boolean(frameResult.ok) : Boolean(fallbackOk);
+  const errCode = frameResult ? frameResult.error_code : fallbackErrCode;
+  if (!ok) {
+    const code = errCode || "ERROR";
+    return {
+      ok: false,
+      markerTone: "error",
+      hudTone: "error",
+      badgeTone: "false",
+      shortText: `失败 (${code})`,
+      cardBadgeText: `失败 · ${code}`,
+      chipStatusText: `失败 (${code})`,
+      hudOutcomeText: `推理失败 (${code})`,
+    };
+  }
+  if (runMode === "FREE_PROMPT") {
+    const raw =
+      frameResult && frameResult.raw_text !== null && frameResult.raw_text !== undefined
+        ? String(frameResult.raw_text).trim()
+        : "";
+    const hasReply = raw.length > 0;
+    return {
+      ok: true,
+      markerTone: hasReply ? "hit" : "zero",
+      hudTone: hasReply ? "hit" : "idle",
+      badgeTone: hasReply ? "true" : "zero",
+      shortText: hasReply ? "已回复" : "空回复",
+      cardBadgeText: hasReply ? "成功 · 已回复" : "成功 · 空回复",
+      chipStatusText: hasReply ? "已回复" : "空回复",
+      hudOutcomeText: hasReply ? "已回复" : "空回复",
+    };
+  }
+  if (epMode === "CLASSIFICATION") {
+    const posCnt = Array.isArray(frameResult?.judgments)
+      ? frameResult.judgments.filter(
+          (j) => j.status === "PRESENT" || j.status === "POSITIVE"
+        ).length
+      : 0;
+    const hasHit = posCnt > 0;
+    return {
+      ok: true,
+      markerTone: hasHit ? "hit" : "zero",
+      hudTone: hasHit ? "hit" : "idle",
+      badgeTone: hasHit ? "true" : "zero",
+      shortText: hasHit ? `命中 ${posCnt} 类` : "零命中",
+      cardBadgeText: hasHit ? `成功 · 命中 ${posCnt} 类` : "成功 · 零命中",
+      chipStatusText: hasHit ? `命中 ${posCnt} 类` : "成功 · 零命中",
+      hudOutcomeText: hasHit ? `命中 ${posCnt} 类` : "零命中",
+    };
+  }
+  const validCnt = countValidDetections(frameResult);
+  const hasHit = validCnt > 0;
+  return {
+    ok: true,
+    markerTone: hasHit ? "hit" : "zero",
+    hudTone: hasHit ? "hit" : "idle",
+    badgeTone: hasHit ? "true" : "zero",
+    shortText: hasHit ? `命中 ${validCnt} 框` : "零命中",
+    cardBadgeText: hasHit ? `成功 · 命中 ${validCnt} 框` : "成功 · 零命中",
+    chipStatusText: hasHit ? `命中 ${validCnt} 框` : "成功 · 零命中",
+    hudOutcomeText: hasHit ? `命中 ${validCnt} 框` : "零命中",
+  };
+}
+
 export function mount(container, ctx = {}) {
   ensureStyles();
   const apiFetch = ctx.apiFetch ?? defaultApiFetch;
@@ -1276,8 +1386,10 @@ export function mount(container, ctx = {}) {
     running: false,
     savingTargets: false,
     pendingUnuploadedFile: false,
+    invalidUploadFile: false,
     videoExtractParamsDirty: false,
     lastRun: null,
+    lastRunError: null,
     errorMessage: "",
     uploadErrorMessage: "",
     infoMessage: "",
@@ -1534,12 +1646,14 @@ export function mount(container, ctx = {}) {
     el("option", { value: "GRID_3X3", textContent: "3x3 切片 (GRID_3X3)" }),
   ]);
   const tileOverlapInput = el("input", {
+    id: "pg-tile-overlap",
     className: "pg-input-sm",
     type: "number",
     min: "0",
     max: "0.4",
     step: "0.05",
     value: "0.15",
+    "aria-describedby": "pg-tile-overlap-hint",
   });
   const coordSpaceSelect = el(
     "select",
@@ -1557,6 +1671,7 @@ export function mount(container, ctx = {}) {
   });
   const showFilteredCheckbox = el("input", { type: "checkbox", checked: true });
   const paramErrorNote = el("p", {
+    id: "pg-param-error",
     className: "fl-field-error",
     role: "alert",
     hidden: true,
@@ -1575,7 +1690,7 @@ export function mount(container, ctx = {}) {
         tileModeSelect,
       ]),
       el("label", { className: "inline-field" }, [
-        el("span", { textContent: "重叠比例 (0–0.4)" }),
+        el("span", { id: "pg-tile-overlap-hint", textContent: "重叠比例 (0–0.4)" }),
         tileOverlapInput,
       ]),
       el("label", { className: "inline-field" }, [
@@ -1606,7 +1721,12 @@ export function mount(container, ctx = {}) {
     paramErrorNote.textContent = message || "";
     paramErrorNote.hidden = !message;
     if (message) {
+      tileOverlapInput.setAttribute("aria-invalid", "true");
+      tileOverlapInput.setAttribute("aria-describedby", "pg-tile-overlap-hint pg-param-error");
       detectParamsDisclosure.open = true;
+    } else {
+      tileOverlapInput.removeAttribute("aria-invalid");
+      tileOverlapInput.setAttribute("aria-describedby", "pg-tile-overlap-hint");
     }
   }
 
@@ -1676,9 +1796,16 @@ export function mount(container, ctx = {}) {
   let videoRafId = null;
   let isScrubbingVideo = false;
   let lastOverlayFrameName = null;
+  let explicitSeekFrameName = null;
   let renderedThumbSessionId = null;
   let destroyed = false;
   let metadataSeq = 0;
+  let mediaSeq = 0;
+  let runSeq = 0;
+  let userTouchedTileMode = false;
+  let userTouchedTileOverlap = false;
+  let lastIsNarrow =
+    typeof window !== "undefined" ? Number(window.innerWidth || 1440) <= 1180 : false;
 
   function stopVideoSyncLoop() {
     if (videoRafId !== null && typeof cancelAnimationFrame === "function") {
@@ -1771,8 +1898,7 @@ export function mount(container, ctx = {}) {
     if (!frames.length || durationSec <= 0) {
       return;
     }
-    const epResult = getActiveVideoEndpointResult();
-    const isCls = epResult?.mode === "CLASSIFICATION";
+    const epResult = state.lastRunError ? null : getActiveVideoEndpointResult();
     frames.forEach((frame, idx) => {
       const ptsMs = getFramePtsMs(frame, idx);
       const pct = Math.max(1, Math.min(99, (ptsMs / (durationSec * 1000)) * 100));
@@ -1782,20 +1908,15 @@ export function mount(container, ctx = {}) {
       let tone = "pending";
       let tipSuffix = "待推理";
       if (frameResult) {
-        if (!frameResult.ok) {
-          tone = "error";
-          tipSuffix = `失败 (${frameResult.error_code || "ERROR"})`;
-        } else if (isCls) {
-          const posCnt = (frameResult.judgments || []).filter(
-            (j) => j.status === "PRESENT" || j.status === "POSITIVE"
-          ).length;
-          tone = posCnt > 0 ? "hit" : "zero";
-          tipSuffix = posCnt > 0 ? `命中 ${posCnt} 类` : "零命中";
-        } else {
-          const validCnt = countValidDetections(frameResult);
-          tone = validCnt > 0 ? "hit" : "zero";
-          tipSuffix = validCnt > 0 ? `命中 ${validCnt} 框` : "零命中";
-        }
+        const outcome = summarizeFrameOutcome(
+          state.lastRun?.mode,
+          epResult?.mode,
+          frameResult,
+          epResult?.ok,
+          epResult?.error_code
+        );
+        tone = outcome.markerTone;
+        tipSuffix = outcome.shortText;
       }
       const marker = el("button", {
         type: "button",
@@ -1824,7 +1945,7 @@ export function mount(container, ctx = {}) {
     const strip = videoStageRefs.metaFooter;
     strip.replaceChildren();
     const run = state.lastRun;
-    if (!run || !Array.isArray(run.results) || !run.results.length) {
+    if (state.lastRunError || !run || !Array.isArray(run.results) || !run.results.length) {
       strip.hidden = true;
       return;
     }
@@ -1836,10 +1957,14 @@ export function mount(container, ctx = {}) {
       (epResult?.frames || []).find((f) => f.file_name === activeFrameName) ??
       (epResult?.frames || [])[0] ??
       null;
+    const isFrameOk = Boolean(frameResult ? frameResult.ok : epResult?.ok);
 
     // 1. Target Class Filter Chips for live isolation on the playing video
     const chipRow = el("div", { className: "pg-filter-chip-strip" });
-    const detections = Array.isArray(frameResult?.detections) ? frameResult.detections : [];
+    const detections =
+      isFrameOk && run.mode !== "FREE_PROMPT" && Array.isArray(frameResult?.detections)
+        ? frameResult.detections
+        : [];
     const activeDets = detections.filter((d) => {
       const isSuppressed = d.suppressed_by !== null && d.suppressed_by !== undefined;
       const isFiltered = d.filtered_reason !== null && d.filtered_reason !== undefined;
@@ -1860,6 +1985,10 @@ export function mount(container, ctx = {}) {
       };
       existing.count += 1;
       targetMap.set(key, existing);
+    }
+
+    if (state.filterTargetKey !== null && !targetMap.has(String(state.filterTargetKey))) {
+      state.filterTargetKey = null;
     }
 
     if (targetMap.size > 0) {
@@ -1899,14 +2028,18 @@ export function mount(container, ctx = {}) {
         chipRow.appendChild(chip);
       }
     } else {
+      const emptyMetaText = !isFrameOk
+        ? "当前节点在该采样帧推理失败，无可用检测框。"
+        : run.mode === "FREE_PROMPT"
+          ? "自由提示词模式 · 请在下方查看模型文本回复。"
+          : epResult?.mode === "CLASSIFICATION"
+            ? "当前节点为分类模式，可在下方查看逐目标判定结果。"
+            : "当前关键帧无可见检测框。";
       chipRow.appendChild(
         el("span", {
           className: "muted-note",
           style: "font-size: 12px",
-          textContent:
-            epResult?.mode === "CLASSIFICATION"
-              ? "当前节点为分类模式，可在下方查看逐目标判定结果。"
-              : "当前关键帧无可见检测框。",
+          textContent: emptyMetaText,
         })
       );
     }
@@ -1938,9 +2071,12 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function syncVideoOverlay({ fromPlaybackTick = false } = {}) {
+  function syncVideoOverlay({ fromPlaybackTick = false, isExplicitSeek = false } = {}) {
     if (!videoStageRefs) {
       return;
+    }
+    if (fromPlaybackTick) {
+      explicitSeekFrameName = null;
     }
     const { video, svgOverlay, canvasBox, hudLeft, hudDot, hudText, timeReadout, scrubber, markersHost } =
       videoStageRefs;
@@ -1952,8 +2088,18 @@ export function mount(container, ctx = {}) {
     }
 
     const frames = state.session?.frames || [];
-    const matched = findActiveVideoFrame(frames, currentSec * 1000);
+    const currentMs = currentSec * 1000;
+    const matched = findActiveVideoFrame(frames, currentMs);
     const activeFrame = matched?.frame ?? null;
+    const deltaMs = matched ? Math.abs(currentMs - matched.ptsMs) : Infinity;
+    const isWithinTolerance =
+      Boolean(matched) &&
+      (deltaMs <= 250 ||
+        (isExplicitSeek && activeFrame?.file_name === explicitSeekFrameName) ||
+        (explicitSeekFrameName !== null &&
+          activeFrame?.file_name === explicitSeekFrameName &&
+          Boolean(video?.paused)));
+
     const epResult = getActiveVideoEndpointResult();
     const frameResult =
       activeFrame && epResult
@@ -1968,7 +2114,16 @@ export function mount(container, ctx = {}) {
     }
 
     if (svgOverlay) {
-      if (state.showVideoBoxes && frameResult && frameResult.ok && frameW > 0 && frameH > 0) {
+      if (
+        state.showVideoBoxes &&
+        isWithinTolerance &&
+        !state.lastRunError &&
+        state.lastRun?.mode !== "FREE_PROMPT" &&
+        frameResult &&
+        frameResult.ok &&
+        frameW > 0 &&
+        frameH > 0
+      ) {
         renderBboxOverlayIntoSvg(svgOverlay, frameW, frameH, frameResult.detections || [], {
           showFiltered: state.showFiltered,
           onlyTargetId: state.filterTargetKey,
@@ -1985,30 +2140,40 @@ export function mount(container, ctx = {}) {
     } else if (!state.session) {
       hudLeft.dataset.tone = "idle";
       hudText.textContent = "本地视频预览 · 点击右侧“开始测试”自动抽帧并叠框";
+    } else if (state.lastRunError) {
+      hudLeft.dataset.tone = "error";
+      hudText.textContent = `本次试测失败：${state.lastRunError.message}`;
     } else if (!state.lastRun) {
       hudLeft.dataset.tone = "idle";
       hudText.textContent = matched
         ? `抽帧就绪 · 帧 #${matched.index + 1}/${frames.length} · ${(matched.ptsMs / 1000).toFixed(2)}s`
         : `已抽帧 ${frames.length} 帧 · 待运行测试`;
     } else if (frameResult) {
-      const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
-      const ptsSecText = matched ? `${(matched.ptsMs / 1000).toFixed(2)}s` : "—";
-      if (!frameResult.ok) {
-        hudLeft.dataset.tone = "error";
-        hudText.textContent = `${epName} · 帧 #${(matched?.index ?? 0) + 1} · 推理失败 (${frameResult.error_code || "ERROR"})`;
-      } else if (epResult?.mode === "CLASSIFICATION") {
-        const posCnt = (frameResult.judgments || []).filter(
-          (j) => j.status === "PRESENT" || j.status === "POSITIVE"
-        ).length;
-        hudLeft.dataset.tone = posCnt > 0 ? "hit" : "idle";
-        hudText.textContent = `${epName} · 帧 #${(matched?.index ?? 0) + 1} · ${ptsSecText} · ${posCnt > 0 ? `命中 ${posCnt} 类` : "零命中"}`;
+      if (!isWithinTolerance && matched) {
+        hudLeft.dataset.tone = "idle";
+        hudText.textContent =
+          `非采样时刻 · 最近采样帧 #${matched.index + 1} (${(matched.ptsMs / 1000).toFixed(2)}s)，已隐藏叠框`;
       } else {
-        const validCnt = countValidDetections(frameResult);
-        hudLeft.dataset.tone = validCnt > 0 ? "hit" : "idle";
+        const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
+        const ptsSecText = matched ? `${(matched.ptsMs / 1000).toFixed(2)}s` : "—";
+        const outcome = summarizeFrameOutcome(
+          state.lastRun?.mode,
+          epResult?.mode,
+          frameResult,
+          epResult?.ok,
+          epResult?.error_code
+        );
+        hudLeft.dataset.tone = outcome.hudTone;
+        const hiddenSuffix =
+          outcome.ok &&
+          state.lastRun?.mode !== "FREE_PROMPT" &&
+          epResult?.mode !== "CLASSIFICATION" &&
+          !state.showVideoBoxes
+            ? "（叠框已隐藏）"
+            : "";
         hudText.textContent =
           `${epName} · 帧 #${(matched?.index ?? 0) + 1}/${frames.length} · ${ptsSecText} · ` +
-          (validCnt > 0 ? `命中 ${validCnt} 框` : "零命中") +
-          (state.showVideoBoxes ? "" : "（叠框已隐藏）");
+          `${outcome.hudOutcomeText}${hiddenSuffix}`;
       }
     } else {
       hudLeft.dataset.tone = "idle";
@@ -2016,7 +2181,7 @@ export function mount(container, ctx = {}) {
     }
     void hudDot;
 
-    // Sync active marker ring & thumbnail highlight without tearing down video DOM
+    // Sync active marker ring, thumbnail highlight, and comparison cards without tearing down video DOM
     const matchedName = activeFrame?.file_name ?? null;
     for (const m of markersHost.querySelectorAll(".pg-timeline-marker")) {
       m.dataset.active = String(m.dataset.frameName === matchedName);
@@ -2026,9 +2191,7 @@ export function mount(container, ctx = {}) {
       state.selectedFrameName = matchedName;
       syncThumbSelectionInPlace();
       renderVideoMetaStrip();
-      if (!fromPlaybackTick) {
-        renderResults();
-      }
+      renderResults();
     }
   }
 
@@ -2041,6 +2204,7 @@ export function mount(container, ctx = {}) {
     const frame = frames[idx];
     state.selectedFrameName = frame.file_name;
     lastOverlayFrameName = frame.file_name;
+    explicitSeekFrameName = frame.file_name;
     syncThumbSelectionInPlace();
     if (videoStageRefs?.video) {
       const ptsSec = getFramePtsMs(frame, idx) / 1000;
@@ -2050,7 +2214,7 @@ export function mount(container, ctx = {}) {
         // ignore if metadata not yet loaded
       }
     }
-    syncVideoOverlay();
+    syncVideoOverlay({ isExplicitSeek: true });
     renderVideoMetaStrip();
     renderResults();
   }
@@ -2185,6 +2349,7 @@ export function mount(container, ctx = {}) {
 
     scrubber.addEventListener("input", () => {
       isScrubbingVideo = true;
+      explicitSeekFrameName = null;
       const dur = getEstimatedVideoDurationSec();
       if (dur > 0) {
         const targetSec = (Number(scrubber.value) / 1000) * dur;
@@ -2198,6 +2363,7 @@ export function mount(container, ctx = {}) {
     });
     scrubber.addEventListener("change", () => {
       isScrubbingVideo = false;
+      explicitSeekFrameName = null;
       syncVideoOverlay();
     });
 
@@ -2242,6 +2408,14 @@ export function mount(container, ctx = {}) {
     });
     video.addEventListener("timeupdate", () => syncVideoOverlay({ fromPlaybackTick: true }));
     video.addEventListener("seeked", () => syncVideoOverlay());
+    video.addEventListener("error", () => {
+      if (destroyed || state.localMediaUrl !== mediaUrl) {
+        return;
+      }
+      invalidateBrokenUploadFile(
+        "无法解码所选视频文件，请确认文件未损坏且为有效的 MP4/MOV/WebM 短视频。"
+      );
+    });
 
     const controlsBar = el("div", { className: "pg-video-controls" }, [
       playBtn,
@@ -2309,16 +2483,30 @@ export function mount(container, ctx = {}) {
     liveStageShell.replaceChildren();
 
     // Case A: Local image selected (instant preview before upload or when switching to a new file)
-    if (state.localMediaKind === "image" && state.localMediaUrl && (!state.session || state.pendingUnuploadedFile)) {
+    if (
+      !state.invalidUploadFile &&
+      state.localMediaKind === "image" &&
+      state.localMediaUrl &&
+      (!state.session || state.pendingUnuploadedFile)
+    ) {
       liveStageShell.hidden = false;
+      const capturedUrl = state.localMediaUrl;
       const hud = el("div", { className: "pg-stage-hud", dataset: { tone: "idle" } }, [
         el("span", { className: "pg-stage-hud-dot", "aria-hidden": "true" }),
         el("span", { textContent: "本地图片预览 · 点击右侧“开始测试”自动 EXIF 正立并推理" }),
       ]);
       const img = el("img", {
         className: "pg-local-img-el",
-        src: state.localMediaUrl,
+        src: capturedUrl,
         alt: getSelectedUploadFile()?.name || "本地预览图片",
+      });
+      img.addEventListener("error", () => {
+        if (destroyed || state.localMediaUrl !== capturedUrl) {
+          return;
+        }
+        invalidateBrokenUploadFile(
+          "无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片。"
+        );
       });
       liveStageShell.appendChild(el("div", { className: "pg-local-img-stage" }, [img, hud]));
       return;
@@ -2393,8 +2581,31 @@ export function mount(container, ctx = {}) {
     updateControlsState();
   }
 
+  function invalidateBrokenUploadFile(message) {
+    state.invalidUploadFile = true;
+    state.pendingUnuploadedFile = false;
+    state.videoExtractParamsDirty = false;
+    droppedFile = null;
+    try {
+      fileInput.value = "";
+    } catch {
+      // ignore if read-only in mock DOM
+    }
+    if (Array.isArray(fileInput.files)) {
+      fileInput.files = [];
+    }
+    setLocalPreviewFile(null);
+    setUploadError(
+      message || "无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片或短视频。"
+    );
+    syncVideoOptionsVisibility();
+    renderLiveStage();
+    updateControlsState();
+  }
+
   function updateControlsState() {
-    const hasMedia = Boolean(state.session || getSelectedUploadFile());
+    const pickedFile = getSelectedUploadFile();
+    const hasMedia = Boolean(state.session || (!state.invalidUploadFile && pickedFile));
     const customWords = parseCustomTargetWords(customTargetsTextarea.value);
     uploadBtn.disabled = state.uploading || state.running || state.clearing;
     uploadBtn.textContent = state.uploading ? "上传处理中..." : "上传素材";
@@ -2413,7 +2624,18 @@ export function mount(container, ctx = {}) {
       : state.running
         ? "并发测试运行中..."
         : "开始测试";
-    if (!hasMedia) {
+    if (state.clearing) {
+      runHintNote.textContent = "正在清理当前会话...";
+    } else if (state.uploading) {
+      runHintNote.textContent =
+        state.localMediaKind === "video"
+          ? "正在上传视频并抽取关键帧，请稍候..."
+          : "正在上传并预处理素材，请稍候...";
+    } else if (state.running) {
+      runHintNote.textContent = `并发测试运行中 · 正在等待 ${state.selectedEndpointIds.size} 个模型节点返回结果...`;
+    } else if (state.invalidUploadFile) {
+      runHintNote.textContent = "当前所选素材无效或解码失败，请重新选择完好的图片或短视频";
+    } else if (!hasMedia) {
       runHintNote.textContent = "请先在左侧选择图片或短视频素材";
     } else if (state.selectedEndpointIds.size === 0) {
       runHintNote.textContent = "请至少勾选 1 个已启用的模型节点";
@@ -2422,6 +2644,8 @@ export function mount(container, ctx = {}) {
         state.localMediaKind === "video"
           ? `点击后将自动抽帧并向 ${state.selectedEndpointIds.size} 个节点推理，结果同步叠框到视频`
           : `点击后将自动上传并向 ${state.selectedEndpointIds.size} 个节点并发推理`;
+    } else if (state.videoExtractParamsDirty) {
+      runHintNote.textContent = `抽帧参数已修改 · 点击后将按新参数重新抽帧并向 ${state.selectedEndpointIds.size} 个节点推理`;
     } else {
       runHintNote.textContent = `已就绪 · 将向 ${state.selectedEndpointIds.size} 个模型节点并发推理`;
     }
@@ -2765,6 +2989,12 @@ export function mount(container, ctx = {}) {
   }
 
   function renderResults() {
+    const activeEl = document.activeElement;
+    const focusKeyToRestore =
+      activeEl && isNodeInside(resultsSection, activeEl) && activeEl.dataset?.pgFocusKey
+        ? String(activeEl.dataset.pgFocusKey)
+        : null;
+
     compareGrid.replaceChildren();
     compareSummaryBar.replaceChildren();
 
@@ -2787,7 +3017,39 @@ export function mount(container, ctx = {}) {
       return;
     }
 
-    if (!state.lastRun || !Array.isArray(state.lastRun.results)) {
+    const hasRunError = Boolean(state.lastRunError);
+    const hasSameSessionRun = Boolean(
+      state.lastRun &&
+        Array.isArray(state.lastRun.results) &&
+        (!hasRunError ||
+          (state.session &&
+            (!state.lastRun._runMeta?.sessionId ||
+              state.lastRun._runMeta.sessionId === state.session.session_id)))
+    );
+
+    if (hasRunError && !hasSameSessionRun) {
+      const errMeta = state.lastRunError.runMeta;
+      const errModeText =
+        errMeta?.mode === "FREE_PROMPT"
+          ? "自由提示词"
+          : `目标模拟 (${errMeta?.tileMode || "FULL"})`;
+      const errNodesText = errMeta?.endpointNames?.length
+        ? errMeta.endpointNames.join("、")
+        : "当前所选节点";
+      compareSummaryBar.hidden = true;
+      resultsSummary.textContent = `本次运行失败 · ${errModeText} · 节点: ${errNodesText}`;
+      compareGrid.appendChild(
+        el("div", { className: "notice", dataset: { tone: "danger" }, role: "alert" }, [
+          el("strong", { textContent: "本次测试运行失败" }),
+          el("span", {
+            textContent: `：${state.lastRunError.message}（${errModeText} · 节点：${errNodesText}）`,
+          }),
+        ])
+      );
+      return;
+    }
+
+    if (!hasSameSessionRun) {
       compareSummaryBar.hidden = true;
       resultsSummary.textContent = "暂无测试结果";
       compareGrid.appendChild(
@@ -2815,6 +3077,13 @@ export function mount(container, ctx = {}) {
         : 0;
       const isClassification = epResult.mode === "CLASSIFICATION";
       const latencyMs = frameResult ? frameResult.latency_ms : epResult.latency_ms;
+      const outcome = summarizeFrameOutcome(
+        run.mode,
+        epResult.mode,
+        frameResult,
+        epResult.ok,
+        epResult.error_code
+      );
       return {
         epResult,
         frameResult,
@@ -2824,20 +3093,35 @@ export function mount(container, ctx = {}) {
         positiveJudgmentCnt,
         isClassification,
         latencyMs,
+        outcome,
       };
     });
 
     const okCount = epEntries.filter((e) => e.cardOk).length;
     const failCount = epEntries.length - okCount;
+    const prevRunModeText =
+      run.mode === "FREE_PROMPT" ? "自由提示词" : `目标模拟 (${run.tile_mode})`;
     const runStatusText =
       failCount === 0
         ? `全部成功（${okCount}/${epEntries.length}）`
         : okCount > 0
           ? `部分失败（成功 ${okCount} / 失败 ${failCount}）`
           : `全部失败（0/${epEntries.length} 成功）`;
-    resultsSummary.textContent =
-      `${runStatusText} · ${run.mode === "FREE_PROMPT" ? "自由提示词" : `目标模拟 (${run.tile_mode})`} · ` +
-      `当前帧: ${activeFrameName || "—"}`;
+
+    if (hasRunError) {
+      const errMeta = state.lastRunError.runMeta;
+      const errModeText =
+        errMeta?.mode === "FREE_PROMPT"
+          ? "自由提示词"
+          : `目标模拟 (${errMeta?.tileMode || "FULL"})`;
+      const errNodesText = errMeta?.endpointNames?.length
+        ? errMeta.endpointNames.join("、")
+        : "当前所选节点";
+      resultsSummary.textContent = `本次运行失败 · ${errModeText} · 节点: ${errNodesText}`;
+    } else {
+      resultsSummary.textContent =
+        `${runStatusText} · ${prevRunModeText} · 当前帧: ${activeFrameName || "—"}`;
+    }
 
     if (
       !state.activeNarrowEndpointId ||
@@ -2847,12 +3131,40 @@ export function mount(container, ctx = {}) {
     }
 
     compareSummaryBar.hidden = false;
+    if (hasRunError) {
+      const errMeta = state.lastRunError.runMeta;
+      const errModeText =
+        errMeta?.mode === "FREE_PROMPT"
+          ? "自由提示词"
+          : `目标模拟 (${errMeta?.tileMode || "FULL"})`;
+      const errNodesText = errMeta?.endpointNames?.length
+        ? errMeta.endpointNames.join("、")
+        : "当前所选节点";
+      compareSummaryBar.appendChild(
+        el("div", { className: "notice", dataset: { tone: "danger" }, role: "alert" }, [
+          el("strong", { textContent: "本次测试运行失败" }),
+          el("span", {
+            textContent:
+              `：${state.lastRunError.message}（本次配置：${errModeText} · 节点：${errNodesText}）。` +
+              "下方展示仅为上次结果（非本次运行）。",
+          }),
+        ])
+      );
+    }
+
     const barTop = el("div", { className: "pg-compare-bar-top" });
+    const prevNodesSummary = run._runMeta?.endpointNames?.length
+      ? ` · 节点：${run._runMeta.endpointNames.join("、")}`
+      : "";
     const frameIndicator = el("strong", {
       style: "font-size: 13px",
-      textContent: `当前帧：${activeFrameName || "—"}${
-        activeSessionFrame ? ` (${activeSessionFrame.width}x${activeSessionFrame.height})` : ""
-      } · ${runStatusText}`,
+      textContent: hasRunError
+        ? `上次结果（非本次运行）· 当前帧：${activeFrameName || "—"}${
+            activeSessionFrame ? ` (${activeSessionFrame.width}x${activeSessionFrame.height})` : ""
+          } · ${prevRunModeText}${prevNodesSummary}`
+        : `当前帧：${activeFrameName || "—"}${
+            activeSessionFrame ? ` (${activeSessionFrame.width}x${activeSessionFrame.height})` : ""
+          } · ${runStatusText}`,
     });
     const zoomControls = el("div", { className: "pg-row" }, [
       el("span", { className: "muted-note", style: "font-size: 12px", textContent: "缩放：" }),
@@ -2861,6 +3173,7 @@ export function mount(container, ctx = {}) {
           type: "button",
           className: "fl-review-zoom-btn",
           style: "height: 26px; padding: 0 8px; font-size: 12px",
+          dataset: { pgFocusKey: `zoom:${lvl}` },
           textContent: `${Math.round(lvl * 100)}%`,
         });
         zBtn.setAttribute("aria-pressed", String(state.zoom === lvl));
@@ -2883,36 +3196,23 @@ export function mount(container, ctx = {}) {
     for (const entry of epEntries) {
       const epId = String(entry.epResult.endpoint_id);
       const isSelectedNarrow = epId === String(state.activeNarrowEndpointId);
-      const hasHit = entry.isClassification
-        ? entry.positiveJudgmentCnt > 0
-        : entry.validCnt > 0;
-      const chipStatusText = !entry.cardOk
-        ? `失败 (${entry.cardErrCode || "ERROR"})`
-        : run.mode === "TARGET_SIMULATION"
-          ? hasHit
-            ? entry.isClassification
-              ? `命中 ${entry.positiveJudgmentCnt} 类`
-              : `命中 ${entry.validCnt} 框`
-            : "成功 · 零命中"
-          : "成功";
-      const chipTone = !entry.cardOk
-        ? "false"
-        : run.mode === "TARGET_SIMULATION" && !hasHit
-          ? "zero"
-          : "true";
       const chip = el(
         "button",
         {
           type: "button",
           className: "pg-node-chip",
-          dataset: { endpointId: epId, ok: String(entry.cardOk) },
+          dataset: {
+            endpointId: epId,
+            ok: String(entry.cardOk),
+            pgFocusKey: `node:${epId}`,
+          },
         },
         [
           el("span", { textContent: entry.epResult.endpoint_name || epId }),
           el("span", {
             className: "pg-status-badge",
-            dataset: { ok: chipTone },
-            textContent: chipStatusText,
+            dataset: { ok: entry.outcome.badgeTone },
+            textContent: entry.outcome.chipStatusText,
           }),
           el("span", {
             className: "muted-note",
@@ -2933,35 +3233,72 @@ export function mount(container, ctx = {}) {
     }
     compareSummaryBar.appendChild(chipStrip);
 
-    // Interactive target class filter strip for static images / frames mode
-    const primaryDetections = Array.isArray(epEntries[0]?.frameResult?.detections)
-      ? epEntries[0].frameResult.detections
-      : [];
+    // Interactive target class filter strip scoped to visible succeeded entries (#92)
+    const isNarrow =
+      typeof window !== "undefined" && Number(window.innerWidth || 1440) <= 1180;
+    const visibleSucceededEntries = epEntries.filter((entry) => {
+      if (!entry.cardOk) {
+        return false;
+      }
+      if (isNarrow) {
+        return String(entry.epResult.endpoint_id) === String(state.activeNarrowEndpointId);
+      }
+      return true;
+    });
+
     const targetCounts = new Map();
-    for (const det of primaryDetections) {
-      const isSuppressed = det.suppressed_by !== null && det.suppressed_by !== undefined;
-      const isFiltered = det.filtered_reason !== null && det.filtered_reason !== undefined;
-      if (isSuppressed || (isFiltered && !state.showFiltered)) {
-        continue;
+    if (run.mode !== "FREE_PROMPT") {
+      for (const entry of visibleSucceededEntries) {
+        const dets = Array.isArray(entry.frameResult?.detections)
+          ? entry.frameResult.detections
+          : [];
+        for (const det of dets) {
+          const isSuppressed = det.suppressed_by !== null && det.suppressed_by !== undefined;
+          const isFiltered = det.filtered_reason !== null && det.filtered_reason !== undefined;
+          if (isSuppressed || (isFiltered && !state.showFiltered)) {
+            continue;
+          }
+          const key = String(det.target_id ?? det.target_name ?? "");
+          if (!key) {
+            continue;
+          }
+          const rec = targetCounts.get(key) || {
+            key,
+            name: String(det.target_name || det.target_id),
+            color: colorForTarget(det.target_id),
+            count: 0,
+          };
+          rec.count += 1;
+          targetCounts.set(key, rec);
+        }
       }
-      const key = String(det.target_id ?? det.target_name ?? "");
-      if (!key) {
-        continue;
-      }
-      const rec = targetCounts.get(key) || {
-        key,
-        name: String(det.target_name || det.target_id),
-        color: colorForTarget(det.target_id),
-        count: 0,
-      };
-      rec.count += 1;
-      targetCounts.set(key, rec);
     }
-    if (targetCounts.size > 1 && !(state.localMediaKind === "video" && state.stageView === "video")) {
+
+    if (
+      state.filterTargetKey !== null &&
+      !targetCounts.has(String(state.filterTargetKey))
+    ) {
+      state.filterTargetKey = null;
+    }
+
+    if (
+      (targetCounts.size > 1 || state.filterTargetKey !== null) &&
+      !(state.localMediaKind === "video" && state.stageView === "video")
+    ) {
       const filterRow = el("div", { className: "pg-filter-chip-strip" });
+      if (!isNarrow && visibleSucceededEntries.length > 1) {
+        filterRow.appendChild(
+          el("span", {
+            className: "muted-note",
+            style: "font-size: 11.5px",
+            textContent: `可见 ${visibleSucceededEntries.length} 节点汇总：`,
+          })
+        );
+      }
       const allBtn = el("button", {
         type: "button",
         className: "pg-target-chip",
+        dataset: { pgFocusKey: "filter:all" },
         textContent: "全部目标",
       });
       allBtn.setAttribute("aria-pressed", String(state.filterTargetKey === null));
@@ -2974,10 +3311,15 @@ export function mount(container, ctx = {}) {
         const swatch = el("span", { className: "pg-target-swatch", "aria-hidden": "true" });
         swatch.style.background = item.color;
         const isActive = state.filterTargetKey !== null && String(state.filterTargetKey) === item.key;
-        const chip = el("button", { type: "button", className: "pg-target-chip" }, [
-          swatch,
-          el("span", { textContent: `${item.name} (${item.count})` }),
-        ]);
+        const chip = el(
+          "button",
+          {
+            type: "button",
+            className: "pg-target-chip",
+            dataset: { pgFocusKey: `filter:${item.key}` },
+          },
+          [swatch, el("span", { textContent: `${item.name} (${item.count})` })]
+        );
         chip.setAttribute("aria-pressed", String(isActive));
         chip.addEventListener("click", () => {
           state.filterTargetKey = isActive ? null : item.key;
@@ -2995,9 +3337,8 @@ export function mount(container, ctx = {}) {
         cardOk,
         cardErrCode,
         validCnt,
-        positiveJudgmentCnt,
-        isClassification,
         latencyMs,
+        outcome,
       } = entry;
       const epId = String(epResult.endpoint_id);
       const isNarrowActive = epId === String(state.activeNarrowEndpointId);
@@ -3006,26 +3347,10 @@ export function mount(container, ctx = {}) {
         dataset: { endpointId: epId, narrowActive: String(isNarrowActive) },
       });
 
-      const hasHit = isClassification ? positiveJudgmentCnt > 0 : validCnt > 0;
-      const badgeText = !cardOk
-        ? `失败 · ${cardErrCode || "ERROR"}`
-        : run.mode === "TARGET_SIMULATION"
-          ? hasHit
-            ? isClassification
-              ? `成功 · 命中 ${positiveJudgmentCnt} 类`
-              : `成功 · 命中 ${validCnt} 框`
-            : "成功 · 零命中"
-          : "成功";
-      const badgeTone = !cardOk
-        ? "false"
-        : run.mode === "TARGET_SIMULATION" && !hasHit
-          ? "zero"
-          : "true";
-
       const badge = el("span", {
         className: "pg-status-badge",
-        dataset: { ok: badgeTone },
-        textContent: badgeText,
+        dataset: { ok: outcome.badgeTone },
+        textContent: outcome.cardBadgeText,
       });
       card.appendChild(
         el("div", { className: "pg-result-header" }, [
@@ -3134,13 +3459,23 @@ export function mount(container, ctx = {}) {
 
       compareGrid.appendChild(card);
     }
+
+    if (focusKeyToRestore) {
+      const buttons = [...resultsSection.querySelectorAll("button")];
+      const match =
+        buttons.find((b) => b.dataset?.pgFocusKey === focusKeyToRestore) ||
+        buttons.find((b) => b.dataset?.pgFocusKey === "filter:all") ||
+        buttons.find((b) => String(b.dataset?.pgFocusKey || "").startsWith("node:"));
+      match?.focus?.({ preventScroll: true });
+    }
   }
 
   async function loadMetadata() {
     const seq = ++metadataSeq;
-    const [epRes, tgtRes] = await Promise.allSettled([
+    const [epRes, tgtRes, settingsRes] = await Promise.allSettled([
       apiFetch("/api/endpoints"),
       apiFetch("/api/targets"),
+      apiFetch("/api/settings"),
     ]);
     if (destroyed || seq !== metadataSeq) {
       return;
@@ -3155,6 +3490,37 @@ export function mount(container, ctx = {}) {
       state.targets = extractItems(tgtRes.value);
     } else {
       failures.push(tgtRes.reason?.message || "加载目标对象库失败");
+    }
+    if (
+      settingsRes.status === "fulfilled" &&
+      settingsRes.value &&
+      typeof settingsRes.value === "object"
+    ) {
+      const infDefaults = settingsRes.value.inference_defaults;
+      if (infDefaults && typeof infDefaults === "object") {
+        const validTileModes = new Set(["FULL", "GRID_2X2", "GRID_3X3"]);
+        if (
+          !userTouchedTileMode &&
+          typeof infDefaults.tile_mode === "string" &&
+          validTileModes.has(infDefaults.tile_mode)
+        ) {
+          state.tileMode = infDefaults.tile_mode;
+          tileModeSelect.value = infDefaults.tile_mode;
+        }
+        if (
+          !userTouchedTileOverlap &&
+          infDefaults.tile_overlap !== undefined &&
+          infDefaults.tile_overlap !== null &&
+          typeof infDefaults.tile_overlap !== "boolean"
+        ) {
+          const parsedOv = Number(infDefaults.tile_overlap);
+          if (Number.isFinite(parsedOv) && parsedOv >= 0 && parsedOv <= 0.4) {
+            state.tileOverlap = parsedOv;
+            tileOverlapInput.value = String(parsedOv);
+          }
+        }
+        updateDetectSummaryNote();
+      }
     }
     renderEndpoints();
     renderTargetPicker();
@@ -3258,7 +3624,7 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  async function handleUpload() {
+  async function handleUpload(overrideVideoParams = null) {
     if (state.uploading || state.running || state.clearing) {
       return false;
     }
@@ -3270,14 +3636,20 @@ export function mount(container, ctx = {}) {
     const isVideoUpload = isVideoFileName(file.name);
     const form = new FormData();
     form.append("file", file);
+    let submittedInterval = null;
+    let submittedMaxFrames = null;
     if (isVideoUpload) {
-      const rawInterval = String(intervalInput.value ?? "").trim();
+      const rawInterval = overrideVideoParams
+        ? String(overrideVideoParams.intervalRaw ?? "").trim()
+        : String(intervalInput.value ?? "").trim();
       const parsedInterval = Number(rawInterval);
       if (!rawInterval || !Number.isFinite(parsedInterval) || parsedInterval < 0.5 || parsedInterval > 3600) {
         setUploadError("视频抽帧间隔必须在 0.5–3600 秒之间。");
         return false;
       }
-      const rawMaxFrames = String(maxFramesInput.value ?? "").trim();
+      const rawMaxFrames = overrideVideoParams
+        ? String(overrideVideoParams.maxFramesRaw ?? "").trim()
+        : String(maxFramesInput.value ?? "").trim();
       const parsedMaxFrames = Number(rawMaxFrames);
       if (
         !rawMaxFrames ||
@@ -3288,15 +3660,19 @@ export function mount(container, ctx = {}) {
         setUploadError("最大帧数必须是 1–30 之间的整数。");
         return false;
       }
+      submittedInterval = parsedInterval;
+      submittedMaxFrames = parsedMaxFrames;
       form.append("interval_sec", String(parsedInterval));
       form.append("max_frames", String(parsedMaxFrames));
     }
 
+    const uploadMediaSeq = mediaSeq;
     const previousSid = state.session?.session_id ?? null;
     const pickedAtUploadStart = getSelectedUploadFile();
     setError("");
     setUploadError("");
     setInfo("");
+    state.invalidUploadFile = false;
     state.uploading = true;
     state.pendingUnuploadedFile = false;
     state.videoExtractParamsDirty = false;
@@ -3306,7 +3682,7 @@ export function mount(container, ctx = {}) {
         method: "POST",
         body: form,
       });
-      if (destroyed) {
+      if (destroyed || uploadMediaSeq !== mediaSeq) {
         bestEffortDeleteSession(uploaded?.session_id);
         return false;
       }
@@ -3317,12 +3693,20 @@ export function mount(container, ctx = {}) {
         setInfo("上传期间已更换待传文件，请重新点击“上传素材”或“开始测试”。");
         return false;
       }
+      const liveInterval = Number(String(intervalInput.value ?? "").trim());
+      const liveMaxFrames = Number(String(maxFramesInput.value ?? "").trim());
+      const videoParamsEditedDuringUpload =
+        isVideoUpload &&
+        (liveInterval !== submittedInterval || liveMaxFrames !== submittedMaxFrames);
+
       state.session = uploaded;
       state.selectedFrameName = uploaded.frames?.[0]?.file_name ?? null;
       state.lastRun = null;
+      state.lastRunError = null;
       state.filterTargetKey = null;
+      state.invalidUploadFile = false;
       state.pendingUnuploadedFile = false;
-      state.videoExtractParamsDirty = false;
+      state.videoExtractParamsDirty = videoParamsEditedDuringUpload;
       if (previousSid && previousSid !== uploaded.session_id) {
         bestEffortDeleteSession(previousSid);
       }
@@ -3332,29 +3716,50 @@ export function mount(container, ctx = {}) {
       renderResults();
       return true;
     } catch (error) {
-      if (!destroyed) {
-        state.pendingUnuploadedFile = Boolean(getSelectedUploadFile());
-        setUploadError(error.message || "素材上传失败");
+      if (!destroyed && uploadMediaSeq === mediaSeq) {
+        const status = Number(error?.status || 0);
+        if (status === 400 || status === 413 || status === 415 || status === 422) {
+          invalidateBrokenUploadFile(error.message || "素材上传或解码失败");
+        } else {
+          state.pendingUnuploadedFile = Boolean(getSelectedUploadFile());
+          setUploadError(error.message || "素材上传失败");
+        }
       }
       return false;
     } finally {
-      state.uploading = false;
-      if (!destroyed) {
+      if (uploadMediaSeq === mediaSeq) {
+        state.uploading = false;
+      }
+      if (!destroyed && uploadMediaSeq === mediaSeq) {
         updateControlsState();
       }
     }
   }
 
   function clearLocalSessionState(infoText, toastType = "info") {
+    mediaSeq += 1;
+    runSeq += 1;
     setLocalPreviewFile(null);
     state.session = null;
     state.selectedFrameName = null;
     state.lastRun = null;
+    state.lastRunError = null;
     state.activeNarrowEndpointId = null;
     state.pendingUnuploadedFile = false;
+    state.invalidUploadFile = false;
     state.videoExtractParamsDirty = false;
+    state.running = false;
+    state.uploading = false;
+    explicitSeekFrameName = null;
     droppedFile = null;
-    fileInput.value = "";
+    try {
+      fileInput.value = "";
+    } catch {
+      // ignore
+    }
+    if (Array.isArray(fileInput.files)) {
+      fileInput.files = [];
+    }
     syncVideoOptionsVisibility();
     setError("");
     setUploadError("");
@@ -3406,21 +3811,22 @@ export function mount(container, ctx = {}) {
     if (state.running || state.uploading || state.clearing) {
       return;
     }
-    const endpointIds = [...state.selectedEndpointIds];
-    if (!endpointIds.length) {
+    const frozenMode = state.mode;
+    const frozenEndpointIds = [...state.selectedEndpointIds];
+    if (!frozenEndpointIds.length) {
       setError("请至少勾选 1 个已启用的模型节点。");
       return;
     }
 
-    // Validate mode inputs before triggering any auto-upload
-    let modeFields = {};
-    if (state.mode === "FREE_PROMPT") {
+    // Freeze complete mode config snapshot BEFORE triggering any auto-upload (#91)
+    let frozenModeFields = {};
+    if (frozenMode === "FREE_PROMPT") {
       const prompt = promptTextarea.value.trim();
       if (!prompt) {
         setError("请输入自由提示词。");
         return;
       }
-      modeFields = { prompt };
+      frozenModeFields = { prompt };
     } else {
       const customWords = parseCustomTargetWords(customTargetsTextarea.value);
       const targetIds = [...state.selectedTargetIds];
@@ -3443,7 +3849,7 @@ export function mount(container, ctx = {}) {
       setParamError("");
       const coordSpace = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
       state.coordSpace = coordSpace;
-      modeFields = {
+      frozenModeFields = {
         targets: customWords,
         target_ids: targetIds,
         tile_mode: tileModeSelect.value || "FULL",
@@ -3452,28 +3858,46 @@ export function mount(container, ctx = {}) {
       };
     }
 
+    const frozenVideoParams = {
+      intervalRaw: String(intervalInput.value ?? "").trim(),
+      maxFramesRaw: String(maxFramesInput.value ?? "").trim(),
+    };
+    const myMediaSeq = mediaSeq;
+    const myRunSeq = ++runSeq;
+
     // Seamless 1-click upload if user picked a file (or changed video extraction settings) and clicked 开始测试 directly
     if (!state.session || state.pendingUnuploadedFile || state.videoExtractParamsDirty) {
-      if (!getSelectedUploadFile()) {
+      if (state.invalidUploadFile || !getSelectedUploadFile()) {
         setError("请先选择或上传测试素材。");
         return;
       }
-      const ok = await handleUpload();
-      if (!ok || destroyed || !state.session) {
+      const ok = await handleUpload(frozenVideoParams);
+      if (!ok || destroyed || myMediaSeq !== mediaSeq || myRunSeq !== runSeq || !state.session) {
         return;
       }
     }
 
     const payload = {
       session_id: state.session.session_id,
-      endpoint_ids: endpointIds,
-      mode: state.mode,
-      ...modeFields,
+      endpoint_ids: frozenEndpointIds,
+      mode: frozenMode,
+      ...frozenModeFields,
+    };
+    const runMeta = {
+      sessionId: payload.session_id,
+      mode: frozenMode,
+      tileMode: frozenMode === "TARGET_SIMULATION" ? frozenModeFields.tile_mode : null,
+      endpointIds: [...frozenEndpointIds],
+      endpointNames: frozenEndpointIds.map((id) => {
+        const ep = state.endpoints.find((e) => String(e.endpoint_id) === String(id));
+        return ep?.name || id;
+      }),
     };
 
     setError("");
     setParamError("");
     setInfo("");
+    state.lastRunError = null;
     state.running = true;
     updateControlsState();
     syncVideoOverlay();
@@ -3484,22 +3908,45 @@ export function mount(container, ctx = {}) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (destroyed) {
+      if (destroyed || myMediaSeq !== mediaSeq || myRunSeq !== runSeq) {
         return;
       }
       if (state.session?.session_id !== payload.session_id) {
         return;
       }
-      state.lastRun = runResult;
+      state.lastRun = { ...runResult, _runMeta: runMeta };
+      state.lastRunError = null;
       state.filterTargetKey = null;
       renderSessionFrames();
     } catch (error) {
-      if (!destroyed && state.session?.session_id === payload.session_id) {
-        setError(error.message || "测试运行失败");
+      if (
+        !destroyed &&
+        myMediaSeq === mediaSeq &&
+        myRunSeq === runSeq &&
+        state.session?.session_id === payload.session_id
+      ) {
+        const msg = error?.message || "测试运行失败";
+        setError(msg);
+        state.lastRunError = {
+          message: msg,
+          status: error?.status ?? null,
+          runMeta,
+        };
+        if (error && Number(error.status) === 404) {
+          state.session = null;
+          state.lastRun = null;
+          state.selectedFrameName = null;
+          state.filterTargetKey = null;
+          renderedThumbSessionId = null;
+          state.pendingUnuploadedFile = Boolean(getSelectedUploadFile()) && !state.invalidUploadFile;
+          renderSessionFrames();
+        }
       }
     } finally {
-      state.running = false;
-      if (!destroyed) {
+      if (myMediaSeq === mediaSeq && myRunSeq === runSeq) {
+        state.running = false;
+      }
+      if (!destroyed && myMediaSeq === mediaSeq && myRunSeq === runSeq) {
         updateControlsState();
         renderLiveStage();
         renderResults();
@@ -3508,17 +3955,39 @@ export function mount(container, ctx = {}) {
   }
 
   function handlePickedFileChange(file) {
+    mediaSeq += 1;
+    runSeq += 1;
+    const prevSid = state.session?.session_id ?? null;
+    if (prevSid) {
+      bestEffortDeleteSession(prevSid);
+    }
+    state.session = null;
+    state.lastRun = null;
+    state.lastRunError = null;
+    state.selectedFrameName = null;
+    state.activeNarrowEndpointId = null;
+    state.filterTargetKey = null;
+    state.invalidUploadFile = false;
+    state.running = false;
+    state.uploading = false;
+    renderedThumbSessionId = null;
+    lastOverlayFrameName = null;
+    explicitSeekFrameName = null;
     setUploadError("");
     setError("");
+    setInfo("");
     if (file) {
       state.pendingUnuploadedFile = true;
       state.videoExtractParamsDirty = false;
       setLocalPreviewFile(file);
     } else {
+      state.pendingUnuploadedFile = false;
+      state.videoExtractParamsDirty = false;
       setLocalPreviewFile(null);
     }
     syncVideoOptionsVisibility();
-    renderLiveStage();
+    renderSessionFrames();
+    renderResults();
   }
 
   uploadDropzone.addEventListener("dragover", (event) => {
@@ -3554,7 +4023,16 @@ export function mount(container, ctx = {}) {
 
   reselectFileBtn.addEventListener("click", () => {
     droppedFile = null;
-    fileInput.value = "";
+    try {
+      fileInput.value = "";
+    } catch {
+      // ignore
+    }
+    if (Array.isArray(fileInput.files)) {
+      fileInput.files = [];
+    }
+    state.invalidUploadFile = false;
+    state.pendingUnuploadedFile = false;
     setUploadError("");
     setLocalPreviewFile(null);
     syncVideoOptionsVisibility();
@@ -3565,16 +4043,16 @@ export function mount(container, ctx = {}) {
     }
   });
 
-  intervalInput.addEventListener("change", () => {
-    if (state.session?.media_type === "VIDEO" && getSelectedUploadFile()) {
+  const markVideoExtractDirty = () => {
+    if ((state.session?.media_type === "VIDEO" || state.uploading) && getSelectedUploadFile()) {
       state.videoExtractParamsDirty = true;
+      updateControlsState();
     }
-  });
-  maxFramesInput.addEventListener("change", () => {
-    if (state.session?.media_type === "VIDEO" && getSelectedUploadFile()) {
-      state.videoExtractParamsDirty = true;
-    }
-  });
+  };
+  intervalInput.addEventListener("input", markVideoExtractDirty);
+  intervalInput.addEventListener("change", markVideoExtractDirty);
+  maxFramesInput.addEventListener("input", markVideoExtractDirty);
+  maxFramesInput.addEventListener("change", markVideoExtractDirty);
 
   stageVideoBtn.addEventListener("click", () => {
     state.stageView = "video";
@@ -3589,8 +4067,18 @@ export function mount(container, ctx = {}) {
 
   customTargetsTextarea.addEventListener("input", updateControlsState);
   saveTargetsBtn.addEventListener("click", handleSaveCustomTargetsToLibrary);
-  tileOverlapInput.addEventListener("input", () => setParamError(""));
-  tileModeSelect.addEventListener("change", updateDetectSummaryNote);
+  tileOverlapInput.addEventListener("input", () => {
+    userTouchedTileOverlap = true;
+    setParamError("");
+  });
+  tileOverlapInput.addEventListener("change", () => {
+    userTouchedTileOverlap = true;
+  });
+  tileModeSelect.addEventListener("change", () => {
+    userTouchedTileMode = true;
+    state.tileMode = tileModeSelect.value || "FULL";
+    updateDetectSummaryNote();
+  });
   uploadBtn.addEventListener("click", () => handleUpload());
   clearSessionBtn.addEventListener("click", handleClearSession);
   clearTargetsBtn.addEventListener("click", () => {
@@ -3625,6 +4113,24 @@ export function mount(container, ctx = {}) {
     renderResults();
   });
 
+  function handleWindowResize() {
+    if (destroyed) {
+      return;
+    }
+    const nowNarrow = Number(window.innerWidth || 1440) <= 1180;
+    if (nowNarrow !== lastIsNarrow) {
+      lastIsNarrow = nowNarrow;
+      if (state.lastRun) {
+        renderResults();
+      }
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", handleWindowResize);
+  }
+
+  state.coordSpace = coordSpaceSelect.value === "pixels" ? "pixels" : "normalized";
+  coordSpaceHint.textContent = COORD_SPACE_HINTS[state.coordSpace];
   updateDetectSummaryNote();
   syncVideoOptionsVisibility();
   renderModeVisibility();
@@ -3637,11 +4143,17 @@ export function mount(container, ctx = {}) {
   function cleanup() {
     destroyed = true;
     metadataSeq += 1;
+    mediaSeq += 1;
+    runSeq += 1;
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("resize", handleWindowResize);
+    }
     setLocalPreviewFile(null);
     const activeSid = state.session?.session_id ?? null;
     state.session = null;
     state.selectedFrameName = null;
     state.lastRun = null;
+    state.lastRunError = null;
     renderedThumbSessionId = null;
     bestEffortDeleteSession(activeSid);
     container.replaceChildren();

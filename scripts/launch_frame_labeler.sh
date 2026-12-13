@@ -45,6 +45,9 @@ if [[ -z "$resolved_data_dir" || "$resolved_data_dir" == "/" || "$resolved_data_
 fi
 DATA_DIR="$resolved_data_dir"
 export HOST PORT DATA_DIR
+if [[ -n "${ALLOWED_HOSTS+x}" ]]; then
+    export ALLOWED_HOSTS
+fi
 LOG_FILE="$DATA_DIR/logs/server.log"
 
 if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
@@ -55,6 +58,10 @@ if ! command -v curl >/dev/null || ! command -v flock >/dev/null ||
     ! command -v python3 >/dev/null; then
     fail "缺少 curl、flock 或 python3，请先运行安装脚本。"
 fi
+expected_data_dir_id=$(python3 -c '
+import hashlib, pathlib, sys
+print(hashlib.sha256(str(pathlib.Path(sys.argv[1]).expanduser().resolve()).encode("utf-8")).hexdigest()[:16])
+' "$DATA_DIR")
 
 case "$HOST" in
     0.0.0.0|::) PROBE_HOST=127.0.0.1 ;;
@@ -80,18 +87,23 @@ import json
 import sys
 
 http_code = sys.argv[1]
+expected_id = sys.argv[2]
 try:
     body = json.load(sys.stdin)
 except ValueError:
     raise SystemExit(2)
 if not isinstance(body, dict) or body.get("service") != "frame-labeler":
     raise SystemExit(2)
+if body.get("data_dir_id") != expected_id:
+    raise SystemExit(4)
 if http_code == "503":
-    raise SystemExit(3 if body.get("status") == "shutting_down" else 2)
+    if body.get("status") != "shutting_down":
+        raise SystemExit(2)
+    raise SystemExit(5 if body.get("shutdown_retryable") is True else 3)
 if body.get("status") == "shutting_down":
-    raise SystemExit(3)
+    raise SystemExit(5 if body.get("shutdown_retryable") is True else 3)
 raise SystemExit(0)
-' "$http_code" <<< "$body"
+' "$http_code" "$expected_data_dir_id" <<< "$body"
 }
 
 open_browser() {
@@ -119,6 +131,8 @@ wait_for_service() {
         case "$result" in
             0) exec 9>&-; open_browser; return 0 ;;
             2) fail "端口 $PORT 已被其他服务占用。" ;;
+            4) fail "端口 $PORT 已被另一个数据目录（DATA_DIR）的 frame-labeler 实例占用，请更换端口或先关闭该实例。" ;;
+            5) fail "当前数据目录的服务停服尚未完成（可重试停服），请检查磁盘空间后重试停服或查看日志。" ;;
         esac
 
         if [[ -n "$child_pid" ]]; then
@@ -184,6 +198,8 @@ while true; do
         0) exec 9>&-; open_browser; exit 0 ;;
         1) break ;;
         2) fail "端口 $PORT 已被其他服务占用。" ;;
+        4) fail "端口 $PORT 已被另一个数据目录（DATA_DIR）的 frame-labeler 实例占用，请更换端口或先关闭该实例。" ;;
+        5) fail "当前数据目录的服务停服尚未完成（可重试停服），请检查磁盘空间后重试停服或查看日志。" ;;
         3)
             current_time="${EPOCHREALTIME//[^0-9]/}"
             remaining=$((10#$launch_start + 20000000 - 10#$current_time))

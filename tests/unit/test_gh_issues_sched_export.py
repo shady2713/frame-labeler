@@ -377,14 +377,15 @@ async def test_issue07_and_23_shutdown_gates_start_resume_and_health_503(
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # Healthy state: /api/health returns exact 3 keys with HTTP 200.
+            # Healthy state: /api/health returns service/version/pid/data_dir_id with HTTP 200.
             h_ok = await client.get("/api/health")
             assert h_ok.status_code == 200
-            assert h_ok.json() == {
-                "service": SERVICE_NAME,
-                "version": __version__,
-                "pid": os.getpid(),
-            }
+            h_ok_body = h_ok.json()
+            assert h_ok_body["service"] == SERVICE_NAME
+            assert h_ok_body["version"] == __version__
+            assert h_ok_body["pid"] == os.getpid()
+            assert isinstance(h_ok_body["data_dir_id"], str) and len(h_ok_body["data_dir_id"]) == 16
+            assert set(h_ok_body.keys()) == {"service", "version", "pid", "data_dir_id"}
 
             r_start = await client.post("/api/tasks/task_run/start", headers=CSRF_HEADERS)
             assert r_start.status_code == 200
@@ -409,13 +410,15 @@ async def test_issue07_and_23_shutdown_gates_start_resume_and_health_503(
             assert r_resume.status_code in (409, 503)
             assert r_start_other.status_code == 503
 
-            # Once shutdown started, /api/health returns 503 with status=shutting_down (#23).
+            # Once shutdown started, /api/health returns 503 with status=shutting_down (#23/#67).
             h_down = await client.get("/api/health")
             assert h_down.status_code == 503
-            assert h_down.json() == {
+            h_down_body = h_down.json()
+            assert h_down_body == {
                 "service": SERVICE_NAME,
                 "version": __version__,
                 "pid": os.getpid(),
+                "data_dir_id": h_ok_body["data_dir_id"],
                 "status": "shutting_down",
             }
 

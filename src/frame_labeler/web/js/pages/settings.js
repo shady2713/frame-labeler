@@ -75,17 +75,25 @@ function deriveDedupPreset(maxHamming) {
   return "custom";
 }
 
-function parseRequiredNumber(input, label, { integer = false, min, max, unit = "" } = {}) {
+function parseRequiredNumber(
+  input,
+  label,
+  { integer = false, min, exclusiveMin, max, unit = "", zeroDisables = false } = {}
+) {
   const unitSuffix = unit ? ` ${unit}` : "";
   const rangeHint =
-    min !== undefined && max !== undefined
-      ? `（允许范围 ${min}–${max}${unitSuffix}）`
-      : min !== undefined
-        ? `（允许 >= ${min}${unitSuffix}）`
-        : "";
+    exclusiveMin !== undefined && max !== undefined
+      ? `（允许范围 > ${exclusiveMin} 且 <= ${max}${unitSuffix}）`
+      : min !== undefined && max !== undefined
+        ? `（允许范围 ${min}–${max}${unitSuffix}）`
+        : exclusiveMin !== undefined
+          ? `（允许 > ${exclusiveMin}${unitSuffix}）`
+          : min !== undefined
+            ? `（允许 >= ${min}${unitSuffix}）`
+            : "";
   const raw = String(input.value ?? "").trim();
   if (raw === "") {
-    const zeroHint = min === 0 ? "，如需关闭请显式输入 0" : "";
+    const zeroHint = zeroDisables ? "，如需关闭请显式输入 0" : "";
     return {
       ok: false,
       message: `${label} 不能为空${rangeHint}${zeroHint}。`,
@@ -98,6 +106,9 @@ function parseRequiredNumber(input, label, { integer = false, min, max, unit = "
   if (integer && !Number.isInteger(parsed)) {
     return { ok: false, message: `${label} 必须是整数${rangeHint}。` };
   }
+  if (exclusiveMin !== undefined && parsed <= exclusiveMin) {
+    return { ok: false, message: `${label} 必须大于 ${exclusiveMin}${unitSuffix}${rangeHint}。` };
+  }
   if (min !== undefined && parsed < min) {
     return { ok: false, message: `${label} 不能小于 ${min}${unitSuffix}${rangeHint}。` };
   }
@@ -105,6 +116,31 @@ function parseRequiredNumber(input, label, { integer = false, min, max, unit = "
     return { ok: false, message: `${label} 不能大于 ${max}${unitSuffix}${rangeHint}。` };
   }
   return { ok: true, value: parsed };
+}
+
+function isElementInside(containerEl, node) {
+  if (!containerEl || !node) {
+    return false;
+  }
+  if (typeof containerEl.contains === "function") {
+    return containerEl.contains(node);
+  }
+  let cur = node;
+  while (cur) {
+    if (cur === containerEl) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function numbersEqual(a, b) {
+  return (
+    Number.isFinite(Number(a)) &&
+    Number.isFinite(Number(b)) &&
+    Math.abs(Number(a) - Number(b)) <= BLANK_THRESHOLD_EPS
+  );
 }
 
 function ensureSettingsStyles() {
@@ -127,8 +163,9 @@ function ensureSettingsStyles() {
     ".fl-service-item dt { font-size: 12px; font-weight: 500; color: var(--muted, #71717a); }",
     ".fl-service-item dd { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink, #18181b); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }",
     ".fl-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 14px 16px; margin-top: 10px; }",
-    ".fl-field { display: grid; gap: 6px; align-content: start; }",
+    ".fl-field { display: grid; gap: 6px; align-content: start; scroll-margin-bottom: 92px; }",
     ".fl-field label { font-size: 13px; color: var(--ink-secondary, #4e5969); font-weight: 500; }",
+    ".fl-field input, .fl-field select, .fl-field-error { scroll-margin-bottom: 92px; }",
     ".fl-field input[type='text'], .fl-field input[type='url'], .fl-field input[type='password'], .fl-field input[type='number'], .fl-field select {",
     "  width: 100%; height: 32px; padding: 0 11px; border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-sm, 6px); background: var(--paper, #fff); color: var(--ink, #1d2129); font: inherit; font-size: 13px;",
     "}",
@@ -198,6 +235,11 @@ function makeField(labelText, inputEl, hintText = "", errorMap = null) {
     hint.className = "muted-note";
     hint.style.fontSize = "0.76rem";
     hint.textContent = hintText;
+    if (inputEl.id) {
+      hint.id = `${inputEl.id}-hint`;
+      inputEl.dataset.hintId = hint.id;
+      inputEl.setAttribute("aria-describedby", hint.id);
+    }
     wrap.appendChild(hint);
   }
   if (errorMap && inputEl.id) {
@@ -255,10 +297,18 @@ export function mount(container, ctx = {}) {
   let shutdownPending = false;
   let shutdownAccepted = false;
   let shutdownRetryable = false;
+  let shutdownUncertain = false;
+  let consecutiveNetworkErrors = 0;
   let includeArchived = false;
   let endpoints = [];
   let endpointsSeq = 0;
   let settingsSeq = 0;
+  let settingsLoaded = false;
+  let savingRoots = false;
+  let savingParams = false;
+  let rootsEditGen = 0;
+  let paramsEditGen = 0;
+  let pendingEndpointFocus = null;
   const testingEndpointIds = new Set();
   const mutatingEndpointIds = new Set();
   let activeEndpointDialog = null;
@@ -387,8 +437,10 @@ export function mount(container, ctx = {}) {
   }
 
   function renderServiceStatus(status) {
+    consecutiveNetworkErrors = 0;
     if (lastPid !== null && status.pid !== lastPid && status.status === "running") {
       shutdownAccepted = false;
+      shutdownUncertain = false;
       shutdownMsg.textContent = "";
     }
     if (status.pid !== undefined && status.pid !== null) {
@@ -405,6 +457,18 @@ export function mount(container, ctx = {}) {
       : "无活跃任务";
 
     shutdownRetryable = Boolean(status.shutdown_retryable) && !shutdownAccepted;
+    if (shutdownUncertain) {
+      if (status.status === "shutting_down" && !status.shutdown_retryable) {
+        shutdownAccepted = true;
+        shutdownUncertain = false;
+      } else if (status.status === "running") {
+        shutdownUncertain = false;
+        shutdownMsg.textContent = "服务仍在运行中，上次停服请求未生效。";
+      } else if (status.shutdown_retryable) {
+        shutdownUncertain = false;
+      }
+    }
+
     if (shutdownAccepted) {
       serviceRunning = false;
       serviceStatePill.textContent = "正在停止";
@@ -436,7 +500,10 @@ export function mount(container, ctx = {}) {
       shutdownBtn.textContent = "停止服务";
     }
     shutdownBtn.disabled =
-      (!serviceRunning && !shutdownRetryable) || shutdownPending || shutdownAccepted;
+      (!serviceRunning && !shutdownRetryable) ||
+      shutdownPending ||
+      shutdownAccepted ||
+      shutdownUncertain;
 
     const warnings = [];
     if (status.disk_warning === "ENOSPC") {
@@ -465,13 +532,56 @@ export function mount(container, ctx = {}) {
       if (!unmounted && seq === statusPollSeq) {
         renderServiceStatus(status);
       }
-    } catch {
+    } catch (error) {
       if (!unmounted && seq === statusPollSeq) {
-        serviceRunning = false;
-        serviceStatePill.textContent = shutdownAccepted ? "服务已停止" : "连接中断";
-        serviceStatePill.dataset.tone = "danger";
-        shutdownMsg.textContent = shutdownAccepted ? "服务已停止退出。" : "与本地服务连接中断。";
-        shutdownBtn.disabled = true;
+        const isNetworkError = !error || error.status === undefined || error.status === null;
+        if (!isNetworkError) {
+          consecutiveNetworkErrors = 0;
+          serviceStatePill.textContent = `状态异常 (HTTP ${error.status})`;
+          serviceStatePill.dataset.tone = "warn";
+          shutdownMsg.textContent =
+            error.message || `服务状态探测返回 HTTP ${error.status}，服务仍在响应。`;
+          if (
+            error.status === 503 ||
+            error.status === 507 ||
+            error.detail?.shutdown_retryable === true
+          ) {
+            shutdownRetryable = true;
+            shutdownBtn.textContent = "重试停止服务";
+          }
+          shutdownBtn.disabled =
+            (!serviceRunning && !shutdownRetryable) ||
+            shutdownPending ||
+            shutdownAccepted ||
+            shutdownUncertain;
+        } else {
+          consecutiveNetworkErrors += 1;
+          if (consecutiveNetworkErrors < 2) {
+            serviceStatePill.textContent = shutdownAccepted ? "正在停止（确认中）" : "连接抖动";
+            serviceStatePill.dataset.tone = "warn";
+            shutdownMsg.textContent = shutdownAccepted
+              ? "服务正在退出，等待下一次探测确认已停止..."
+              : shutdownUncertain
+                ? "连接暂时中断（停服结果未知），正在重新探测确认..."
+                : "与本地服务连接暂时中断，正在重试确认...";
+          } else {
+            serviceRunning = false;
+            if (shutdownAccepted) {
+              serviceStatePill.textContent = "服务已停止";
+              serviceStatePill.dataset.tone = "danger";
+              shutdownMsg.textContent = "服务已停止退出。";
+            } else if (shutdownUncertain) {
+              serviceStatePill.textContent = "连接中断（停服结果未知）";
+              serviceStatePill.dataset.tone = "danger";
+              shutdownMsg.textContent = "与本地服务连接中断（停服结果未知），请核查本地进程状态。";
+            } else {
+              serviceStatePill.textContent = "连接中断";
+              serviceStatePill.dataset.tone = "danger";
+              shutdownMsg.textContent = "与本地服务连接中断。";
+            }
+            shutdownBtn.disabled = true;
+          }
+        }
       }
     }
     if (!unmounted && !pollingPaused && seq === statusPollSeq) {
@@ -505,27 +615,69 @@ export function mount(container, ctx = {}) {
       { danger: true, cancelLabel: "保持运行" }
     );
     if (!confirmed || unmounted) {
+      if (!unmounted) {
+        shutdownBtn?.focus?.();
+      }
       return;
     }
     shutdownPending = true;
+    shutdownUncertain = false;
     shutdownBtn.disabled = true;
     shutdownMsg.textContent = "正在提交优雅停服请求...";
+    let shouldPollImmediately = false;
     try {
       await apiFetch("/api/system/shutdown", { method: "POST" });
+      if (unmounted) {
+        return;
+      }
       shutdownAccepted = true;
+      shutdownRetryable = false;
+      shutdownUncertain = false;
+      consecutiveNetworkErrors = 0;
       shutdownMsg.textContent = "停服请求已受理，服务正在安全退出...";
       serviceStatePill.textContent = "正在停止";
       serviceStatePill.dataset.tone = "warn";
     } catch (error) {
-      shutdownMsg.textContent = `停服失败：${error.message}`;
-      if (error && error.status === 503) {
-        shutdownRetryable = true;
-        shutdownBtn.textContent = "重试停止服务";
+      if (unmounted) {
+        return;
       }
-      showToast(error.message, "error");
+      const isRetryable = Boolean(
+        error &&
+          (error.status === 503 ||
+            error.status === 507 ||
+            error.detail?.shutdown_retryable === true)
+      );
+      const isNetworkError = !error || error.status === undefined || error.status === null;
+      if (isRetryable) {
+        shutdownRetryable = true;
+        shutdownAccepted = false;
+        shutdownUncertain = false;
+        serviceStatePill.textContent = "待重试停服";
+        serviceStatePill.dataset.tone = "warn";
+        shutdownBtn.textContent = "重试停止服务";
+        shutdownMsg.textContent = `停服未完成（可重试）：${error.message}`;
+        showToast(error.message || "停服检查点未完成，请重试停止服务", "error");
+      } else if (isNetworkError) {
+        shutdownUncertain = true;
+        shutdownAccepted = false;
+        serviceStatePill.textContent = "停服状态待确认";
+        serviceStatePill.dataset.tone = "warn";
+        shutdownMsg.textContent = "停服请求连接中断，停服结果未知，正在重新探测服务状态...";
+        showToast(error?.message || "停服请求连接中断，正在确认服务状态", "warning");
+        shouldPollImmediately = true;
+      } else {
+        shutdownMsg.textContent = `停服失败：${error.message}`;
+        showToast(error.message, "error");
+      }
     } finally {
       shutdownPending = false;
-      shutdownBtn.disabled = (!serviceRunning && !shutdownRetryable) || shutdownAccepted;
+      if (!unmounted) {
+        shutdownBtn.disabled =
+          (!serviceRunning && !shutdownRetryable) || shutdownAccepted || shutdownUncertain;
+      }
+    }
+    if (shouldPollImmediately && !unmounted && !pollingPaused) {
+      pollSystemStatus();
     }
   });
 
@@ -594,7 +746,85 @@ export function mount(container, ctx = {}) {
   root.appendChild(endpointPanel);
   addSectionAnchor("模型节点池", endpointPanel);
 
-  function renderEndpointsTable() {
+  function tagEndpointControl(el, epId, action) {
+    el.dataset.epId = String(epId);
+    el.dataset.epAction = String(action);
+    el.setAttribute("data-ep-id", String(epId));
+    el.setAttribute("data-ep-action", String(action));
+  }
+
+  function restoreEndpointFocus(focusSpec) {
+    if (!focusSpec || unmounted) {
+      return;
+    }
+    const candidates = [
+      ...epTbody.querySelectorAll("button"),
+      ...epTbody.querySelectorAll("summary"),
+    ];
+    const getEpId = (el) => el.dataset?.epId ?? el.getAttribute?.("data-ep-id") ?? "";
+    const getAction = (el) => el.dataset?.epAction ?? el.getAttribute?.("data-ep-action") ?? "";
+    const preferredAction =
+      focusSpec.action === "archive" || focusSpec.action === "delete" ? "more" : focusSpec.action;
+
+    const findMatch = (epId, action) =>
+      candidates.find(
+        (el) =>
+          getEpId(el) === String(epId) &&
+          getAction(el) === String(action) &&
+          !el.disabled
+      );
+
+    let target = null;
+    if (focusSpec.epId) {
+      if (preferredAction) {
+        target = findMatch(focusSpec.epId, preferredAction);
+      }
+      if (!target) {
+        target =
+          findMatch(focusSpec.epId, "test") ||
+          findMatch(focusSpec.epId, "edit") ||
+          findMatch(focusSpec.epId, "more");
+      }
+    }
+    if (!target && endpoints.length > 0) {
+      const safeIdx = Math.max(
+        0,
+        Math.min(Number(focusSpec.rowIdx ?? 0), endpoints.length - 1)
+      );
+      const fallbackEp = endpoints[safeIdx];
+      if (fallbackEp) {
+        target =
+          findMatch(fallbackEp.endpoint_id, "test") ||
+          findMatch(fallbackEp.endpoint_id, "edit") ||
+          findMatch(fallbackEp.endpoint_id, "more");
+      }
+    }
+    if (!target) {
+      target = epAddBtn;
+    }
+    target?.focus?.();
+  }
+
+  function renderEndpointsTable(options = {}) {
+    let focusSpec = options.restoreFocus || pendingEndpointFocus || null;
+    if (!focusSpec) {
+      const active = document.activeElement;
+      if (isElementInside(epTbody, active)) {
+        const activeEpId = active.dataset?.epId ?? active.getAttribute?.("data-ep-id") ?? "";
+        const activeAction =
+          active.dataset?.epAction ?? active.getAttribute?.("data-ep-action") ?? "";
+        const activeIdx = endpoints.findIndex((item) => String(item.endpoint_id) === activeEpId);
+        if (activeEpId || activeAction) {
+          focusSpec = {
+            epId: activeEpId,
+            action: activeAction,
+            rowIdx: activeIdx >= 0 ? activeIdx : 0,
+          };
+        }
+      }
+    }
+    pendingEndpointFocus = null;
+
     epTbody.replaceChildren();
     if (!endpoints.length) {
       const tr = document.createElement("tr");
@@ -604,10 +834,13 @@ export function mount(container, ctx = {}) {
       td.textContent = "尚未配置模型节点，请点击“新增节点”添加 OpenAI 兼容推理服务。";
       tr.appendChild(td);
       epTbody.appendChild(tr);
+      if (focusSpec) {
+        epAddBtn?.focus?.();
+      }
       return;
     }
 
-    for (const ep of endpoints) {
+    endpoints.forEach((ep, rowIdx) => {
       const tr = document.createElement("tr");
 
       // Col 1: Name + version + status
@@ -672,12 +905,14 @@ export function mount(container, ctx = {}) {
       testBtn.type = "button";
       testBtn.textContent = isTesting ? "测试中..." : "测试连通";
       testBtn.setAttribute("aria-label", `测试节点 ${ep.name} 连通性`);
+      tagEndpointControl(testBtn, ep.endpoint_id, "test");
       testBtn.disabled = isTesting || isMutating;
       testBtn.addEventListener("click", async () => {
         if (testingEndpointIds.has(ep.endpoint_id) || mutatingEndpointIds.has(ep.endpoint_id)) {
           return;
         }
         const probedVersion = ep.config_version;
+        const focusAfterTest = { epId: ep.endpoint_id, action: "test", rowIdx };
         testingEndpointIds.add(ep.endpoint_id);
         renderEndpointsTable();
         try {
@@ -706,7 +941,10 @@ export function mount(container, ctx = {}) {
         } finally {
           testingEndpointIds.delete(ep.endpoint_id);
           if (!unmounted) {
-            renderEndpointsTable();
+            const active = document.activeElement;
+            const lostFocus =
+              !active || active === document.body || active.tagName === "BODY" || isElementInside(epTbody, active);
+            renderEndpointsTable(lostFocus ? { restoreFocus: focusAfterTest } : {});
           }
         }
       });
@@ -716,8 +954,9 @@ export function mount(container, ctx = {}) {
       editBtn.type = "button";
       editBtn.textContent = "编辑";
       editBtn.setAttribute("aria-label", `编辑节点 ${ep.name}`);
+      tagEndpointControl(editBtn, ep.endpoint_id, "edit");
       editBtn.disabled = isMutating;
-      editBtn.addEventListener("click", () => openEndpointDialog(ep));
+      editBtn.addEventListener("click", () => openEndpointDialog(ep, rowIdx));
       opsRow.appendChild(editBtn);
 
       const moreDetails = document.createElement("details");
@@ -725,12 +964,13 @@ export function mount(container, ctx = {}) {
       const moreSummary = document.createElement("summary");
       moreSummary.textContent = "更多";
       moreSummary.setAttribute("aria-label", `节点 ${ep.name} 的更多操作`);
+      tagEndpointControl(moreSummary, ep.endpoint_id, "more");
       moreDetails.appendChild(moreSummary);
       moreDetails.addEventListener("keydown", (event) => {
         if (event.key === "Escape" && moreDetails.open) {
           event.preventDefault();
           moreDetails.open = false;
-          moreSummary.focus();
+          moreSummary?.focus?.();
         }
       });
 
@@ -741,6 +981,7 @@ export function mount(container, ctx = {}) {
       archiveBtn.type = "button";
       archiveBtn.textContent = ep.archived ? "已归档" : "归档退役";
       archiveBtn.setAttribute("aria-label", `归档退役节点 ${ep.name}`);
+      tagEndpointControl(archiveBtn, ep.endpoint_id, "archive");
       archiveBtn.disabled = Boolean(ep.archived) || isMutating;
       archiveBtn.addEventListener("click", async () => {
         moreDetails.open = false;
@@ -753,8 +994,12 @@ export function mount(container, ctx = {}) {
           "确认归档"
         );
         if (!ok || unmounted || mutatingEndpointIds.has(ep.endpoint_id)) {
+          if (!unmounted && !ok) {
+            moreSummary?.focus?.();
+          }
           return;
         }
+        const focusAfterMut = { epId: ep.endpoint_id, action: "more", rowIdx };
         mutatingEndpointIds.add(ep.endpoint_id);
         renderEndpointsTable();
         try {
@@ -765,6 +1010,7 @@ export function mount(container, ctx = {}) {
             return;
           }
           showToast(`节点“${ep.name}”已归档退役`, "success");
+          pendingEndpointFocus = focusAfterMut;
           await loadEndpoints();
         } catch (error) {
           if (!unmounted) {
@@ -773,7 +1019,7 @@ export function mount(container, ctx = {}) {
         } finally {
           mutatingEndpointIds.delete(ep.endpoint_id);
           if (!unmounted) {
-            renderEndpointsTable();
+            renderEndpointsTable({ restoreFocus: focusAfterMut });
           }
         }
       });
@@ -784,6 +1030,7 @@ export function mount(container, ctx = {}) {
       deleteBtn.className = "danger";
       deleteBtn.textContent = "删除";
       deleteBtn.setAttribute("aria-label", `删除节点 ${ep.name}`);
+      tagEndpointControl(deleteBtn, ep.endpoint_id, "delete");
       deleteBtn.disabled = isMutating;
       deleteBtn.addEventListener("click", async () => {
         moreDetails.open = false;
@@ -797,8 +1044,12 @@ export function mount(container, ctx = {}) {
           { danger: true }
         );
         if (!ok || unmounted || mutatingEndpointIds.has(ep.endpoint_id)) {
+          if (!unmounted && !ok) {
+            moreSummary?.focus?.();
+          }
           return;
         }
+        const focusAfterMut = { epId: ep.endpoint_id, action: "more", rowIdx };
         mutatingEndpointIds.add(ep.endpoint_id);
         renderEndpointsTable();
         try {
@@ -810,6 +1061,7 @@ export function mount(container, ctx = {}) {
           }
           probeResults.delete(ep.endpoint_id);
           showToast(`节点“${ep.name}”已删除`, "success");
+          pendingEndpointFocus = focusAfterMut;
           await loadEndpoints();
         } catch (error) {
           if (!unmounted) {
@@ -818,7 +1070,7 @@ export function mount(container, ctx = {}) {
         } finally {
           mutatingEndpointIds.delete(ep.endpoint_id);
           if (!unmounted) {
-            renderEndpointsTable();
+            renderEndpointsTable({ restoreFocus: focusAfterMut });
           }
         }
       });
@@ -855,6 +1107,10 @@ export function mount(container, ctx = {}) {
 
       tr.appendChild(colOps);
       epTbody.appendChild(tr);
+    });
+
+    if (focusSpec) {
+      restoreEndpointFocus(focusSpec);
     }
   }
 
@@ -874,9 +1130,12 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function openEndpointDialog(existing = null) {
+  function openEndpointDialog(existing = null, rowIdx = 0) {
     closeActiveEndpointDialog();
     const isEdit = Boolean(existing);
+    const returnFocusSpec = isEdit
+      ? { epId: existing.endpoint_id, action: "edit", rowIdx }
+      : null;
     const dialog = document.createElement("dialog");
     dialog.className = "fl-ep-dialog";
     activeEndpointDialog = dialog;
@@ -1009,6 +1268,17 @@ export function mount(container, ctx = {}) {
     formErr.hidden = true;
     form.appendChild(formErr);
 
+    const conflictReloadBtn = document.createElement("button");
+    conflictReloadBtn.type = "button";
+    conflictReloadBtn.textContent = "关闭并刷新节点列表";
+    conflictReloadBtn.hidden = true;
+    conflictReloadBtn.addEventListener("click", () => {
+      if (typeof dialog.close === "function") {
+        dialog.close();
+      }
+      loadEndpoints();
+    });
+
     const actions = document.createElement("div");
     actions.className = "dialog-actions";
     const cancelBtn = document.createElement("button");
@@ -1019,6 +1289,7 @@ export function mount(container, ctx = {}) {
     saveBtn.type = "submit";
     saveBtn.className = "btn-primary";
     saveBtn.textContent = isEdit ? "保存修改" : "创建节点";
+    actions.appendChild(conflictReloadBtn);
     actions.appendChild(cancelBtn);
     actions.appendChild(saveBtn);
     form.appendChild(actions);
@@ -1026,23 +1297,24 @@ export function mount(container, ctx = {}) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       formErr.hidden = true;
+      conflictReloadBtn.hidden = true;
 
       if (!nameInput.value.trim()) {
         formErr.textContent = "节点名称不能为空。";
         formErr.hidden = false;
-        if (typeof nameInput.focus === "function") nameInput.focus();
+        nameInput?.focus?.();
         return;
       }
       if (!baseUrlInput.value.trim()) {
         formErr.textContent = "API Base URL 不能为空。";
         formErr.hidden = false;
-        if (typeof baseUrlInput.focus === "function") baseUrlInput.focus();
+        baseUrlInput?.focus?.();
         return;
       }
       if (!modelInput.value.trim()) {
         formErr.textContent = "模型标识 (model) 不能为空。";
         formErr.hidden = false;
-        if (typeof modelInput.focus === "function") modelInput.focus();
+        modelInput?.focus?.();
         return;
       }
 
@@ -1054,7 +1326,7 @@ export function mount(container, ctx = {}) {
       if (!concParsed.ok) {
         formErr.textContent = concParsed.message;
         formErr.hidden = false;
-        if (typeof concInput.focus === "function") concInput.focus();
+        concInput?.focus?.();
         return;
       }
       const timeoutParsed = parseRequiredNumber(timeoutInput, "单次超时秒数", {
@@ -1065,44 +1337,102 @@ export function mount(container, ctx = {}) {
       if (!timeoutParsed.ok) {
         formErr.textContent = timeoutParsed.message;
         formErr.hidden = false;
-        if (typeof timeoutInput.focus === "function") timeoutInput.focus();
+        timeoutInput?.focus?.();
         return;
       }
       const edgeParsed = parseRequiredNumber(edgeInput, "送图最大边长", {
         integer: true,
         min: 0,
         max: 16384,
+        zeroDisables: true,
       });
       if (!edgeParsed.ok) {
         formErr.textContent = edgeParsed.message;
         formErr.hidden = false;
-        if (typeof edgeInput.focus === "function") edgeInput.focus();
+        edgeInput?.focus?.();
         return;
       }
 
-      saveBtn.disabled = true;
-
-      const payload = {
-        name: nameInput.value.trim(),
-        base_url: baseUrlInput.value.trim(),
-        model: modelInput.value.trim(),
-        mode: modeSelect.value,
-        parser_profile: parserSelect.value,
-        max_concurrency: concParsed.value,
-        timeout_sec: timeoutParsed.value,
-        max_image_edge: edgeParsed.value,
-        enabled: enabledInput.checked,
-      };
+      const nextName = nameInput.value.trim();
+      const nextUrl = baseUrlInput.value.trim();
+      const nextModel = modelInput.value.trim();
+      const nextMode = modeSelect.value;
+      const nextParser = parserSelect.value;
+      const nextEnabled = Boolean(enabledInput.checked);
       const rawKey = apiKeyInput.value.trim();
-      if (rawKey) {
-        payload.api_key = rawKey;
+      const clearKey = Boolean(clearKeyInput?.checked);
+
+      let payload;
+      if (isEdit) {
+        payload = {};
+        const prevName = String(existing.name ?? "");
+        const prevUrlNorm = String(existing.base_url ?? "").trim().replace(/\/+$/, "");
+        const nextUrlNorm = nextUrl.replace(/\/+$/, "");
+        const prevModel = String(existing.model ?? "");
+        const prevMode = String(existing.mode ?? "");
+        const prevParser = String(existing.parser_profile ?? "");
+        const prevConc = Number(existing.max_concurrency);
+        const prevTimeout = Number(existing.timeout_sec);
+        const prevEdge = Number(existing.max_image_edge);
+        const prevEnabled = Boolean(existing.enabled);
+
+        if (nextName !== prevName) payload.name = nextName;
+        if (nextUrlNorm !== prevUrlNorm) payload.base_url = nextUrl;
+        if (nextModel !== prevModel) payload.model = nextModel;
+        if (nextMode !== prevMode) {
+          payload.mode = nextMode;
+          payload.parser_profile = nextParser;
+        } else if (nextParser !== prevParser) {
+          payload.parser_profile = nextParser;
+        }
+        if (concParsed.value !== prevConc) payload.max_concurrency = concParsed.value;
+        if (timeoutParsed.value !== prevTimeout) payload.timeout_sec = timeoutParsed.value;
+        if (edgeParsed.value !== prevEdge) payload.max_image_edge = edgeParsed.value;
+        if (nextEnabled !== prevEnabled) payload.enabled = nextEnabled;
+        if (rawKey) payload.api_key = rawKey;
+        if (clearKey) payload.clear_api_key = true;
+
+        if (Object.keys(payload).length === 0) {
+          if (activeEndpointDialog === dialog && typeof dialog.close === "function") {
+            dialog.close();
+          }
+          showToast("节点配置未发生变化", "info");
+          return;
+        }
+        if (existing?.config_version !== undefined && existing?.config_version !== null) {
+          payload.expected_config_version = Number(existing.config_version);
+        }
+        const expectedFields = {};
+        if (Object.prototype.hasOwnProperty.call(payload, "name")) {
+          expectedFields.name = prevName;
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, "enabled")) {
+          expectedFields.enabled = prevEnabled;
+        }
+        if (Object.keys(expectedFields).length > 0) {
+          payload.expected_fields = expectedFields;
+        }
+      } else {
+        payload = {
+          name: nextName,
+          base_url: nextUrl,
+          model: nextModel,
+          mode: nextMode,
+          parser_profile: nextParser,
+          max_concurrency: concParsed.value,
+          timeout_sec: timeoutParsed.value,
+          max_image_edge: edgeParsed.value,
+          enabled: nextEnabled,
+        };
+        if (rawKey) {
+          payload.api_key = rawKey;
+        }
+        if (clearKey) {
+          payload.clear_api_key = true;
+        }
       }
-      if (clearKeyInput?.checked) {
-        payload.clear_api_key = true;
-      }
-      if (isEdit && existing?.config_version !== undefined && existing?.config_version !== null) {
-        payload.expected_config_version = Number(existing.config_version);
-      }
+
+      saveBtn.disabled = true;
 
       try {
         if (isEdit) {
@@ -1114,7 +1444,8 @@ export function mount(container, ctx = {}) {
           if (unmounted) {
             return;
           }
-          showToast(`节点“${payload.name}”已更新`, "success");
+          showToast(`节点“${nextName}”已更新`, "success");
+          pendingEndpointFocus = returnFocusSpec;
         } else {
           await apiFetch("/api/endpoints", {
             method: "POST",
@@ -1124,16 +1455,25 @@ export function mount(container, ctx = {}) {
           if (unmounted) {
             return;
           }
-          showToast(`节点“${payload.name}”已创建`, "success");
+          showToast(`节点“${nextName}”已创建`, "success");
         }
-        if (activeEndpointDialog === dialog) {
+        if (activeEndpointDialog === dialog && typeof dialog.close === "function") {
           dialog.close();
         }
         await loadEndpoints();
       } catch (error) {
         if (!unmounted) {
-          formErr.textContent = error.message;
-          formErr.hidden = false;
+          if (error && error.status === 409) {
+            const conflictMsg =
+              error.message || "节点配置已被其他窗口并发修改，请刷新节点列表后核对再保存。";
+            formErr.textContent = `并发冲突：${conflictMsg}`;
+            formErr.hidden = false;
+            conflictReloadBtn.hidden = false;
+            showToast(formErr.textContent, "warning", { durationMs: 8000 });
+          } else {
+            formErr.textContent = error.message;
+            formErr.hidden = false;
+          }
         }
       } finally {
         saveBtn.disabled = false;
@@ -1146,6 +1486,13 @@ export function mount(container, ctx = {}) {
         activeEndpointDialog = null;
       }
       dialog.remove();
+      if (!unmounted && !pendingEndpointFocus) {
+        if (returnFocusSpec) {
+          restoreEndpointFocus(returnFocusSpec);
+        } else {
+          epAddBtn?.focus?.();
+        }
+      }
     });
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === "function") {
@@ -1161,6 +1508,42 @@ export function mount(container, ctx = {}) {
   });
   epRefreshBtn.addEventListener("click", () => loadEndpoints());
   epAddBtn.addEventListener("click", () => openEndpointDialog(null));
+
+  // ---------------------------------------------------------------------------
+  // Shared Settings Load / Conflict Retry Banner
+  // ---------------------------------------------------------------------------
+  const settingsStatusBanner = document.createElement("div");
+  settingsStatusBanner.className = "notice fl-banner-row";
+  settingsStatusBanner.setAttribute("role", "alert");
+  settingsStatusBanner.hidden = true;
+  const settingsStatusText = document.createElement("span");
+  const settingsReloadBtn = document.createElement("button");
+  settingsReloadBtn.type = "button";
+  settingsReloadBtn.textContent = "重新加载设置";
+  settingsReloadBtn.addEventListener("click", () => {
+    loadSettings({ preserveDirty: false });
+  });
+  settingsStatusBanner.appendChild(settingsStatusText);
+  settingsStatusBanner.appendChild(settingsReloadBtn);
+  root.appendChild(settingsStatusBanner);
+
+  function showSettingsStatusBanner(message, { tone = "danger", buttonLabel = "重新加载设置" } = {}) {
+    settingsStatusText.textContent = message;
+    settingsReloadBtn.textContent = buttonLabel;
+    if (tone === "danger") {
+      settingsStatusBanner.dataset.tone = "danger";
+    } else if (tone === "info") {
+      settingsStatusBanner.dataset.tone = "info";
+    } else {
+      delete settingsStatusBanner.dataset.tone;
+    }
+    settingsStatusBanner.hidden = false;
+  }
+
+  function hideSettingsStatusBanner() {
+    settingsStatusBanner.hidden = true;
+    settingsStatusText.textContent = "";
+  }
 
   // ---------------------------------------------------------------------------
   // Section 3: Allowed Video Roots Whitelist & Directory Tree Preview
@@ -1216,6 +1599,13 @@ export function mount(container, ctx = {}) {
 
   function renderRootsList() {
     rootsListEl.replaceChildren();
+    if (!settingsLoaded) {
+      const li = document.createElement("li");
+      li.className = "muted-note";
+      li.textContent = "正在读取视频根目录白名单，加载完成前暂不可修改或保存。";
+      rootsListEl.appendChild(li);
+      return;
+    }
     if (!draftRoots.length) {
       const li = document.createElement("li");
       li.className = "muted-note";
@@ -1236,8 +1626,13 @@ export function mount(container, ctx = {}) {
       removeBtn.type = "button";
       removeBtn.className = "danger";
       removeBtn.textContent = "移除";
+      removeBtn.disabled = !settingsLoaded || savingRoots;
       removeBtn.addEventListener("click", () => {
+        if (!settingsLoaded) {
+          return;
+        }
         draftRoots = draftRoots.filter((item) => item !== rootPath);
+        rootsEditGen += 1;
         rootsDirty = true;
         renderRootsList();
       });
@@ -1247,6 +1642,9 @@ export function mount(container, ctx = {}) {
   }
 
   addRootBtn.addEventListener("click", () => {
+    if (!settingsLoaded) {
+      return;
+    }
     const val = newRootInput.value.trim();
     if (!val) {
       return;
@@ -1261,6 +1659,7 @@ export function mount(container, ctx = {}) {
     }
     if (!draftRoots.includes(val)) {
       draftRoots = [...draftRoots, val];
+      rootsEditGen += 1;
       rootsDirty = true;
       renderRootsList();
     }
@@ -1268,22 +1667,39 @@ export function mount(container, ctx = {}) {
   });
 
   saveRootsBtn.addEventListener("click", async () => {
-    saveRootsBtn.disabled = true;
+    if (!settingsLoaded || savingRoots) {
+      return;
+    }
+    savingRoots = true;
+    syncSettingsActionButtons();
+    const submittedGen = rootsEditGen;
+    const submittedRoots = [...draftRoots];
+    const expectedRoots = [...(currentSettings?.allowed_video_roots ?? [])];
     const seq = ++settingsSeq;
     try {
       const updated = await apiFetch("/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ allowed_video_roots: draftRoots }),
+        body: JSON.stringify({
+          allowed_video_roots: submittedRoots,
+          expected_values: { allowed_video_roots: expectedRoots },
+        }),
       });
       if (unmounted) {
         return;
       }
       if (seq === settingsSeq) {
         currentSettings = updated;
-        draftRoots = [...(updated.allowed_video_roots ?? [])];
-        rootsDirty = false;
-        renderRootsList();
+        settingsLoaded = true;
+        hideSettingsStatusBanner();
+        if (rootsEditGen === submittedGen) {
+          draftRoots = [...(updated.allowed_video_roots ?? [])];
+          rootsDirty = false;
+          renderRootsList();
+        } else {
+          rootsDirty =
+            JSON.stringify(draftRoots) !== JSON.stringify(updated.allowed_video_roots ?? []);
+        }
       }
       await dirPicker.reload();
       if (!unmounted) {
@@ -1291,11 +1707,22 @@ export function mount(container, ctx = {}) {
       }
     } catch (error) {
       if (!unmounted) {
-        showToast(error.message, "error");
+        if (error && error.status === 409) {
+          const msg =
+            error.message || "视频根目录白名单已被其他页面修改，请重新加载最新配置后核对再保存。";
+          showSettingsStatusBanner(`保存冲突：${msg}`, {
+            tone: "warn",
+            buttonLabel: "重新加载最新设置",
+          });
+          showToast(`保存冲突：${msg}`, "warning", { durationMs: 8000 });
+        } else {
+          showToast(error.message, "error");
+        }
       }
     } finally {
+      savingRoots = false;
       if (!unmounted) {
-        saveRootsBtn.disabled = false;
+        syncSettingsActionButtons();
       }
     }
   });
@@ -1483,6 +1910,7 @@ export function mount(container, ctx = {}) {
   }
 
   blankPresetSelect.addEventListener("change", () => {
+    paramsEditGen += 1;
     const preset = BLANK_PRESETS[blankPresetSelect.value];
     if (!preset) {
       if (blankPresetSelect.value === "custom") {
@@ -1507,10 +1935,12 @@ export function mount(container, ctx = {}) {
 
   for (const [, input] of blankThresholdInputs) {
     input.addEventListener("input", () => {
+      paramsEditGen += 1;
       syncBlankPresetFromInputs();
       markParamsDirty(computeParamsDirty());
     });
     input.addEventListener("change", () => {
+      paramsEditGen += 1;
       syncBlankPresetFromInputs();
       markParamsDirty(computeParamsDirty());
     });
@@ -1559,6 +1989,7 @@ export function mount(container, ctx = {}) {
   }
 
   dedupPresetSelect.addEventListener("change", () => {
+    paramsEditGen += 1;
     const mapped = DEDUP_PRESETS[dedupPresetSelect.value];
     if (mapped !== undefined) {
       dedupHammingInput.value = String(mapped);
@@ -1567,17 +1998,24 @@ export function mount(container, ctx = {}) {
     markParamsDirty(computeParamsDirty());
   });
   dedupHammingInput.addEventListener("input", () => {
+    paramsEditGen += 1;
     syncDedupPresetFromInput();
     markParamsDirty(computeParamsDirty());
   });
   dedupHammingInput.addEventListener("change", () => {
+    paramsEditGen += 1;
     syncDedupPresetFromInput();
     markParamsDirty(computeParamsDirty());
   });
   dedupGrid.appendChild(makeField("去重范围", dedupScopeSelect));
   dedupGrid.appendChild(makeField("去重强度预设", dedupPresetSelect));
   dedupGrid.appendChild(
-    makeField("最大汉明距离", dedupHammingInput, "整数，范围 0–64", fieldErrorMap)
+    makeField(
+      "最大汉明距离",
+      dedupHammingInput,
+      "整数，范围 0–64；0 表示仅去除完全相同画面；关闭去重请取消勾选上方开关",
+      fieldErrorMap
+    )
   );
   dedupFs.appendChild(dedupGrid);
   paramsForm.appendChild(dedupFs);
@@ -1608,9 +2046,9 @@ export function mount(container, ctx = {}) {
   infGrid.appendChild(makeField("每批目标数 (batch_size)", batchSizeInput, "整数，范围 1–200", fieldErrorMap));
   infGrid.appendChild(makeField("默认切片模式 (tile_mode)", tileModeSelect));
   infGrid.appendChild(makeField("切片重叠率", tileOverlapInput, "范围 0–0.4", fieldErrorMap));
-  infGrid.appendChild(makeField("跨块 NMS IoU 阈值", nmsIouInput, "范围 0.01–1", fieldErrorMap));
-  infGrid.appendChild(makeField("最小框边长 (px)", minBoxPxInput, "整数，范围 0–4096 px", fieldErrorMap));
-  infGrid.appendChild(makeField("整图伪框覆盖阈值", maxBoxCovInput, "范围 0.01–1", fieldErrorMap));
+  infGrid.appendChild(makeField("跨块 NMS IoU 阈值", nmsIouInput, "范围 > 0 且 <= 1（支持精细小数如 0.005）", fieldErrorMap));
+  infGrid.appendChild(makeField("最小框边长 (px)", minBoxPxInput, "整数，范围 0–4096 px（设 0 关闭）", fieldErrorMap));
+  infGrid.appendChild(makeField("整图伪框覆盖阈值", maxBoxCovInput, "范围 > 0 且 <= 1（支持精细小数如 0.005）", fieldErrorMap));
   infGrid.appendChild(
     makeField(
       "满切片伪框阈值 (full_tile_coverage)",
@@ -1643,6 +2081,15 @@ export function mount(container, ctx = {}) {
   paramsPanel.appendChild(paramsForm);
   root.appendChild(paramsPanel);
 
+  function syncSettingsActionButtons() {
+    const canMutate = settingsLoaded && !unmounted;
+    addRootBtn.disabled = !canMutate || savingRoots;
+    newRootInput.disabled = !canMutate || savingRoots;
+    saveRootsBtn.disabled = !canMutate || savingRoots;
+    saveParamsBtn.disabled = !canMutate || savingParams;
+    saveParamsBottomBtn.disabled = !canMutate || savingParams;
+  }
+
   function setFieldError(inputEl, message) {
     const errEl = fieldErrorMap.get(inputEl.id);
     if (!errEl) {
@@ -1651,7 +2098,12 @@ export function mount(container, ctx = {}) {
     errEl.textContent = message;
     errEl.hidden = false;
     inputEl.setAttribute("aria-invalid", "true");
-    inputEl.setAttribute("aria-describedby", errEl.id);
+    const ids = [];
+    if (inputEl.dataset?.hintId) {
+      ids.push(inputEl.dataset.hintId);
+    }
+    ids.push(errEl.id);
+    inputEl.setAttribute("aria-describedby", ids.join(" "));
   }
 
   function clearFieldError(inputEl) {
@@ -1661,7 +2113,11 @@ export function mount(container, ctx = {}) {
       errEl.hidden = true;
     }
     inputEl.removeAttribute("aria-invalid");
-    inputEl.removeAttribute("aria-describedby");
+    if (inputEl.dataset?.hintId) {
+      inputEl.setAttribute("aria-describedby", inputEl.dataset.hintId);
+    } else {
+      inputEl.removeAttribute("aria-describedby");
+    }
   }
 
   function clearAllFieldErrors() {
@@ -1729,7 +2185,7 @@ export function mount(container, ctx = {}) {
   }
 
   const requiredNumericSpecs = [
-    ["minDisk", minDiskInput, "磁盘告警阈值 (GB)", { min: 0, max: 100000, unit: "GB" }],
+    ["minDisk", minDiskInput, "磁盘告警阈值 (GB)", { min: 0, max: 100000, unit: "GB", zeroDisables: true }],
     ["interval", intervalInput, "默认抽帧间隔 (秒)", { min: 1, max: 3600, unit: "秒" }],
     ["solidStd", solidStdInput, "纯色标准差上限", { min: 0, max: 255 }],
     ["solidRange", solidRangeInput, "亮度动态范围上限 (p99-p01)", { min: 0, max: 255 }],
@@ -1741,10 +2197,10 @@ export function mount(container, ctx = {}) {
     ["dedupHamming", dedupHammingInput, "最大汉明距离 (0-64)", { integer: true, min: 0, max: 64 }],
     ["batchSize", batchSizeInput, "每批目标数 (batch_size)", { integer: true, min: 1, max: 200 }],
     ["tileOverlap", tileOverlapInput, "切片重叠率 (0-0.4)", { min: 0, max: 0.4 }],
-    ["nmsIou", nmsIouInput, "跨块 NMS IoU 阈值", { min: 0.01, max: 1 }],
-    ["minBoxPx", minBoxPxInput, "最小框边长 (min_box_px)", { integer: true, min: 0, max: 4096, unit: "px" }],
-    ["maxBoxCov", maxBoxCovInput, "整图伪框覆盖阈值", { min: 0.01, max: 1 }],
-    ["fullTileCov", fullTileCovInput, "满切片伪框阈值 (full_tile_coverage)", { min: 0, max: 1 }],
+    ["nmsIou", nmsIouInput, "跨块 NMS IoU 阈值", { exclusiveMin: 0, max: 1 }],
+    ["minBoxPx", minBoxPxInput, "最小框边长 (min_box_px)", { integer: true, min: 0, max: 4096, unit: "px", zeroDisables: true }],
+    ["maxBoxCov", maxBoxCovInput, "整图伪框覆盖阈值", { exclusiveMin: 0, max: 1 }],
+    ["fullTileCov", fullTileCovInput, "满切片伪框阈值 (full_tile_coverage)", { min: 0, max: 1, zeroDisables: true }],
     ["maxRetries", maxRetriesInput, "单批最大重试次数", { integer: true, min: 0, max: 10, unit: "次" }],
     ["cooldown", cooldownInput, "节点异常冷却秒数", { integer: true, min: 1, max: 3600, unit: "秒" }],
   ];
@@ -1808,15 +2264,24 @@ export function mount(container, ctx = {}) {
       }
       markParamsDirty(computeParamsDirty());
     };
-    input.addEventListener("input", validateOne);
+    input.addEventListener("input", () => {
+      paramsEditGen += 1;
+      validateOne();
+    });
     input.addEventListener("blur", validateOne);
   }
   for (const ctrl of [blankEnabledInput, dedupEnabledInput, dedupScopeSelect, tileModeSelect]) {
-    ctrl.addEventListener("change", () => markParamsDirty(computeParamsDirty()));
+    ctrl.addEventListener("change", () => {
+      paramsEditGen += 1;
+      markParamsDirty(computeParamsDirty());
+    });
   }
 
   paramsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (!settingsLoaded || savingParams) {
+      return;
+    }
     const parsedValues = {};
     let firstInvalid = null;
     for (const [key, input, label, opts] of requiredNumericSpecs) {
@@ -1835,9 +2300,7 @@ export function mount(container, ctx = {}) {
       if (blankThresholdIdSet.has(firstInvalid.input.id)) {
         blankThresholdsDisclosure.open = true;
       }
-      if (typeof firstInvalid.input.focus === "function") {
-        firstInvalid.input.focus();
-      }
+      firstInvalid.input?.focus?.();
       return;
     }
 
@@ -1855,36 +2318,120 @@ export function mount(container, ctx = {}) {
     blankPresetSelect.value = effectiveBlankPreset;
     dedupPresetSelect.value = effectiveDedupPreset;
 
-    saveParamsBtn.disabled = true;
-    saveParamsBottomBtn.disabled = true;
-    const payload = {
-      min_free_disk_gb: parsedValues.minDisk,
-      default_frame_interval_sec: parsedValues.interval,
-      blank_filter: {
-        enabled: blankEnabledInput.checked,
-        preset: effectiveBlankPreset,
-        ...blankThresholds,
-        version: currentSettings?.blank_filter?.version ?? "blank-v1",
-      },
-      dedup: {
-        enabled: dedupEnabledInput.checked,
-        scope: dedupScopeSelect.value,
-        preset: effectiveDedupPreset,
-        max_hamming: parsedValues.dedupHamming,
-        version: currentSettings?.dedup?.version ?? "dhash64-v1",
-      },
-      inference_defaults: {
-        batch_size: parsedValues.batchSize,
-        tile_mode: tileModeSelect.value,
-        tile_overlap: parsedValues.tileOverlap,
-        nms_iou: parsedValues.nmsIou,
-        min_box_px: parsedValues.minBoxPx,
-        max_box_coverage: parsedValues.maxBoxCov,
-        full_tile_coverage: parsedValues.fullTileCov,
-        max_retries: parsedValues.maxRetries,
-        endpoint_cooldown_sec: parsedValues.cooldown,
-      },
-    };
+    const priorBf = currentSettings?.blank_filter ?? {};
+    const priorDd = currentSettings?.dedup ?? {};
+    const priorInf = currentSettings?.inference_defaults ?? {};
+
+    const payload = {};
+    const expectedValues = {};
+
+    const priorMinDisk = Number(currentSettings?.min_free_disk_gb ?? 10.0);
+    if (!numbersEqual(parsedValues.minDisk, priorMinDisk)) {
+      payload.min_free_disk_gb = parsedValues.minDisk;
+      expectedValues.min_free_disk_gb = priorMinDisk;
+    }
+
+    const priorInterval = Number(currentSettings?.default_frame_interval_sec ?? 2.0);
+    if (!numbersEqual(parsedValues.interval, priorInterval)) {
+      payload.default_frame_interval_sec = parsedValues.interval;
+      expectedValues.default_frame_interval_sec = priorInterval;
+    }
+
+    const bfPatch = {};
+    const bfExpected = {};
+    const priorBfEnabled = Boolean(priorBf.enabled ?? true);
+    if (blankEnabledInput.checked !== priorBfEnabled) {
+      bfPatch.enabled = blankEnabledInput.checked;
+      bfExpected.enabled = priorBfEnabled;
+    }
+    const bfNumberKeys = [
+      ["solid_std_max", parsedValues.solidStd, 6.0],
+      ["solid_range_max", parsedValues.solidRange, 18.0],
+      ["solid_block_std_max", parsedValues.solidBlock, 8.0],
+      ["black_mean_max", parsedValues.blackMean, 15.0],
+      ["black_std_max", parsedValues.blackStd, 12.0],
+      ["white_mean_min", parsedValues.whiteMean, 245.0],
+      ["white_std_max", parsedValues.whiteStd, 12.0],
+    ];
+    let bfNumericChanged = false;
+    for (const [k, nextVal, fallback] of bfNumberKeys) {
+      const priorVal = Number(priorBf[k] ?? fallback);
+      if (!numbersEqual(nextVal, priorVal)) {
+        bfPatch[k] = nextVal;
+        bfExpected[k] = priorVal;
+        bfNumericChanged = true;
+      }
+    }
+    if (bfNumericChanged) {
+      bfPatch.preset = effectiveBlankPreset;
+    }
+    if (Object.keys(bfPatch).length > 0) {
+      payload.blank_filter = bfPatch;
+      expectedValues.blank_filter = bfExpected;
+    }
+
+    const ddPatch = {};
+    const ddExpected = {};
+    const priorDdEnabled = Boolean(priorDd.enabled ?? true);
+    if (dedupEnabledInput.checked !== priorDdEnabled) {
+      ddPatch.enabled = dedupEnabledInput.checked;
+      ddExpected.enabled = priorDdEnabled;
+    }
+    const priorDdScope = priorDd.scope ?? "TASK";
+    if (dedupScopeSelect.value !== priorDdScope) {
+      ddPatch.scope = dedupScopeSelect.value;
+      ddExpected.scope = priorDdScope;
+    }
+    const priorDdHamming = Number(priorDd.max_hamming ?? 6);
+    if (!numbersEqual(parsedValues.dedupHamming, priorDdHamming)) {
+      ddPatch.max_hamming = parsedValues.dedupHamming;
+      ddPatch.preset = effectiveDedupPreset;
+      ddExpected.max_hamming = priorDdHamming;
+    }
+    if (Object.keys(ddPatch).length > 0) {
+      payload.dedup = ddPatch;
+      expectedValues.dedup = ddExpected;
+    }
+
+    const infPatch = {};
+    const infExpected = {};
+    const priorTileMode = priorInf.tile_mode ?? "FULL";
+    if (tileModeSelect.value !== priorTileMode) {
+      infPatch.tile_mode = tileModeSelect.value;
+      infExpected.tile_mode = priorTileMode;
+    }
+    const infNumberKeys = [
+      ["batch_size", parsedValues.batchSize, 8],
+      ["tile_overlap", parsedValues.tileOverlap, 0.15],
+      ["nms_iou", parsedValues.nmsIou, 0.5],
+      ["min_box_px", parsedValues.minBoxPx, 8],
+      ["max_box_coverage", parsedValues.maxBoxCov, 0.95],
+      ["full_tile_coverage", parsedValues.fullTileCov, 0.95],
+      ["max_retries", parsedValues.maxRetries, 2],
+      ["endpoint_cooldown_sec", parsedValues.cooldown, 60],
+    ];
+    for (const [k, nextVal, fallback] of infNumberKeys) {
+      const priorVal = Number(priorInf[k] ?? fallback);
+      if (!numbersEqual(nextVal, priorVal)) {
+        infPatch[k] = nextVal;
+        infExpected[k] = priorVal;
+      }
+    }
+    if (Object.keys(infPatch).length > 0) {
+      payload.inference_defaults = infPatch;
+      expectedValues.inference_defaults = infExpected;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      markParamsDirty(false);
+      showToast("默认参数未发生变化，无需保存", "info");
+      return;
+    }
+    payload.expected_values = expectedValues;
+
+    const submittedGen = paramsEditGen;
+    savingParams = true;
+    syncSettingsActionButtons();
 
     const seq = ++settingsSeq;
     try {
@@ -1895,18 +2442,35 @@ export function mount(container, ctx = {}) {
       });
       if (!unmounted) {
         if (seq === settingsSeq) {
-          fillSettingsForm(updated, { preserveRootsDraft: rootsDirty });
+          currentSettings = updated;
+          settingsLoaded = true;
+          hideSettingsStatusBanner();
+          if (paramsEditGen === submittedGen) {
+            fillSettingsForm(updated, { preserveRootsDraft: rootsDirty });
+          } else {
+            markParamsDirty(computeParamsDirty());
+          }
         }
         showToast("全局默认参数已保存", "success");
       }
     } catch (error) {
       if (!unmounted) {
-        showToast(error.message, "error");
+        if (error && error.status === 409) {
+          const msg =
+            error.message || "全局默认参数已被其他页面修改，请重新加载最新配置后核对再保存。";
+          showSettingsStatusBanner(`保存冲突：${msg}`, {
+            tone: "warn",
+            buttonLabel: "重新加载最新设置",
+          });
+          showToast(`保存冲突：${msg}`, "warning", { durationMs: 8000 });
+        } else {
+          showToast(error.message, "error");
+        }
       }
     } finally {
+      savingParams = false;
       if (!unmounted) {
-        saveParamsBtn.disabled = false;
-        saveParamsBottomBtn.disabled = false;
+        syncSettingsActionButtons();
       }
     }
   });
@@ -1916,18 +2480,31 @@ export function mount(container, ctx = {}) {
     try {
       const settings = await apiFetch("/api/settings");
       if (!unmounted && seq === settingsSeq) {
+        settingsLoaded = true;
+        hideSettingsStatusBanner();
         fillSettingsForm(settings, {
           preserveRootsDraft: preserveDirty && rootsDirty,
           preserveParamsDraft: preserveDirty && paramsDirty,
         });
+        syncSettingsActionButtons();
       }
     } catch (error) {
       if (!unmounted && seq === settingsSeq) {
+        if (!settingsLoaded) {
+          renderRootsList();
+          showSettingsStatusBanner(
+            `读取全局设置失败：${error.message || "网络或服务异常"}。在成功加载前已禁用保存，避免覆盖现有配置。`,
+            { tone: "danger", buttonLabel: "重新加载设置" }
+          );
+        }
+        syncSettingsActionButtons();
         showToast(error.message, "error");
       }
     }
   }
 
+  renderRootsList();
+  syncSettingsActionButtons();
   pollSystemStatus();
   loadSettings();
   loadEndpoints();

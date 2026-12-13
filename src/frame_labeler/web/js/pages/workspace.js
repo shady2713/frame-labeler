@@ -2,17 +2,76 @@ import {
   apiFetch as defaultApiFetch,
   subscribeEvents as defaultSubscribeEvents,
 } from "../api.js";
-import {
-  formatPtsMs,
-  formatTargetLabel,
-  renderBboxViewer,
-} from "../components/bbox_viewer.js";
+import * as bboxViewer from "../components/bbox_viewer.js";
 import {
   confirmDialog as defaultConfirmDialog,
   showToast as defaultShowToast,
 } from "../components/toast.js";
 import { mount as mountExport } from "./workspace_export.js";
 import { mount as mountReview } from "./workspace_review.js";
+
+const { formatPtsMs, renderBboxViewer } = bboxViewer;
+
+const INFERENCE_STATUS_LABELS = {
+  PENDING: "待推理",
+  RUNNING: "推理中",
+  COMPLETE: "已完成",
+  PARTIAL_FAILED: "部分失败",
+  FAILED: "推理失败",
+  MISSING_FILE: "文件缺失",
+};
+
+function formatInferenceStatus(status) {
+  if (typeof bboxViewer.formatInferenceStatusLabel === "function") {
+    return bboxViewer.formatInferenceStatusLabel(status);
+  }
+  const key = String(status || "").toUpperCase();
+  return INFERENCE_STATUS_LABELS[key] || (key ? `状态未知 (${key})` : "状态未知");
+}
+
+function formatTargetPrimary(status) {
+  if (typeof bboxViewer.formatTargetPrimaryLabel === "function") {
+    return bboxViewer.formatTargetPrimaryLabel(status);
+  }
+  if (status === "PRESENT") {
+    return "命中";
+  }
+  if (status === "ABSENT") {
+    return "未命中";
+  }
+  return "未判定";
+}
+
+function formatTargetRawValue(status) {
+  if (status === "PRESENT") {
+    return "1";
+  }
+  if (status === "ABSENT") {
+    return "0";
+  }
+  return "空";
+}
+
+function formatPreviewFrameSummary(frame) {
+  if (typeof bboxViewer.formatFrameHitSummary === "function") {
+    return bboxViewer.formatFrameHitSummary(frame);
+  }
+  const hits = Number(frame?.hit_target_count || 0);
+  const status = String(frame?.inference_status || "").toUpperCase();
+  if (hits > 0) {
+    return `命中 ${hits} 类`;
+  }
+  if (status === "PENDING") {
+    return "待推理";
+  }
+  if (status === "RUNNING") {
+    return "推理中";
+  }
+  if (status === "PARTIAL_FAILED" || status === "FAILED" || frame?.has_partial_coverage) {
+    return "未判定";
+  }
+  return "模型未命中";
+}
 
 const ACTIVE_STATUSES = new Set(["PREPROCESSING", "RUNNING"]);
 const QUIESCENT_STATUSES = new Set(["PAUSED", "COMPLETED", "COMPLETED_WITH_FAILURES"]);
@@ -108,6 +167,7 @@ export function mount(container, ctx = {}) {
   let selectedFrameId = null;
   let currentFrameDetail = null;
   let lastFrameSyncKey = "";
+  let lastReviewMonitorSyncKey = "";
 
   let tasksSeq = 0;
   let monitorSeq = 0;
@@ -603,10 +663,35 @@ export function mount(container, ctx = {}) {
     }
   }
 
+  function buildMonitorSyncKey(monitor) {
+    if (!monitor) {
+      return "";
+    }
+    return (
+      `${monitor.task_id}:${monitor.status ?? ""}:${monitor.run_epoch ?? ""}:` +
+      `${monitor.funnel?.frames_retained ?? 0}:${monitor.funnel?.frames_complete ?? 0}:` +
+      `${monitor.funnel?.batches_succeeded ?? 0}:${monitor.funnel?.batches_failed ?? 0}:` +
+      `${monitor.plan_version ?? 1}`
+    );
+  }
+
   function syncSteadyBarVisibility() {
     const inReviewDetail = activeTab === "review" && reviewDetailActive;
     const hideSteady = inReviewDetail || activeTab === "review" || activeTab === "export";
-    headerCard.hidden = inReviewDetail;
+    headerCard.hidden = false;
+    if (inReviewDetail) {
+      headerCard.classList.add("fl-ws-header-compact");
+    } else {
+      headerCard.classList.remove("fl-ws-header-compact");
+    }
+    heading.hidden = inReviewDetail;
+    streamBadge.hidden = inReviewDetail;
+    refreshBtn.hidden = inReviewDetail;
+    startBtn.hidden = inReviewDetail;
+    pauseBtn.hidden = inReviewDetail;
+    resumeBtn.hidden = inReviewDetail;
+    cancelBtn.hidden = inReviewDetail;
+    bannersHost.hidden = inReviewDetail;
     steadyBar.hidden = hideSteady;
     if (hideSteady) {
       appendDrawer.hidden = true;
@@ -623,6 +708,9 @@ export function mount(container, ctx = {}) {
     }
     monitorPane.hidden = tabId !== "monitor";
     previewPane.hidden = tabId !== "preview";
+    if (tabId === "review") {
+      lastReviewMonitorSyncKey = buildMonitorSyncKey(currentMonitor);
+    }
     for (const [id, entry] of customTabs.entries()) {
       entry.pane.hidden = id !== tabId;
       if (id === tabId && typeof entry.onActivate === "function") {
@@ -921,7 +1009,12 @@ export function mount(container, ctx = {}) {
     const succeededBatches = f.batches_succeeded ?? 0;
     const failedBatches = f.batches_failed ?? 0;
     const doneBatches = succeededBatches + failedBatches;
-    const pct = totalBatches > 0 ? Math.min(100, Math.round((doneBatches / totalBatches) * 100)) : 0;
+    const pct =
+      totalBatches <= 0
+        ? 0
+        : doneBatches >= totalBatches
+          ? 100
+          : Math.min(99, Math.floor((doneBatches / totalBatches) * 100));
     batchCard.value.textContent = `已处理 ${doneBatches}/${totalBatches} (${pct}%)`;
     const tailParts = [];
     if ((f.batches_running ?? 0) > 0) {
@@ -1067,11 +1160,18 @@ export function mount(container, ctx = {}) {
       opt.textContent = `${monitor.name} [${monitor.status}]`;
     }
 
-    const syncKey = `${monitor.task_id}:${monitor.funnel?.frames_retained ?? 0}:${monitor.funnel?.batches_succeeded ?? 0}:${monitor.funnel?.batches_failed ?? 0}:${monitor.plan_version ?? 1}`;
+    const syncKey = buildMonitorSyncKey(monitor);
     if (activeTab === "preview" && syncKey !== lastFrameSyncKey) {
       lastFrameSyncKey = syncKey;
       if (!skipPreviewSync) {
         loadTaskFrames(monitor.task_id, requestedPreviewPage);
+      }
+    }
+    if (activeTab === "review" && syncKey !== lastReviewMonitorSyncKey) {
+      lastReviewMonitorSyncKey = syncKey;
+      const reviewEntry = customTabs.get("review");
+      if (typeof reviewEntry?.onMonitorUpdate === "function") {
+        reviewEntry.onMonitorUpdate(monitor.task_id, monitor);
       }
     }
   }
@@ -1104,7 +1204,8 @@ export function mount(container, ctx = {}) {
       const pill = document.createElement("span");
       pill.className = "label-pill";
       pill.dataset.state = target.status;
-      pill.textContent = formatTargetLabel(target);
+      pill.textContent = formatTargetPrimary(target.status);
+      pill.title = `原值 ${formatTargetRawValue(target.status)}`;
       labelCell.appendChild(pill);
       row.appendChild(labelCell);
 
@@ -1132,7 +1233,7 @@ export function mount(container, ctx = {}) {
     frameTitleEl.textContent = `帧 #${detail.frame_id} · ${detail.file_name}`;
     frameMetaEl.textContent =
       `落盘尺寸: ${detail.width}x${detail.height} | 目标时刻: ${detail.target_t_ms} ms | ` +
-      `实测 PTS: ${formatPtsMs(detail.actual_pts_ms)} | 推理状态: ${detail.inference_status} | ` +
+      `实测 PTS: ${formatPtsMs(detail.actual_pts_ms)} | 推理状态: ${formatInferenceStatus(detail.inference_status)} | ` +
       `修订: v${detail.result_revision}`;
     renderBboxViewer(bboxHost, detail, { showFiltered: showFilteredCheckbox.checked });
     renderTargetTable(detail);
@@ -1266,7 +1367,7 @@ export function mount(container, ctx = {}) {
         const sub = document.createElement("span");
         sub.className = "frame-item-sub";
         sub.textContent =
-          `${frame.inference_status} · 命中 ${frame.hit_target_count} · ${formatPtsMs(frame.actual_pts_ms)}`;
+          `${formatInferenceStatus(frame.inference_status)} · ${formatPreviewFrameSummary(frame)} · ${formatPtsMs(frame.actual_pts_ms)}`;
         btn.appendChild(sub);
         btn.addEventListener("click", () => loadFrameDetail(taskId, frame.frame_id));
         li.appendChild(btn);
@@ -1477,6 +1578,7 @@ export function mount(container, ctx = {}) {
     previewTotal = 0;
     previewTotalPages = 0;
     lastFrameSyncKey = "";
+    lastReviewMonitorSyncKey = "";
     appendDrawerOpen = false;
     appendDrawerTaskId = null;
     renderAppendDrawer();
@@ -1680,6 +1782,7 @@ export function mount(container, ctx = {}) {
       btn,
       pane,
       onActivate: hooks?.onActivate,
+      onMonitorUpdate: hooks?.onMonitorUpdate,
       destroy: hooks?.destroy,
     });
   }

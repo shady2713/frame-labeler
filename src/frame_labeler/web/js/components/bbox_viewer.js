@@ -38,6 +38,73 @@ export function formatTargetLabel(targetSummary) {
   return "空 (UNJUDGED)";
 }
 
+const INFERENCE_STATUS_LABEL_MAP = {
+  COMPLETE: "推理完成",
+  PARTIAL_FAILED: "部分失败",
+  RUNNING: "推理中",
+  PENDING: "待推理",
+};
+
+const TARGET_PRIMARY_LABEL_MAP = {
+  PRESENT: "命中",
+  ABSENT: "未命中",
+  UNJUDGED: "未判定",
+};
+
+export function formatInferenceStatusLabel(status) {
+  const key = String(status || "").toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(INFERENCE_STATUS_LABEL_MAP, key)) {
+    return INFERENCE_STATUS_LABEL_MAP[key];
+  }
+  return status ? String(status) : "未知";
+}
+
+export function formatTargetPrimaryLabel(status) {
+  const raw =
+    status && typeof status === "object" ? status.status : status;
+  const key = String(raw || "").toUpperCase();
+  return TARGET_PRIMARY_LABEL_MAP[key] || "未判定";
+}
+
+export function formatFrameHitSummary(frame) {
+  if (!frame || typeof frame !== "object") {
+    return "待推理";
+  }
+  const hitCount = Number(frame.hit_target_count || 0);
+  const validBoxCount = Array.isArray(frame.valid_detections)
+    ? frame.valid_detections.length
+    : Array.isArray(frame.detections)
+      ? frame.detections.filter(
+          (d) =>
+            (d.filtered_reason === null || d.filtered_reason === undefined) &&
+            (d.suppressed_by === null || d.suppressed_by === undefined)
+        ).length
+      : 0;
+  if (hitCount > 0) {
+    return `命中 ${hitCount} 类 · 有效框 ${validBoxCount}`;
+  }
+  const infStatus = String(frame.inference_status || "").toUpperCase();
+  if (infStatus === "PENDING") {
+    return "待推理";
+  }
+  if (infStatus === "RUNNING") {
+    return "推理中（待判定）";
+  }
+  const targets = Array.isArray(frame.targets) ? frame.targets : [];
+  const hasUnjudgedTarget = targets.some(
+    (t) => String(t?.status || "").toUpperCase() === "UNJUDGED"
+  );
+  if (
+    Boolean(frame.has_partial_coverage) ||
+    String(frame.coverage_status || "").toUpperCase() === "INCOMPLETE" ||
+    infStatus === "PARTIAL_FAILED" ||
+    hasUnjudgedTarget
+  ) {
+    return "未判定（覆盖不足）";
+  }
+  return "模型未命中（全阴性）";
+}
+
 function createSvgElement(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -170,9 +237,8 @@ export function renderBboxOverlayIntoSvg(svg, width, height, detections = [], op
 }
 
 export function renderBboxViewer(container, frameDetail, options = {}) {
-  container.replaceChildren();
-
   if (!frameDetail) {
+    container.replaceChildren();
     const empty = document.createElement("p");
     empty.className = "muted-note";
     empty.textContent = "请选择一帧以预览检测框。";
@@ -183,6 +249,7 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
   const width = Number(frameDetail.width || 0);
   const height = Number(frameDetail.height || 0);
   if (width <= 0 || height <= 0) {
+    container.replaceChildren();
     const invalid = document.createElement("p");
     invalid.className = "muted-note";
     invalid.textContent = "帧尺寸尚未落盘，无法建立 1:1 坐标视图。";
@@ -201,9 +268,39 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
   const imageUrl =
     options.imageUrl ??
     `/api/tasks/${encodeURIComponent(frameDetail.task_id)}/frames/${encodeURIComponent(frameDetail.frame_id)}/image`;
+  const viewerKey = `${imageUrl}|${width}x${height}|${zoom}|${maxHeight ?? ""}`;
+
+  // Reuse existing viewport/stage in place when only overlay props (highlight/filter/boxes) change,
+  // preserving zoom pan scrollLeft/scrollTop and avoiding unnecessary DOM/image teardown.
+  const firstChild = container.children?.[0] ?? null;
+  const existingStage =
+    zoom > 1
+      ? firstChild?.className === "bbox-viewport"
+        ? firstChild.children?.[0] ?? null
+        : null
+      : firstChild?.className === "bbox-stage"
+        ? firstChild
+        : null;
+  const existingSvg = existingStage?.children?.[1] ?? null;
+  if (
+    existingStage &&
+    existingStage._viewerKey === viewerKey &&
+    existingSvg &&
+    String(existingSvg.tagName || "").toLowerCase() === "svg"
+  ) {
+    renderBboxOverlayIntoSvg(existingSvg, width, height, frameDetail.detections, {
+      showFiltered,
+      highlightTargetId,
+      onlyTargetId,
+    });
+    return;
+  }
+
+  container.replaceChildren();
 
   const stage = document.createElement("div");
   stage.className = "bbox-stage";
+  stage._viewerKey = viewerKey;
   stage.style.aspectRatio = `${width} / ${height}`;
   if (zoom > 1) {
     stage.style.width = `${Math.round(zoom * 100)}%`;

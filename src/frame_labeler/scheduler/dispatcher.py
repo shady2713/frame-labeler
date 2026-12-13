@@ -232,6 +232,36 @@ class BatchDispatcher:
             if state.health_epoch == health_epoch:
                 state.half_open_in_flight = False
 
+    def _rollback_unregistered_lease(
+        self,
+        *,
+        batch_id: int,
+        lease_version: int,
+        attempt_id: str,
+    ) -> bool:
+        """CAS-rollback an unregistered RUNNING lease back to PENDING without reclaim_count."""
+        now = utc_now()
+        with self.database.write_tx() as conn:
+            updated = conn.execute(
+                """
+                UPDATE frame_batches
+                SET status = 'PENDING',
+                    lease_version = lease_version + 1,
+                    attempt_id = NULL,
+                    endpoint_id = NULL,
+                    endpoint_config_ver = NULL,
+                    leased_at = NULL,
+                    updated_at = ?
+                WHERE batch_id = ?
+                  AND lease_version = ?
+                  AND attempt_id = ?
+                  AND status = 'RUNNING'
+                  AND is_active = 1
+                """,
+                (now, batch_id, lease_version, attempt_id),
+            ).rowcount
+        return updated == 1
+
     def acquire_lease(
         self,
         *,
@@ -334,7 +364,29 @@ class BatchDispatcher:
                 ):
                     config_mismatched = True
                 else:
-                    candidates = conn.execute(
+                    progressed_candidates = conn.execute(
+                        """
+                        SELECT fb.batch_id, fb.frame_id, fb.tile_index, fb.batch_index,
+                               fb.target_ids_json, fb.result_revision, fb.lease_version,
+                               1 AS frame_has_progress
+                        FROM frame_batches fb
+                        JOIN frames f ON f.frame_id = fb.frame_id
+                        WHERE fb.task_id = ?
+                          AND fb.is_active = 1
+                          AND fb.status = 'PENDING'
+                          AND f.preprocess_status = 'RETAINED'
+                          AND EXISTS (
+                              SELECT 1 FROM frame_batches other
+                              WHERE other.frame_id = fb.frame_id
+                                AND other.is_active = 1
+                                AND other.status IN ('SUCCEEDED', 'FAILED')
+                          )
+                        ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
+                        LIMIT 512
+                        """,
+                        (task_id,),
+                    ).fetchall()
+                    standard_candidates = conn.execute(
                         """
                         SELECT fb.batch_id, fb.frame_id, fb.tile_index, fb.batch_index,
                                fb.target_ids_json, fb.result_revision, fb.lease_version,
@@ -355,6 +407,15 @@ class BatchDispatcher:
                         """,
                         (task_id,),
                     ).fetchall()
+
+                    candidates_by_id: dict[int, Any] = {}
+                    for row in progressed_candidates:
+                        candidates_by_id[int(row["batch_id"])] = row
+                    for row in standard_candidates:
+                        bid = int(row["batch_id"])
+                        if bid not in candidates_by_id:
+                            candidates_by_id[bid] = row
+                    candidates = list(candidates_by_id.values())
 
                     if candidates:
                         chosen = min(
@@ -415,15 +476,40 @@ class BatchDispatcher:
                 self._release_probe_if_unleased(endpoint_id, health_epoch, is_probe)
                 return None
 
+            lease_valid = False
+            lease_health_epoch = health_epoch
             with self._lock:
                 state = self.get_health_state(endpoint_id)
-                if is_probe:
-                    state.health_epoch += 1
-                lease_health_epoch = state.health_epoch
-                state.in_flight_attempts.add(attempt_id)
-                state.owned_views.add(
-                    (int(selected_row["frame_id"]), int(selected_row["tile_index"]))
+                is_mismatch = state.config_mismatch and (
+                    state.config_mismatch_task_id in (None, task_id)
                 )
+                probe_ok = state.half_open_in_flight and (
+                    state.cooldown_until is None or self._monotonic() >= state.cooldown_until
+                )
+                normal_ok = state.cooldown_until is None
+                if (
+                    state.health_epoch == health_epoch
+                    and not is_mismatch
+                    and (probe_ok if is_probe else normal_ok)
+                ):
+                    if is_probe:
+                        state.health_epoch += 1
+                    lease_health_epoch = state.health_epoch
+                    state.in_flight_attempts.add(attempt_id)
+                    state.owned_views.add(
+                        (int(selected_row["frame_id"]), int(selected_row["tile_index"]))
+                    )
+                    lease_valid = True
+                elif is_probe and state.health_epoch == health_epoch:
+                    state.half_open_in_flight = False
+
+            if not lease_valid:
+                self._rollback_unregistered_lease(
+                    batch_id=int(selected_row["batch_id"]),
+                    lease_version=new_lease_version,
+                    attempt_id=attempt_id,
+                )
+                return None
 
             lease = BatchLease(
                 batch_id=int(selected_row["batch_id"]),

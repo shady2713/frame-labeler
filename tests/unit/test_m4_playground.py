@@ -534,9 +534,32 @@ def test_c16_m4_02_m4_03_m4_04_isolation_free_prompt_target_sim_nms_and_multinod
                 completion_tokens=15,
             )
 
+        # Parse requested targets for group-scoped batching parity (#73).
+        first_line = prompt_text.splitlines()[0] if prompt_text else ""
+        requested_targets: set[str] = (
+            set(json.loads(first_line.removeprefix("Targets: ")))
+            if first_line.startswith("Targets: ")
+            else set()
+        )
+
         # Classification endpoint path
         if host == "node-cls.local":
-            return _chat_ok(json.dumps({"挖掘机": True, "安全帽": False, "吊车": False}))
+            cls_truth = {"挖掘机": True, "安全帽": False, "吊车": False}
+            return _chat_ok(
+                json.dumps(
+                    {
+                        name: cls_truth[name]
+                        for name in cls_truth
+                        if not requested_targets or name in requested_targets
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        def _filter_dets(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not requested_targets:
+                return items
+            return [item for item in items if item["target"] in requested_targets]
 
         sent_size, tile_idx = _identify_tile(
             body["messages"][-1]["content"][0]["image_url"]["url"]
@@ -545,17 +568,25 @@ def test_c16_m4_02_m4_03_m4_04_isolation_free_prompt_target_sim_nms_and_multinod
             if host == "node-a.local":
                 return _chat_ok(
                     json.dumps(
-                        [
-                            {"target": "挖掘机", "bbox": [100, 100, 300, 300], "confidence": 0.9},
-                            # 4px x 4px on 400x400 -> TOO_SMALL -> FILTERED_ONLY:TOO_SMALL!
-                            {"target": "安全帽", "bbox": [500, 500, 510, 510]},
-                        ],
+                        _filter_dets(
+                            [
+                                {
+                                    "target": "挖掘机",
+                                    "bbox": [100, 100, 300, 300],
+                                    "confidence": 0.9,
+                                },
+                                # 4px x 4px on 400x400 -> TOO_SMALL -> FILTERED_ONLY:TOO_SMALL!
+                                {"target": "安全帽", "bbox": [500, 500, 510, 510]},
+                            ]
+                        ),
                         ensure_ascii=False,
                     )
                 )
             return _chat_ok(
                 json.dumps(
-                    [{"target": "挖掘机", "bbox": [120, 120, 320, 320], "confidence": 0.85}],
+                    _filter_dets(
+                        [{"target": "挖掘机", "bbox": [120, 120, 320, 320], "confidence": 0.85}]
+                    ),
                     ensure_ascii=False,
                 )
             )
@@ -567,17 +598,19 @@ def test_c16_m4_02_m4_03_m4_04_isolation_free_prompt_target_sim_nms_and_multinod
         if tile_idx == 0:
             return _chat_ok(
                 json.dumps(
-                    [
-                        {"target": "挖掘机", "bbox": [876, 184, 1000, 461]},
-                        {"target": "安全帽", "bbox": [0, 0, 990, 990]},
-                    ],
+                    _filter_dets(
+                        [
+                            {"target": "挖掘机", "bbox": [876, 184, 1000, 461]},
+                            {"target": "安全帽", "bbox": [0, 0, 990, 990]},
+                        ]
+                    ),
                     ensure_ascii=False,
                 )
             )
         if tile_idx == 1:
             return _chat_ok(
                 json.dumps(
-                    [{"target": "挖掘机", "bbox": [32, 184, 157, 461]}],
+                    _filter_dets([{"target": "挖掘机", "bbox": [32, 184, 157, 461]}]),
                     ensure_ascii=False,
                 )
             )
@@ -736,7 +769,8 @@ async def test_m4_04_multi_endpoint_runs_concurrently_and_api_key_fail_closed_no
     )
 
     secret_val = "sk-top-secret-do-not-leak-999"
-    (config.data_dir / "secrets.json").write_text(
+    secrets_path = config.data_dir / "secrets.json"
+    secrets_path.write_text(
         json.dumps(
             {
                 "endpoints": {
@@ -760,6 +794,7 @@ async def test_m4_04_multi_endpoint_runs_concurrently_and_api_key_fail_closed_no
         ),
         encoding="utf-8",
     )
+    secrets_path.chmod(0o600)
 
     both_in_flight = asyncio.Event()
     in_flight_hosts: set[str] = set()

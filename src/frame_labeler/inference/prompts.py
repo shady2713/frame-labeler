@@ -33,6 +33,8 @@ def build_detection_prompt(
     parser = get_parser(parser_profile, mode="DETECTION")
     if coord_space not in _VALID_COORD_SPACES:
         raise ValueError(f"不支持的坐标空间: {coord_space}")
+    if parser.profile == "wevisone_token" and coord_space == "pixels":
+        raise ValueError("wevisone_token 仅支持归一化坐标 (normalized)，不支持 pixels 坐标空间")
 
     names, hint_block = _format_target_lines(targets)
     if parser.profile == "wevisone_token":

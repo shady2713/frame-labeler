@@ -382,7 +382,9 @@ async def create_task(payload: TaskCreateRequest, request: Request) -> dict[str,
 
     try:
         mode, warnings = validate_task_endpoints(
-            endpoints, allow_mixed_endpoints=payload.allow_mixed_endpoints
+            endpoints,
+            allow_mixed_endpoints=payload.allow_mixed_endpoints,
+            coord_space=payload.coord_space,
         )
         video_paths = await asyncio.to_thread(
             collect_video_paths, payload.video_paths, allowed_roots
@@ -491,7 +493,77 @@ async def create_task(payload: TaskCreateRequest, request: Request) -> dict[str,
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
 
-    return {**summary, "warnings": warnings}
+    if not payload.auto_start:
+        return {
+            **summary,
+            "warnings": warnings,
+            "auto_start_requested": False,
+            "started": False,
+            "start_error": None,
+        }
+
+    state = request.app.state
+    if getattr(state, "shutdown_requested", False) or getattr(
+        state, "shutdown_in_progress", False
+    ):
+        return {
+            **summary,
+            "warnings": warnings,
+            "auto_start_requested": True,
+            "started": False,
+            "start_error": {
+                "error_code": "SERVICE_UNAVAILABLE",
+                "status_code": 503,
+                "message": "服务正在停服，拒绝启动或继续任务",
+            },
+        }
+
+    try:
+        started_summary = await engine.start_task(summary["task_id"])
+    except TaskConflictError as exc:
+        return {
+            **summary,
+            "warnings": warnings,
+            "auto_start_requested": True,
+            "started": False,
+            "start_error": {
+                "error_code": getattr(exc, "error_code", "CONFLICT"),
+                "status_code": 409,
+                "message": str(exc),
+            },
+        }
+    except LowDiskSpaceError as exc:
+        return {
+            **summary,
+            "warnings": warnings,
+            "auto_start_requested": True,
+            "started": False,
+            "start_error": {
+                "error_code": getattr(exc, "error_code", "LOW_DISK_SPACE"),
+                "status_code": 507,
+                "message": str(exc),
+            },
+        }
+    except ServiceShuttingDownError as exc:
+        return {
+            **summary,
+            "warnings": warnings,
+            "auto_start_requested": True,
+            "started": False,
+            "start_error": {
+                "error_code": getattr(exc, "error_code", "SERVICE_UNAVAILABLE"),
+                "status_code": 503,
+                "message": str(exc),
+            },
+        }
+
+    return {
+        **started_summary,
+        "warnings": warnings,
+        "auto_start_requested": True,
+        "started": True,
+        "start_error": None,
+    }
 
 
 @router.get("/{task_id}")
@@ -639,6 +711,18 @@ def rerun_endpoint(
     except Exception as exc:
         raise _translate_domain_error(exc) from exc
     return {**summary, "rerun_batches": rerun_batches}
+
+
+@router.post("/{task_id}/videos/{video_id}/retry")
+def retry_task_video(
+    task_id: str, video_id: str, request: Request
+) -> dict[str, Any]:
+    engine = request.app.state.task_engine
+    try:
+        summary, video = engine.state_machine.retry_failed_video(task_id, video_id)
+    except Exception as exc:
+        raise _translate_domain_error(exc) from exc
+    return {**summary, "video": video}
 
 
 @router.get("/{task_id}/monitor")

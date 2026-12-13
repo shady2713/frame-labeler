@@ -17,6 +17,16 @@ def _parse_allowed_hosts(raw: str | None) -> tuple[str, ...]:
     return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
 
 
+def validate_data_dir(path: Path) -> None:
+    """Reject filesystem root or user home directory as DATA_DIR before writing any files."""
+    resolved_root = Path(path).expanduser().resolve()
+    home_resolved = Path.home().resolve()
+    if resolved_root == Path(resolved_root.anchor) or resolved_root == home_resolved:
+        raise ValueError(
+            f"DATA_DIR cannot be filesystem root or user home directory: {resolved_root}"
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "127.0.0.1"
@@ -64,12 +74,7 @@ class Config:
         return self.data_dir / "exports"
 
     def prepare_directories(self) -> None:
-        resolved_root = self.data_dir.resolve()
-        home_resolved = Path.home().resolve()
-        if resolved_root == Path(resolved_root.anchor) or resolved_root == home_resolved:
-            raise ValueError(
-                f"DATA_DIR cannot be filesystem root or user home directory: {resolved_root}"
-            )
+        validate_data_dir(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         for path in (
             self.frames_dir,

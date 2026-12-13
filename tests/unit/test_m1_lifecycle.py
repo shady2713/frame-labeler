@@ -321,7 +321,10 @@ def test_health_static_status_and_json_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "router", router)
     with TestClient(create_app(config)) as client:
         assert client.get("/api/health").json() == {
-            "service": SERVICE_NAME, "version": __version__, "pid": os.getpid(),
+            "service": SERVICE_NAME,
+            "version": __version__,
+            "pid": os.getpid(),
+            "data_dir_id": system.compute_data_dir_id(config.data_dir),
         }
         status = client.get("/api/system/status").json()
         assert (status["host"], status["port"], status["data_dir"]) == (

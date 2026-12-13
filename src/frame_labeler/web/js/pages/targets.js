@@ -291,6 +291,16 @@ const SCOPED_STYLES = `
   max-width: 8.5rem;
 }
 
+.targets-dialog-id-meta {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .targets-group-cell {
   white-space: nowrap;
 }
@@ -402,6 +412,12 @@ const SCOPED_STYLES = `
   gap: 0.75rem;
 }
 
+.targets-field-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
 .targets-preview-box {
   display: grid;
   gap: 0.75rem;
@@ -457,6 +473,10 @@ const SCOPED_STYLES = `
 @media (max-width: 900px) {
   .targets-preview-stats {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .targets-field-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -765,7 +785,7 @@ export function mount(container, ctx = {}) {
     attrs: { id: `${idPrefix}-edit-title` },
   });
   const editIdHint = createEl("p", {
-    className: "muted-note targets-id-meta",
+    className: "muted-note targets-dialog-id-meta",
     attrs: { hidden: "" },
   });
   const editError = createEl("p", {
@@ -847,7 +867,7 @@ export function mount(container, ctx = {}) {
   const importHint = createEl("p", {
     className: "muted-note",
     text:
-      "CSV 支持表头 name,group_name,description（兼容 UTF-8 BOM）或无表头列；TXT 支持每行一个目标（名称、制表符或逗号分隔，自动跳过空行与 # 注释行）。请先执行预览再确认写入。",
+      "CSV 支持表头 name,group_name,description（兼容 UTF-8 BOM）或无表头列；TXT 支持每行一个目标（名称、制表符或逗号分隔，自动跳过空行与 # 注释行）。若首行名称恰好与表头别名（如 ID）重合，请将“首行表头模式”切换为“无表头纯数据”后预览确认。",
   });
   const importError = createEl("p", {
     className: "notice targets-notice-error",
@@ -893,7 +913,7 @@ export function mount(container, ctx = {}) {
   });
   pasteField.appendChild(pasteTextarea);
 
-  const optionsGrid = createEl("div", { className: "targets-field-grid" });
+  const optionsGrid = createEl("div", { className: "targets-field-grid-3" });
 
   const formatField = createEl("div", { className: "targets-field" });
   formatField.appendChild(
@@ -910,6 +930,21 @@ export function mount(container, ctx = {}) {
   }
   formatField.appendChild(formatSelect);
 
+  const headerModeField = createEl("div", { className: "targets-field" });
+  headerModeField.appendChild(
+    createEl("label", { text: "首行表头模式", attrs: { for: `${idPrefix}-header-mode` } })
+  );
+  const headerModeSelect = createEl("select", { attrs: { id: `${idPrefix}-header-mode` } });
+  for (const [val, label] of [
+    ["auto", "自动识别"],
+    ["header", "首行是表头"],
+    ["headerless", "无表头纯数据"],
+  ]) {
+    const opt = createEl("option", { text: label, attrs: { value: val } });
+    headerModeSelect.appendChild(opt);
+  }
+  headerModeField.appendChild(headerModeSelect);
+
   const strategyField = createEl("div", { className: "targets-field" });
   strategyField.appendChild(
     createEl("label", { text: "重名冲突策略", attrs: { for: `${idPrefix}-strategy` } })
@@ -924,7 +959,9 @@ export function mount(container, ctx = {}) {
     strategySelect.appendChild(opt);
   }
   strategyField.appendChild(strategySelect);
-  optionsGrid.append(formatField, strategyField);
+  optionsGrid.appendChild(formatField);
+  optionsGrid.appendChild(headerModeField);
+  optionsGrid.appendChild(strategyField);
 
   const previewContainer = createEl("div", {
     className: "targets-preview-box",
@@ -1096,13 +1133,14 @@ export function mount(container, ctx = {}) {
 
     const activeCount = state.allItems.filter((item) => !item.archived).length;
     const archivedCount = state.allItems.length - activeCount;
+    const globalGroupCount = computeGroupsForItems(state.allItems).length;
     visibleCount.textContent =
       filtered.length === scopedItems.length
         ? `共 ${filtered.length} 项`
         : `匹配 ${filtered.length} / ${scopedItems.length} 项`;
 
     countSummary.textContent =
-      `正常 ${activeCount} · 已归档 ${archivedCount} · ${state.groups.length} 个分组`;
+      `正常 ${activeCount} · 已归档 ${archivedCount} · ${globalGroupCount} 个分组`;
 
     const hasActiveFilters =
       Boolean(state.searchQuery.trim()) ||
@@ -1223,14 +1261,16 @@ export function mount(container, ctx = {}) {
     try {
       const data = await apiFetch("/api/targets?include_archived=true");
       if (reqId !== loadSeq || signal.aborted) {
-        return;
+        return false;
       }
       state.allItems = Array.isArray(data.items) ? data.items : [];
       renderAll();
+      return true;
     } catch (error) {
       if (reqId === loadSeq && !signal.aborted) {
         notify(error.message || "加载目标对象库失败", "error");
       }
+      return false;
     } finally {
       if (reqId === loadSeq) {
         state.loading = false;
@@ -1253,8 +1293,12 @@ export function mount(container, ctx = {}) {
     descInput.value = "";
     editSubmitBtn.textContent = "创建";
     editSubmitBtn.disabled = false;
-    editDialog.showModal();
-    nameInput.focus();
+    if (typeof editDialog.showModal === "function") {
+      editDialog.showModal();
+    } else {
+      editDialog.setAttribute("open", "open");
+    }
+    nameInput?.focus?.();
   }
 
   function openEditDialog(target) {
@@ -1270,8 +1314,12 @@ export function mount(container, ctx = {}) {
     descInput.value = target.description || "";
     editSubmitBtn.textContent = "保存修改";
     editSubmitBtn.disabled = false;
-    editDialog.showModal();
-    nameInput.focus();
+    if (typeof editDialog.showModal === "function") {
+      editDialog.showModal();
+    } else {
+      editDialog.setAttribute("open", "open");
+    }
+    nameInput?.focus?.();
   }
 
   async function handleEditSubmit(event) {
@@ -1280,7 +1328,7 @@ export function mount(container, ctx = {}) {
     if (!trimmedName) {
       editError.textContent = "目标名称不能为空。";
       editError.hidden = false;
-      nameInput.focus();
+      nameInput?.focus?.();
       return;
     }
 
@@ -1343,17 +1391,37 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  async function handleToggleArchive(target, triggerButton) {
+  function focusTargetActionButton(targetId) {
+    const buttons = tbody.querySelectorAll("button");
+    const getId = (btn) => btn.dataset?.targetId ?? btn.getAttribute?.("data-target-id") ?? "";
+    const getAct = (btn) => btn.dataset?.action ?? btn.getAttribute?.("data-action") ?? "";
+    const match =
+      buttons.find((btn) => getId(btn) === String(targetId) && getAct(btn) === "toggle-archive" && !btn.disabled) ||
+      buttons.find((btn) => getId(btn) === String(targetId) && !btn.disabled);
+    if (match) {
+      match?.focus?.();
+      return;
+    }
+    if (!refreshButton.disabled) {
+      refreshButton?.focus?.();
+    } else {
+      searchInput?.focus?.();
+    }
+  }
+
+  async function handleToggleArchive(target, triggerButton, { desiredArchived } = {}) {
     if (busyTargetIds.has(target.target_id)) {
       return;
     }
-    const nextArchived = !target.archived;
+    const nextArchived =
+      typeof desiredArchived === "boolean" ? desiredArchived : !Boolean(target.archived);
+    let mutationSucceeded = false;
     busyTargetIds.add(target.target_id);
     if (triggerButton) {
       triggerButton.disabled = true;
     }
     try {
-      await apiFetch(`/api/targets/${encodeURIComponent(target.target_id)}`, {
+      const updated = await apiFetch(`/api/targets/${encodeURIComponent(target.target_id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ archived: nextArchived }),
@@ -1361,20 +1429,43 @@ export function mount(container, ctx = {}) {
       if (signal.aborted) {
         return;
       }
-      await loadTargets();
+      mutationSucceeded = true;
+      const merged = {
+        ...target,
+        ...(updated && typeof updated === "object" ? updated : {}),
+        archived: nextArchived,
+      };
+      let patched = false;
+      state.allItems = state.allItems.map((item) => {
+        if (item.target_id === target.target_id) {
+          patched = true;
+          return { ...item, ...merged };
+        }
+        return item;
+      });
+      if (!patched) {
+        state.allItems = [...state.allItems, merged];
+      }
+      renderAll();
+
+      const refreshed = await loadTargets();
       if (!signal.aborted) {
         if (nextArchived) {
-          state.lastArchivedTarget = { ...target, archived: true };
-          archiveRecoveryText.textContent = `已归档目标“${target.name}”（历史任务快照不受影响）。`;
+          state.lastArchivedTarget = { ...merged, archived: true };
+          archiveRecoveryText.textContent = `已归档目标“${merged.name}”（历史任务快照不受影响）。`;
           undoArchiveBtn.disabled = false;
           archiveRecoveryBanner.hidden = false;
-          setInlineNotice("");
+          if (refreshed) {
+            setInlineNotice("");
+          }
         } else {
           if (state.lastArchivedTarget?.target_id === target.target_id) {
             state.lastArchivedTarget = null;
             archiveRecoveryBanner.hidden = true;
           }
-          notify(`已恢复目标“${target.name}”。`, "success");
+          if (refreshed) {
+            notify(`已恢复目标“${merged.name}”。`, "success");
+          }
         }
       }
     } catch (error) {
@@ -1388,6 +1479,13 @@ export function mount(container, ctx = {}) {
       }
       if (!signal.aborted) {
         renderTable();
+        if (mutationSucceeded) {
+          if (nextArchived) {
+            undoArchiveBtn?.focus?.();
+          } else {
+            focusTargetActionButton(target.target_id);
+          }
+        }
       }
     }
   }
@@ -1408,9 +1506,14 @@ export function mount(container, ctx = {}) {
     clearFileBtn.hidden = true;
     pasteTextarea.value = "";
     formatSelect.value = "auto";
+    headerModeSelect.value = "auto";
     strategySelect.value = "skip";
     clearImportPreview();
-    importDialog.showModal();
+    if (typeof importDialog.showModal === "function") {
+      importDialog.showModal();
+    } else {
+      importDialog.setAttribute("open", "open");
+    }
   }
 
   function buildPreviewTable(headers, rows) {
@@ -1574,11 +1677,13 @@ export function mount(container, ctx = {}) {
 
     const strategy = strategySelect.value;
     const format = formatSelect.value;
+    const headerMode = headerModeSelect.value || "auto";
 
     if (selectedFile) {
       const formData = new FormData();
       formData.append("file", selectedFile);
       formData.append("format", format);
+      formData.append("header_mode", headerMode);
       formData.append("conflict_strategy", strategy);
       formData.append("dry_run", dryRun ? "true" : "false");
       return apiFetch("/api/targets/import", {
@@ -1593,6 +1698,7 @@ export function mount(container, ctx = {}) {
       body: JSON.stringify({
         content: pastedText,
         format,
+        header_mode: headerMode,
         conflict_strategy: strategy,
         dry_run: dryRun,
       }),
@@ -1766,7 +1872,7 @@ export function mount(container, ctx = {}) {
       state.searchQuery = "";
       clearSearchBtn.hidden = true;
       renderTable();
-      searchInput.focus();
+      searchInput?.focus?.();
     },
     { signal }
   );
@@ -1796,7 +1902,7 @@ export function mount(container, ctx = {}) {
       const target =
         state.allItems.find((item) => item.target_id === state.lastArchivedTarget.target_id) ||
         state.lastArchivedTarget;
-      handleToggleArchive(target, undoArchiveBtn);
+      handleToggleArchive(target, undoArchiveBtn, { desiredArchived: false });
     },
     { signal }
   );
@@ -1859,7 +1965,7 @@ export function mount(container, ctx = {}) {
         state.selectedGroup = "";
         state.statusView = "active";
         renderAll();
-        searchInput.focus();
+        searchInput?.focus?.();
         return;
       }
       const targetId = button.dataset.targetId;
@@ -1906,6 +2012,7 @@ export function mount(container, ctx = {}) {
   );
   pasteTextarea.addEventListener("input", clearImportPreview, { signal });
   formatSelect.addEventListener("change", clearImportPreview, { signal });
+  headerModeSelect.addEventListener("change", clearImportPreview, { signal });
   strategySelect.addEventListener("change", clearImportPreview, { signal });
 
   loadTargets();

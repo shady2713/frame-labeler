@@ -18,6 +18,7 @@ from frame_labeler.export.planner import (
     ExportOptions,
     SplitMode,
     list_task_exports,
+    load_export_durability_records,
     run_task_export,
 )
 from frame_labeler.scheduler.state_machine import LowDiskSpaceError, TaskNotFoundError
@@ -94,7 +95,7 @@ async def create_task_export(
                 {
                     "error_code": "ENOSPC",
                     "message": "磁盘已满，导出已中止并清理暂存目录",
-                    "detail": str(exc),
+                    "detail": None,
                 },
                 status_code=507,
             )
@@ -107,11 +108,7 @@ async def create_task_export(
     return {
         **result.manifest,
         "readme_text": result.readme_text,
-        "publish_status": (
-            "PUBLISHED"
-            if result.durability_confirmed
-            else "PUBLISHED_UNCONFIRMED_DURABILITY"
-        ),
+        "publish_status": result.publish_status,
         "durability_confirmed": result.durability_confirmed,
         "durability_warning": result.durability_warning,
     }
@@ -127,8 +124,14 @@ async def get_task_exports(task_id: str, request: Request) -> dict[str, Any]:
             "SELECT 1 FROM tasks WHERE task_id = ?",
             (task_id,),
         ).fetchone()
+        durability_records = load_export_durability_records(conn) if exists is not None else {}
     if exists is None:
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
 
-    items = await asyncio.to_thread(list_task_exports, config.exports_dir, task_id)
+    items = await asyncio.to_thread(
+        list_task_exports,
+        config.exports_dir,
+        task_id,
+        durability_records=durability_records,
+    )
     return {"task_id": task_id, "items": items}

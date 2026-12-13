@@ -1,3 +1,4 @@
+import hashlib
 import os
 import shlex
 import shutil
@@ -92,11 +93,18 @@ def _write_config(launcher, host, port):
 ])
 def test_launcher_probes_correct_host_and_reuses_healthy_service(launcher, host, probe):
     _write_config(launcher, host, 8765)
+    data_dir_id = hashlib.sha256(
+        str(launcher.data_dir.resolve()).encode("utf-8")
+    ).hexdigest()[:16]
+    health_json = (
+        f'{{"service":"frame-labeler","version":"0.1.0",'
+        f'"pid":42,"data_dir_id":"{data_dir_id}"}}'
+    )
     _executable(
         launcher.tools_dir / "curl",
-        """
-printf '%s\\n' "${!#}" >> "$CURL_LOG"
-printf '{"service":"frame-labeler","version":"0.1.0","pid":42}\\n200'
+        f"""
+printf '%s\\n' "${{!#}}" >> "$CURL_LOG"
+printf '{health_json}\\n200'
 """,
     )
     result = subprocess.run(

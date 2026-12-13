@@ -1,6 +1,8 @@
 import asyncio
 import errno
+import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -16,10 +18,51 @@ from fastapi.responses import JSONResponse
 from frame_labeler import SERVICE_NAME, __version__
 from frame_labeler.config import BYTES_PER_GB, DEFAULT_MIN_FREE_DISK_GB, utc_now
 from frame_labeler.db.connection import Database
-from frame_labeler.scheduler.recovery import pause_and_reclaim
+from frame_labeler.scheduler.recovery import (
+    load_pending_frame_cleanups_from_db,
+    pause_and_reclaim,
+    save_pending_frame_cleanups_to_db,
+)
 
 router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
 _STATE_INIT_LOCK = threading.Lock()
+
+
+def compute_data_dir_id(data_dir: Path) -> str:
+    return hashlib.sha256(str(data_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _persist_pending_frame_cleanups_locked(
+    state: Any, pending: dict[str, dict[str, Any]]
+) -> None:
+    database = getattr(state, "database", None)
+    if database is None:
+        return
+    snapshot = {tid: dict(entry) for tid, entry in pending.items()}
+    try:
+        with database.write_tx() as conn:
+            save_pending_frame_cleanups_to_db(conn, snapshot)
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("Failed to persist pending frame cleanups to SQLite: %s", exc)
+
+
+def hydrate_pending_frame_cleanups(
+    state: Any, database: Database | None = None
+) -> dict[str, dict[str, Any]]:
+    db = database if database is not None else getattr(state, "database", None)
+    loaded: dict[str, dict[str, Any]] = {}
+    if db is not None:
+        try:
+            with db.read_snapshot() as conn:
+                loaded = load_pending_frame_cleanups_from_db(conn)
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Failed to hydrate pending frame cleanups from SQLite: %s", exc)
+    pending, lock = get_pending_frame_cleanups(state)
+    with lock:
+        pending.clear()
+        pending.update(loaded)
+        return {tid: dict(entry) for tid, entry in pending.items()}
 
 
 def get_pending_frame_cleanups(state: Any) -> tuple[dict[str, dict[str, Any]], threading.Lock]:
@@ -52,13 +95,16 @@ def record_pending_frame_cleanup(
     }
     with lock:
         pending[task_id] = entry
+        _persist_pending_frame_cleanups_locked(state, pending)
     return dict(entry)
 
 
 def clear_pending_frame_cleanup(state: Any, task_id: str) -> None:
     pending, lock = get_pending_frame_cleanups(state)
     with lock:
-        pending.pop(task_id, None)
+        removed = pending.pop(task_id, None)
+        if removed is not None:
+            _persist_pending_frame_cleanups_locked(state, pending)
 
 
 def list_pending_frame_cleanups(state: Any) -> list[dict[str, Any]]:
@@ -79,14 +125,29 @@ def _get_shutdown_async_lock(state: Any) -> asyncio.Lock:
         return lock
 
 
-def _health_payload() -> dict[str, Any]:
-    return {"service": SERVICE_NAME, "version": __version__, "pid": os.getpid()}
+def _health_payload(config: Any | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "service": SERVICE_NAME,
+        "version": __version__,
+        "pid": os.getpid(),
+    }
+    data_dir = getattr(config, "data_dir", None)
+    if data_dir is not None:
+        payload["data_dir_id"] = compute_data_dir_id(Path(data_dir))
+    return payload
 
 
 def _is_shutting_down(state: Any) -> bool:
     return bool(
         getattr(state, "shutdown_requested", False)
         or getattr(state, "shutdown_in_progress", False)
+    )
+
+
+def _is_shutdown_retryable(state: Any) -> bool:
+    return bool(
+        getattr(state, "shutdown_in_progress", False)
+        and not getattr(state, "shutdown_requested", False)
     )
 
 
@@ -103,9 +164,13 @@ def is_disk_full(error: Exception) -> bool:
 
 @router.get("/health", response_model=None)
 def health(request: Request) -> dict[str, Any] | JSONResponse:
-    payload = _health_payload()
-    if _is_shutting_down(request.app.state):
-        return JSONResponse({**payload, "status": "shutting_down"}, status_code=503)
+    state = request.app.state
+    payload = _health_payload(getattr(state, "config", None))
+    if _is_shutting_down(state):
+        body: dict[str, Any] = {**payload, "status": "shutting_down"}
+        if _is_shutdown_retryable(state):
+            body["shutdown_retryable"] = True
+        return JSONResponse(body, status_code=503)
     return payload
 
 
@@ -220,12 +285,9 @@ def system_status(request: Request) -> dict:
     full = state.enospc or free_bytes == 0
     low = threshold_gb is not None and free_bytes < threshold_gb * BYTES_PER_GB
     return {
-        **_health_payload(),
+        **_health_payload(config),
         "status": "shutting_down" if _is_shutting_down(state) else "running",
-        "shutdown_retryable": bool(
-            getattr(state, "shutdown_in_progress", False)
-            and not getattr(state, "shutdown_requested", False)
-        ),
+        "shutdown_retryable": _is_shutdown_retryable(state),
         "host": config.host,
         "port": config.port,
         "data_dir": str(config.data_dir),
@@ -302,8 +364,8 @@ def cleanup_pending_frames(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/system/shutdown")
-async def shutdown(request: Request, background: BackgroundTasks) -> dict:
+@router.post("/system/shutdown", response_model=None)
+async def shutdown(request: Request, background: BackgroundTasks) -> dict[str, Any] | JSONResponse:
     state = request.app.state
     if state.request_shutdown is None:
         raise HTTPException(503, "服务入口未配置停服回调")
@@ -339,9 +401,22 @@ async def shutdown(request: Request, background: BackgroundTasks) -> dict:
 
         try:
             newly_requested = await asyncio.to_thread(_checkpoint_and_arm_shutdown)
-        except sqlite3.OperationalError as error:
+        except (sqlite3.OperationalError, OSError) as error:
             if is_disk_full(error):
-                raise
+                mark_enospc(state, state.config.data_dir)
+                return JSONResponse(
+                    {
+                        "error_code": "ENOSPC",
+                        "message": (
+                            "磁盘已满，WAL 检查点未完成，请释放磁盘空间后重试停服"
+                            f"（活动任务已暂停 {report.paused_tasks} 个，"
+                            f"已回收租约 {report.reclaimed_batches} 个；"
+                            "停服保护已生效，禁止启动或继续任务）"
+                        ),
+                        "detail": {**asdict(report), "shutdown_retryable": True},
+                    },
+                    status_code=507,
+                )
             raise HTTPException(
                 503,
                 "WAL 检查点未完成，请稍后重试"

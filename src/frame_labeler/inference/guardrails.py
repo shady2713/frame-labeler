@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
@@ -196,19 +197,22 @@ def evaluate_detection_batch(
     sent_size: tuple[int, int],
     frame_size: tuple[int, int],
     config: GuardrailConfig,
+    answered_targets: AbstractSet[str] | None = None,
 ) -> tuple[list[EvaluatedDetection], list[ViewJudgment]]:
     """Evaluate all detections in a finished batch and produce strict 3-state judgments.
 
     CRITICAL: A target with 0 valid boxes and >= 1 filtered box MUST be judged as
     UNJUDGED with reason 'FILTERED_ONLY:<sorted_reasons>' — NEVER NEGATIVE.
+    When ``answered_targets`` is provided, targets absent from it are judged as
+    UNJUDGED with reason 'OMITTED_TARGET' rather than NEGATIVE.
     """
     name_to_target_id: dict[str, str] = {}
-    ordered_target_ids: list[str] = []
+    ordered_targets: list[tuple[str, str]] = []
     for target in batch_targets:
         tid = str(target["target_id"])
         name = str(target["name"])
         name_to_target_id[name] = tid
-        ordered_target_ids.append(tid)
+        ordered_targets.append((tid, name))
 
     evaluated = [
         evaluate_detection(
@@ -225,7 +229,7 @@ def evaluate_detection_batch(
     has_unknown_target = any(det.filtered_reason == "UNKNOWN_TARGET" for det in evaluated)
 
     judgments: list[ViewJudgment] = []
-    for target_id in ordered_target_ids:
+    for target_id, name in ordered_targets:
         target_dets = [
             det
             for det in evaluated
@@ -252,6 +256,14 @@ def evaluate_detection_batch(
                     target_id=target_id,
                     status="UNJUDGED",
                     reason="UNKNOWN_TARGET",
+                )
+            )
+        elif answered_targets is not None and name not in answered_targets:
+            judgments.append(
+                ViewJudgment(
+                    target_id=target_id,
+                    status="UNJUDGED",
+                    reason="OMITTED_TARGET",
                 )
             )
         else:

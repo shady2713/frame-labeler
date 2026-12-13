@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -994,10 +995,18 @@ exec "$TEST_PYTHON" "$@"
     old_lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(old_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    expected_data_dir_id = hashlib.sha256(
+        str(data_dir.resolve()).encode("utf-8")
+    ).hexdigest()[:16]
+
     class ShuttingDownHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             payload = json.dumps(
-                {"service": SERVICE_NAME, "status": "shutting_down"}
+                {
+                    "service": SERVICE_NAME,
+                    "status": "shutting_down",
+                    "data_dir_id": expected_data_dir_id,
+                }
             ).encode("utf-8")
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
