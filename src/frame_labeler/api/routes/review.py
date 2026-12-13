@@ -7,7 +7,8 @@ import json
 import math
 import os
 import sqlite3
-from collections.abc import Mapping
+import threading
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +18,15 @@ from PIL import Image
 from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from frame_labeler.config import utc_now
-from frame_labeler.db.repositories import TILE_COUNTS, aggregate_frame_judgments
+from frame_labeler.db.repositories import (
+    TILE_COUNTS,
+    aggregate_frame_judgments,
+    is_frame_plan_terminal_complete,
+    planned_batch_keys_from_snapshot,
+)
 
 router = APIRouter(prefix="/api/tasks", tags=["review"])
+_TOGGLE_STATE_INIT_LOCK = threading.Lock()
 
 ALLOWED_COVERAGE_FILTERS = {"COMPLETE", "INCOMPLETE"}
 ALLOWED_HIT_FILTERS = {"ALL", "HIT", "NEGATIVE", "DELETED"}
@@ -32,6 +39,7 @@ MAX_BATCH_FRAME_IDS = 500
 
 class FrameBatchToggleRequest(BaseModel):
     frame_ids: list[StrictInt] = Field(min_length=1)
+    expected_tokens: dict[int, str] | None = None
 
     @field_validator("frame_ids")
     @classmethod
@@ -45,6 +53,29 @@ class FrameBatchToggleRequest(BaseModel):
         if len(unique) > MAX_BATCH_FRAME_IDS:
             raise ValueError(f"单次最多操作 {MAX_BATCH_FRAME_IDS} 帧")
         return unique
+
+
+def _get_delete_version_state(
+    app: Any,
+) -> tuple[dict[tuple[str, int], int], threading.Lock]:
+    with _TOGGLE_STATE_INIT_LOCK:
+        versions = getattr(app.state, "frame_delete_versions", None)
+        if versions is None:
+            versions = {}
+            app.state.frame_delete_versions = versions
+        lock = getattr(app.state, "frame_delete_versions_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            app.state.frame_delete_versions_lock = lock
+    return versions, lock
+
+
+def _format_delete_token(
+    deleted_by_user: int | bool,
+    deleted_at: str | None,
+    version: int,
+) -> str:
+    return f"{1 if deleted_by_user else 0}:{deleted_at or ''}:{int(version)}"
 
 
 class MarkReviewedRequest(BaseModel):
@@ -208,17 +239,258 @@ def _is_frame_incomplete(
 
 def _is_frame_review_ready(
     *,
-    inference_status: str,
-    active_batch_statuses: list[str],
-    expected_batches: int,
+    active_batches: Sequence[tuple[int, int, str]],
+    planned_keys: frozenset[tuple[int, int]],
 ) -> bool:
-    if any(status not in TERMINAL_BATCH_STATUSES for status in active_batch_statuses):
-        return False
-    if active_batch_statuses:
-        if expected_batches > 0 and len(active_batch_statuses) < expected_batches:
-            return inference_status in ("COMPLETE", "PARTIAL_FAILED")
-        return True
-    return inference_status in ("COMPLETE", "PARTIAL_FAILED")
+    return is_frame_plan_terminal_complete(active_batches, planned_keys)
+
+
+def _build_review_filter_sql(
+    *,
+    task_id: str,
+    snapshot: Mapping[str, Any],
+    clean_video_id: str | None,
+    allowed_inf_statuses: set[str] | None,
+    needs_re_review: bool | None,
+    clean_endpoint_id: str | None,
+    clean_target_id: str | None,
+    clean_coverage: str | None,
+    clean_hit_status: str | None,
+    include_deleted: bool,
+    review_ready_only: bool,
+) -> tuple[str, list[Any]]:
+    """Build SQL WHERE clause & bind parameters pushing all review filters into SQLite."""
+    clauses: list[str] = ["f.task_id = ?", "f.preprocess_status = 'RETAINED'"]
+    params: list[Any] = [task_id]
+
+    frozen_targets = snapshot.get("targets") or ()
+    frozen_target_ids = [str(t["target_id"]) for t in frozen_targets]
+    frozen_target_set = set(frozen_target_ids)
+    tile_mode = str(snapshot.get("tile_mode", "FULL"))
+    num_tiles = TILE_COUNTS.get(tile_mode, 1)
+    planned_keys = planned_batch_keys_from_snapshot(snapshot)
+    expected_total_views = len(frozen_target_ids) * num_tiles
+
+    if clean_video_id is not None:
+        clauses.append("f.video_id = ?")
+        params.append(clean_video_id)
+
+    if allowed_inf_statuses is not None:
+        sorted_statuses = sorted(allowed_inf_statuses)
+        placeholders = ",".join("?" for _ in sorted_statuses)
+        clauses.append(f"f.inference_status IN ({placeholders})")
+        params.extend(sorted_statuses)
+
+    if needs_re_review is True:
+        clauses.append(
+            "f.reviewed_revision IS NOT NULL AND f.reviewed_revision < f.result_revision"
+        )
+    elif needs_re_review is False:
+        clauses.append(
+            "(f.reviewed_revision IS NULL OR f.reviewed_revision >= f.result_revision)"
+        )
+
+    if clean_endpoint_id is not None:
+        clauses.append(
+            """
+            EXISTS (
+                SELECT 1 FROM frame_batches fb
+                WHERE fb.frame_id = f.frame_id
+                  AND fb.is_active = 1
+                  AND fb.endpoint_id = ?
+            )
+            """
+        )
+        params.append(clean_endpoint_id)
+
+    if review_ready_only:
+        if not planned_keys:
+            clauses.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM frame_batches fb
+                    WHERE fb.frame_id = f.frame_id
+                      AND fb.is_active = 1
+                )
+                """
+            )
+        else:
+            planned_batch_indices = sorted({batch_idx for _, batch_idx in planned_keys})
+            if planned_batch_indices == list(range(len(planned_batch_indices))):
+                plan_cond = (
+                    "fb.tile_index >= 0 AND fb.tile_index < ? "
+                    "AND fb.batch_index >= 0 AND fb.batch_index < ?"
+                )
+                plan_params: list[Any] = [num_tiles, len(planned_batch_indices)]
+            else:
+                b_placeholders = ",".join("?" for _ in planned_batch_indices)
+                plan_cond = (
+                    f"fb.tile_index >= 0 AND fb.tile_index < ? "
+                    f"AND fb.batch_index IN ({b_placeholders})"
+                )
+                plan_params = [num_tiles, *planned_batch_indices]
+            clauses.append(
+                f"""
+                NOT EXISTS (
+                    SELECT 1 FROM frame_batches fb
+                    WHERE fb.frame_id = f.frame_id
+                      AND fb.is_active = 1
+                      AND fb.status NOT IN ('SUCCEEDED', 'FAILED')
+                )
+                AND (
+                    SELECT COUNT(*) FROM frame_batches fb
+                    WHERE fb.frame_id = f.frame_id
+                      AND fb.is_active = 1
+                ) = ?
+                AND (
+                    SELECT COUNT(DISTINCT fb.tile_index || ':' || fb.batch_index)
+                    FROM frame_batches fb
+                    WHERE fb.frame_id = f.frame_id
+                      AND fb.is_active = 1
+                      AND fb.status IN ('SUCCEEDED', 'FAILED')
+                      AND {plan_cond}
+                ) = ?
+                """
+            )
+            params.append(len(planned_keys))
+            params.extend(plan_params)
+            params.append(len(planned_keys))
+
+    if clean_target_id is not None:
+        if clean_target_id not in frozen_target_set or num_tiles <= 0:
+            clauses.append("1 = 0")
+        else:
+            clauses.append(
+                """
+                EXISTS (
+                    SELECT 1
+                    FROM target_view_judgments j
+                    JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                    WHERE j.frame_id = f.frame_id
+                      AND j.target_id = ?
+                      AND j.tile_index >= 0
+                      AND j.tile_index < ?
+                      AND j.status = 'POSITIVE'
+                )
+                """
+            )
+            params.extend([clean_target_id, num_tiles])
+
+    target_placeholders = ",".join("?" for _ in frozen_target_ids)
+
+    if clean_coverage == "COMPLETE":
+        if expected_total_views == 0:
+            clauses.append("f.has_partial_coverage = 0 AND f.inference_status != 'PARTIAL_FAILED'")
+        else:
+            clauses.append(
+                f"""
+                f.has_partial_coverage = 0
+                AND f.inference_status != 'PARTIAL_FAILED'
+                AND (
+                    SELECT COUNT(DISTINCT j.target_id || ':' || j.tile_index)
+                    FROM target_view_judgments j
+                    JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                    WHERE j.frame_id = f.frame_id
+                      AND j.tile_index >= 0
+                      AND j.tile_index < ?
+                      AND j.target_id IN ({target_placeholders})
+                      AND j.status IN ('POSITIVE', 'NEGATIVE')
+                ) = ?
+                """
+            )
+            params.append(num_tiles)
+            params.extend(frozen_target_ids)
+            params.append(expected_total_views)
+    elif clean_coverage == "INCOMPLETE":
+        if expected_total_views == 0:
+            clauses.append("(f.has_partial_coverage != 0 OR f.inference_status = 'PARTIAL_FAILED')")
+        else:
+            clauses.append(
+                f"""
+                (
+                    f.has_partial_coverage != 0
+                    OR f.inference_status = 'PARTIAL_FAILED'
+                    OR (
+                        SELECT COUNT(DISTINCT j.target_id || ':' || j.tile_index)
+                        FROM target_view_judgments j
+                        JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                        WHERE j.frame_id = f.frame_id
+                          AND j.tile_index >= 0
+                          AND j.tile_index < ?
+                          AND j.target_id IN ({target_placeholders})
+                          AND j.status IN ('POSITIVE', 'NEGATIVE')
+                    ) < ?
+                )
+                """
+            )
+            params.append(num_tiles)
+            params.extend(frozen_target_ids)
+            params.append(expected_total_views)
+
+    if clean_hit_status == "DELETED":
+        clauses.append("f.deleted_by_user = 1")
+    elif clean_hit_status == "HIT":
+        if not frozen_target_ids or num_tiles <= 0:
+            clauses.append("1 = 0")
+        else:
+            clauses.append(
+                f"""
+                f.deleted_by_user = 0
+                AND EXISTS (
+                    SELECT 1
+                    FROM target_view_judgments j
+                    JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                    WHERE j.frame_id = f.frame_id
+                      AND j.tile_index >= 0
+                      AND j.tile_index < ?
+                      AND j.target_id IN ({target_placeholders})
+                      AND j.status = 'POSITIVE'
+                )
+                """
+            )
+            params.append(num_tiles)
+            params.extend(frozen_target_ids)
+    elif clean_hit_status == "NEGATIVE":
+        if not frozen_target_ids or num_tiles <= 0:
+            clauses.append("1 = 0")
+        else:
+            clauses.append(
+                f"""
+                f.deleted_by_user = 0
+                AND f.has_partial_coverage = 0
+                AND f.inference_status != 'PARTIAL_FAILED'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM target_view_judgments j
+                    JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                    WHERE j.frame_id = f.frame_id
+                      AND j.tile_index >= 0
+                      AND j.tile_index < ?
+                      AND j.target_id IN ({target_placeholders})
+                      AND j.status = 'POSITIVE'
+                )
+                AND (
+                    SELECT COUNT(DISTINCT j.target_id || ':' || j.tile_index)
+                    FROM target_view_judgments j
+                    JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                    WHERE j.frame_id = f.frame_id
+                      AND j.tile_index >= 0
+                      AND j.tile_index < ?
+                      AND j.target_id IN ({target_placeholders})
+                      AND j.status = 'NEGATIVE'
+                ) = ?
+                """
+            )
+            params.append(num_tiles)
+            params.extend(frozen_target_ids)
+            params.append(num_tiles)
+            params.extend(frozen_target_ids)
+            params.append(expected_total_views)
+    else:
+        if not include_deleted:
+            clauses.append("f.deleted_by_user = 0")
+
+    return " AND ".join(clauses), params
 
 
 def _build_endpoint_info_map(
@@ -382,7 +654,15 @@ def list_review_frames(
     page_size: int = Query(default=50, ge=1, le=200),
     limit: int | None = Query(default=None, ge=1, le=1000),
     offset: int | None = Query(default=None, ge=0),
+    after_frame_id: int | None = Query(default=None, ge=1),
+    before_frame_id: int | None = Query(default=None, ge=1),
 ) -> dict[str, Any]:
+    if after_frame_id is not None and before_frame_id is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="参数 after_frame_id 与 before_frame_id 不能同时指定",
+        )
+
     clean_target_id = (
         target_id.strip() if isinstance(target_id, str) and target_id.strip() else None
     )
@@ -417,8 +697,7 @@ def list_review_frames(
         snapshot = json.loads(task_row["snapshot_json"]) if task_row["snapshot_json"] else {}
         frozen_targets = snapshot.get("targets") or []
         target_name_map = {str(t["target_id"]): str(t["name"]) for t in frozen_targets}
-        tile_mode = str(snapshot.get("tile_mode", "FULL"))
-        expected_batches = TILE_COUNTS.get(tile_mode, 1) * len(snapshot.get("batch_plan") or [])
+        planned_keys = planned_batch_keys_from_snapshot(snapshot)
 
         video_rows = conn.execute(
             """
@@ -430,158 +709,210 @@ def list_review_frames(
             (task_id,),
         ).fetchall()
 
-        frame_rows = conn.execute(
+        distinct_ep_rows = conn.execute(
             """
-            SELECT f.*, v.source_path, v.sha256 AS video_sha256
-            FROM frames f
-            JOIN videos v ON v.video_id = f.video_id
-            WHERE f.task_id = ? AND f.preprocess_status = 'RETAINED'
-            ORDER BY f.frame_id ASC
-            """,
-            (task_id,),
-        ).fetchall()
-
-        # Strictly active batches only (fb.is_active = 1) for provenance & readiness.
-        batch_rows = conn.execute(
-            """
-            SELECT fb.frame_id, fb.status, fb.endpoint_id
+            SELECT DISTINCT fb.endpoint_id
             FROM frame_batches fb
             JOIN frames f ON f.frame_id = fb.frame_id
-            WHERE fb.task_id = ? AND fb.is_active = 1 AND f.preprocess_status = 'RETAINED'
-            ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
+            WHERE fb.task_id = ?
+              AND fb.is_active = 1
+              AND fb.endpoint_id IS NOT NULL
+              AND f.preprocess_status = 'RETAINED'
             """,
             (task_id,),
         ).fetchall()
-
-        active_batch_statuses_by_frame: dict[int, list[str]] = {}
-        active_endpoints_by_frame: dict[int, set[str]] = {}
-        all_active_endpoint_ids: set[str] = set()
-        for brow in batch_rows:
-            fid = int(brow["frame_id"])
-            active_batch_statuses_by_frame.setdefault(fid, []).append(str(brow["status"]))
-            if brow["endpoint_id"] is not None:
-                eid = str(brow["endpoint_id"])
-                active_endpoints_by_frame.setdefault(fid, set()).add(eid)
-                all_active_endpoint_ids.add(eid)
-
-        # Strictly active judgments only (fb.is_active = 1).
-        judgment_rows = conn.execute(
-            """
-            SELECT j.frame_id, j.tile_index, j.target_id, j.status, j.reason
-            FROM target_view_judgments j
-            JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
-            JOIN frames f ON f.frame_id = j.frame_id
-            WHERE j.task_id = ? AND f.preprocess_status = 'RETAINED'
-            """,
-            (task_id,),
-        ).fetchall()
-
-        judgments_by_frame: dict[int, dict[tuple[str, int], tuple[str, str | None]]] = {}
-        for jrow in judgment_rows:
-            fid = int(jrow["frame_id"])
-            judgments_by_frame.setdefault(fid, {})[
-                (str(jrow["target_id"]), int(jrow["tile_index"]))
-            ] = (str(jrow["status"]), jrow["reason"])
-
+        all_active_endpoint_ids = {str(r["endpoint_id"]) for r in distinct_ep_rows}
         task_ep_ids = set(json.loads(task_row["endpoint_ids_json"] or "[]"))
         endpoint_info_map = _build_endpoint_info_map(
             conn, snapshot, all_active_endpoint_ids | task_ep_ids
         )
 
-        matched_records: list[dict[str, Any]] = []
-        for row in frame_rows:
-            fid = int(row["frame_id"])
-            if clean_video_id is not None and str(row["video_id"]) != clean_video_id:
-                continue
+        where_sql, where_params = _build_review_filter_sql(
+            task_id=task_id,
+            snapshot=snapshot,
+            clean_video_id=clean_video_id,
+            allowed_inf_statuses=allowed_inf_statuses,
+            needs_re_review=needs_re_review,
+            clean_endpoint_id=clean_endpoint_id,
+            clean_target_id=clean_target_id,
+            clean_coverage=clean_coverage,
+            clean_hit_status=clean_hit_status,
+            include_deleted=include_deleted,
+            review_ready_only=review_ready_only,
+        )
 
-            inf_status = str(row["inference_status"])
-            if allowed_inf_statuses is not None and inf_status not in allowed_inf_statuses:
-                continue
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM frames f WHERE {where_sql}",
+                tuple(where_params),
+            ).fetchone()[0]
+        )
 
-            active_statuses = active_batch_statuses_by_frame.get(fid, [])
-            review_ready = _is_frame_review_ready(
-                inference_status=inf_status,
-                active_batch_statuses=active_statuses,
-                expected_batches=expected_batches,
-            )
-            if review_ready_only and not review_ready:
-                continue
-
-            frame_ep_ids = sorted(active_endpoints_by_frame.get(fid, set()))
-            if clean_endpoint_id is not None and clean_endpoint_id not in frame_ep_ids:
-                continue
-
-            per_target, hit_cnt, computed_partial = _aggregate_frame_from_grid(
-                snapshot, judgments_by_frame.get(fid, {})
-            )
-
-            if clean_target_id is not None and not any(
-                t["target_id"] == clean_target_id and t["status"] == "PRESENT"
-                for t in per_target
-            ):
-                continue
-
-            is_incomplete = _is_frame_incomplete(
-                db_has_partial_coverage=row["has_partial_coverage"],
-                computed_partial=computed_partial,
-                per_target=per_target,
-                inference_status=inf_status,
-            )
-            if clean_coverage == "COMPLETE" and is_incomplete:
-                continue
-            if clean_coverage == "INCOMPLETE" and not is_incomplete:
-                continue
-
-            deleted = bool(row["deleted_by_user"])
-            if clean_hit_status == "DELETED":
-                if not deleted:
-                    continue
-            elif clean_hit_status == "HIT":
-                if deleted or hit_cnt <= 0:
-                    continue
-            elif clean_hit_status == "NEGATIVE":
-                all_absent = bool(per_target) and all(
-                    t["status"] == "ABSENT" for t in per_target
+        if after_frame_id is not None:
+            raw_page_rows = conn.execute(
+                f"""
+                SELECT f.*, v.source_path, v.sha256 AS video_sha256
+                FROM frames f
+                JOIN videos v ON v.video_id = f.video_id
+                WHERE {where_sql} AND f.frame_id > ?
+                ORDER BY f.frame_id ASC
+                LIMIT ?
+                """,
+                (*where_params, after_frame_id, effective_limit + 1),
+            ).fetchall()
+            has_next = len(raw_page_rows) > effective_limit
+            page_rows = list(raw_page_rows[:effective_limit])
+            if page_rows:
+                first_fid = int(page_rows[0]["frame_id"])
+                preceding = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM frames f WHERE {where_sql} AND f.frame_id < ?",
+                        (*where_params, first_fid),
+                    ).fetchone()[0]
                 )
-                if deleted or hit_cnt != 0 or not all_absent or is_incomplete:
-                    continue
+                has_prev = preceding > 0
+                effective_page = (preceding // effective_page_size) + 1
             else:
-                if not include_deleted and deleted:
-                    continue
+                has_prev = (
+                    conn.execute(
+                        f"SELECT 1 FROM frames f WHERE {where_sql} AND f.frame_id <= ? LIMIT 1",
+                        (*where_params, after_frame_id),
+                    ).fetchone()
+                    is not None
+                )
+                effective_page = max(1, math.ceil(total / effective_page_size)) if total else 1
+        elif before_frame_id is not None:
+            raw_page_rows = conn.execute(
+                f"""
+                SELECT f.*, v.source_path, v.sha256 AS video_sha256
+                FROM frames f
+                JOIN videos v ON v.video_id = f.video_id
+                WHERE {where_sql} AND f.frame_id < ?
+                ORDER BY f.frame_id DESC
+                LIMIT ?
+                """,
+                (*where_params, before_frame_id, effective_limit + 1),
+            ).fetchall()
+            has_prev = len(raw_page_rows) > effective_limit
+            page_rows = list(reversed(raw_page_rows[:effective_limit]))
+            if page_rows:
+                first_fid = int(page_rows[0]["frame_id"])
+                last_fid = int(page_rows[-1]["frame_id"])
+                has_next = (
+                    conn.execute(
+                        f"SELECT 1 FROM frames f WHERE {where_sql} AND f.frame_id > ? LIMIT 1",
+                        (*where_params, last_fid),
+                    ).fetchone()
+                    is not None
+                )
+                preceding = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM frames f WHERE {where_sql} AND f.frame_id < ?",
+                        (*where_params, first_fid),
+                    ).fetchone()[0]
+                )
+                effective_page = (preceding // effective_page_size) + 1
+            else:
+                has_next = (
+                    conn.execute(
+                        f"SELECT 1 FROM frames f WHERE {where_sql} AND f.frame_id >= ? LIMIT 1",
+                        (*where_params, before_frame_id),
+                    ).fetchone()
+                    is not None
+                )
+                effective_page = 1
+        else:
+            raw_page_rows = conn.execute(
+                f"""
+                SELECT f.*, v.source_path, v.sha256 AS video_sha256
+                FROM frames f
+                JOIN videos v ON v.video_id = f.video_id
+                WHERE {where_sql}
+                ORDER BY f.frame_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (*where_params, effective_limit + 1, effective_offset),
+            ).fetchall()
+            has_next = len(raw_page_rows) > effective_limit
+            page_rows = list(raw_page_rows[:effective_limit])
+            has_prev = effective_offset > 0 and total > 0
 
-            result_rev = int(row["result_revision"])
-            reviewed_rev = (
-                int(row["reviewed_revision"]) if row["reviewed_revision"] is not None else None
-            )
-            re_review = _needs_re_review(reviewed_rev, result_rev)
-            if needs_re_review is not None and re_review is not needs_re_review:
-                continue
+        page_frame_ids = [int(row["frame_id"]) for row in page_rows]
+        next_cursor = int(page_frame_ids[-1]) if page_frame_ids and has_next else None
+        prev_cursor = int(page_frame_ids[0]) if page_frame_ids and has_prev else None
 
-            matched_records.append(
-                {
-                    "row": row,
-                    "per_target": per_target,
-                    "hit_cnt": hit_cnt,
-                    "is_incomplete": is_incomplete,
-                    "deleted": deleted,
-                    "result_rev": result_rev,
-                    "reviewed_rev": reviewed_rev,
-                    "re_review": re_review,
-                    "review_ready": review_ready,
-                    "endpoint_ids": frame_ep_ids,
-                }
-            )
+        active_batches_by_frame: dict[int, list[tuple[int, int, str]]] = {}
+        active_endpoints_by_frame: dict[int, set[str]] = {}
+        judgments_by_frame: dict[int, dict[tuple[str, int], tuple[str, str | None]]] = {}
+        dets_by_frame: dict[int, list[dict[str, Any]]] = {}
 
-        total = len(matched_records)
-        page_slice = matched_records[effective_offset : effective_offset + effective_limit]
-        page_frame_ids = [int(rec["row"]["frame_id"]) for rec in page_slice]
-        dets_by_frame = _load_active_detections_by_frame(conn, page_frame_ids, target_name_map)
+        if page_frame_ids:
+            page_placeholders = ",".join("?" for _ in page_frame_ids)
+            batch_rows = conn.execute(
+                f"""
+                SELECT fb.frame_id, fb.tile_index, fb.batch_index, fb.status, fb.endpoint_id
+                FROM frame_batches fb
+                WHERE fb.task_id = ?
+                  AND fb.is_active = 1
+                  AND fb.frame_id IN ({page_placeholders})
+                ORDER BY fb.frame_id ASC, fb.tile_index ASC, fb.batch_index ASC
+                """,
+                (task_id, *page_frame_ids),
+            ).fetchall()
+            for brow in batch_rows:
+                fid = int(brow["frame_id"])
+                active_batches_by_frame.setdefault(fid, []).append(
+                    (int(brow["tile_index"]), int(brow["batch_index"]), str(brow["status"]))
+                )
+                if brow["endpoint_id"] is not None:
+                    active_endpoints_by_frame.setdefault(fid, set()).add(str(brow["endpoint_id"]))
+
+            judgment_rows = conn.execute(
+                f"""
+                SELECT j.frame_id, j.tile_index, j.target_id, j.status, j.reason
+                FROM target_view_judgments j
+                JOIN frame_batches fb ON fb.batch_id = j.batch_id AND fb.is_active = 1
+                WHERE j.task_id = ?
+                  AND j.frame_id IN ({page_placeholders})
+                """,
+                (task_id, *page_frame_ids),
+            ).fetchall()
+            for jrow in judgment_rows:
+                fid = int(jrow["frame_id"])
+                judgments_by_frame.setdefault(fid, {})[
+                    (str(jrow["target_id"]), int(jrow["tile_index"]))
+                ] = (str(jrow["status"]), jrow["reason"])
+
+            dets_by_frame = _load_active_detections_by_frame(conn, page_frame_ids, target_name_map)
+
+    versions, ver_lock = _get_delete_version_state(request.app)
+    with ver_lock:
+        frame_versions = {
+            fid: int(versions.get((task_id, fid), 0)) for fid in page_frame_ids
+        }
 
     frames_out: list[dict[str, Any]] = []
-    for rec in page_slice:
-        row = rec["row"]
+    for row in page_rows:
         fid = int(row["frame_id"])
-        per_target = rec["per_target"]
+        inf_status = str(row["inference_status"])
+        per_target, hit_cnt, computed_partial = _aggregate_frame_from_grid(
+            snapshot, judgments_by_frame.get(fid, {})
+        )
+        is_incomplete = _is_frame_incomplete(
+            db_has_partial_coverage=row["has_partial_coverage"],
+            computed_partial=computed_partial,
+            per_target=per_target,
+            inference_status=inf_status,
+        )
+        review_ready = _is_frame_review_ready(
+            active_batches=active_batches_by_frame.get(fid, []),
+            planned_keys=planned_keys,
+        )
+        result_rev = int(row["result_revision"])
+        reviewed_rev = (
+            int(row["reviewed_revision"]) if row["reviewed_revision"] is not None else None
+        )
+        deleted = bool(row["deleted_by_user"])
         all_dets = dets_by_frame.get(fid, [])
         valid_dets, filtered_dets, suppressed_dets = _partition_detections(all_dets)
         frames_out.append(
@@ -600,24 +931,27 @@ def list_review_frames(
                 "width": int(row["width"]) if row["width"] is not None else None,
                 "height": int(row["height"]) if row["height"] is not None else None,
                 "preprocess_status": str(row["preprocess_status"]),
-                "inference_status": str(row["inference_status"]),
-                "result_revision": rec["result_rev"],
-                "reviewed_revision": rec["reviewed_rev"],
+                "inference_status": inf_status,
+                "result_revision": result_rev,
+                "reviewed_revision": reviewed_rev,
                 "reviewed_at": row["reviewed_at"],
-                "needs_re_review": rec["re_review"],
-                "review_ready": rec["review_ready"],
-                "has_partial_coverage": rec["is_incomplete"],
-                "coverage_status": "INCOMPLETE" if rec["is_incomplete"] else "COMPLETE",
-                "hit_target_count": rec["hit_cnt"],
-                "deleted_by_user": rec["deleted"],
+                "needs_re_review": _needs_re_review(reviewed_rev, result_rev),
+                "review_ready": review_ready,
+                "has_partial_coverage": is_incomplete,
+                "coverage_status": "INCOMPLETE" if is_incomplete else "COMPLETE",
+                "hit_target_count": hit_cnt,
+                "deleted_by_user": deleted,
                 "deleted_at": row["deleted_at"],
+                "delete_token": _format_delete_token(
+                    deleted, row["deleted_at"], frame_versions.get(fid, 0)
+                ),
                 "labels": _build_labels_map(per_target),
                 "targets": per_target,
                 "detections": valid_dets,
                 "valid_detections": valid_dets,
                 "filtered_detections": filtered_dets,
                 "suppressed_detections": suppressed_dets,
-                "endpoint_ids": rec["endpoint_ids"],
+                "endpoint_ids": sorted(active_endpoints_by_frame.get(fid, set())),
             }
         )
 
@@ -649,6 +983,10 @@ def list_review_frames(
         "page": effective_page,
         "page_size": effective_page_size,
         "total_pages": total_pages,
+        "next_cursor": next_cursor,
+        "prev_cursor": prev_cursor,
+        "has_next": has_next,
+        "has_prev": has_prev,
         "filter_options": filter_options,
         "frames": frames_out,
         "items": frames_out,
@@ -665,6 +1003,11 @@ def _toggle_frames_deleted(
     db = request.app.state.database
     now = utc_now()
     frame_ids = payload.frame_ids
+    expected_tokens = payload.expected_tokens
+    versions, ver_lock = _get_delete_version_state(request.app)
+
+    frame_tokens: dict[str, str] = {}
+    skipped_conflict_ids: list[int] = []
 
     with db.write_tx() as conn:
         task_row = conn.execute(
@@ -677,15 +1020,15 @@ def _toggle_frames_deleted(
         placeholders = ",".join("?" for _ in frame_ids)
         existing_rows = conn.execute(
             f"""
-            SELECT frame_id, deleted_by_user, preprocess_status
+            SELECT frame_id, deleted_by_user, deleted_at, preprocess_status
             FROM frames
             WHERE task_id = ? AND frame_id IN ({placeholders})
             ORDER BY frame_id ASC
             """,
             (task_id, *frame_ids),
         ).fetchall()
-        found_by_id = {int(r["frame_id"]): int(r["deleted_by_user"]) for r in existing_rows}
-        missing = [fid for fid in frame_ids if fid not in found_by_id]
+        rows_by_id = {int(r["frame_id"]): r for r in existing_rows}
+        missing = [fid for fid in frame_ids if fid not in rows_by_id]
         if missing:
             raise HTTPException(
                 status_code=404,
@@ -702,11 +1045,35 @@ def _toggle_frames_deleted(
                 detail=f"仅支持对保留帧（RETAINED）执行删除或恢复操作，非保留帧 ID: {non_retained}",
             )
 
+        with ver_lock:
+            current_versions = {
+                fid: int(versions.get((task_id, fid), 0)) for fid in frame_ids
+            }
+
+        current_tokens: dict[int, str] = {
+            fid: _format_delete_token(
+                int(rows_by_id[fid]["deleted_by_user"]),
+                rows_by_id[fid]["deleted_at"],
+                current_versions[fid],
+            )
+            for fid in frame_ids
+        }
+
+        eligible_ids: list[int] = []
+        for fid in frame_ids:
+            if expected_tokens is not None and fid in expected_tokens:
+                if str(expected_tokens[fid]) != current_tokens[fid]:
+                    skipped_conflict_ids.append(fid)
+                    continue
+            eligible_ids.append(fid)
+
         deleted_val = 1 if deleted else 0
-        changed_ids = [fid for fid in frame_ids if found_by_id[fid] != deleted_val]
+        changed_ids = [
+            fid for fid in eligible_ids if int(rows_by_id[fid]["deleted_by_user"]) != deleted_val
+        ]
+        deleted_at_val = now if deleted else None
         if changed_ids:
             changed_placeholders = ",".join("?" for _ in changed_ids)
-            deleted_at_val = now if deleted else None
             cursor = conn.execute(
                 f"""
                 UPDATE frames
@@ -720,14 +1087,29 @@ def _toggle_frames_deleted(
                 (deleted_val, deleted_at_val, now, task_id, *changed_ids, deleted_val),
             )
             updated_count = int(cursor.rowcount)
+            changed_set = set(changed_ids)
+            with ver_lock:
+                for fid in frame_ids:
+                    if fid in changed_set:
+                        next_ver = int(versions.get((task_id, fid), 0)) + 1
+                        versions[(task_id, fid)] = next_ver
+                        frame_tokens[str(fid)] = _format_delete_token(
+                            deleted_val, deleted_at_val, next_ver
+                        )
+                    else:
+                        frame_tokens[str(fid)] = current_tokens[fid]
         else:
             updated_count = 0
+            for fid in frame_ids:
+                frame_tokens[str(fid)] = current_tokens[fid]
 
     return {
         "task_id": task_id,
         "updated_count": updated_count,
         "frame_ids": changed_ids,
         "deleted_by_user": deleted,
+        "frame_tokens": frame_tokens,
+        "skipped_conflict_ids": skipped_conflict_ids,
     }
 
 
@@ -831,12 +1213,14 @@ def get_review_frame_detail(
         int(row["reviewed_revision"]) if row["reviewed_revision"] is not None else None
     )
     inf_status = str(row["inference_status"])
-    tile_mode = str(snapshot.get("tile_mode", "FULL"))
-    expected_batches = TILE_COUNTS.get(tile_mode, 1) * len(snapshot.get("batch_plan") or [])
-    review_ready = _is_frame_review_ready(
-        inference_status=inf_status,
-        active_batch_statuses=[str(b["status"]) for b in batch_rows],
-        expected_batches=expected_batches,
+    planned_keys = planned_batch_keys_from_snapshot(snapshot)
+    active_batches = [
+        (int(b["tile_index"]), int(b["batch_index"]), str(b["status"]))
+        for b in batch_rows
+    ]
+    review_ready = str(row["preprocess_status"]) == "RETAINED" and _is_frame_review_ready(
+        active_batches=active_batches,
+        planned_keys=planned_keys,
     )
     is_incomplete = _is_frame_incomplete(
         db_has_partial_coverage=row["has_partial_coverage"],
@@ -844,6 +1228,11 @@ def get_review_frame_detail(
         per_target=per_target,
         inference_status=inf_status,
     )
+
+    versions, ver_lock = _get_delete_version_state(request.app)
+    with ver_lock:
+        delete_ver = int(versions.get((task_id, frame_id), 0))
+    deleted_flag = bool(row["deleted_by_user"])
 
     return {
         "frame_id": int(row["frame_id"]),
@@ -869,8 +1258,9 @@ def get_review_frame_detail(
         "has_partial_coverage": is_incomplete,
         "coverage_status": "INCOMPLETE" if is_incomplete else "COMPLETE",
         "hit_target_count": hit_cnt,
-        "deleted_by_user": bool(row["deleted_by_user"]),
+        "deleted_by_user": deleted_flag,
         "deleted_at": row["deleted_at"],
+        "delete_token": _format_delete_token(deleted_flag, row["deleted_at"], delete_ver),
         "labels": _build_labels_map(per_target),
         "targets": per_target,
         "detections": all_dets,
@@ -965,13 +1355,12 @@ def mark_frame_reviewed(
             )
 
         snapshot = json.loads(row["snapshot_json"]) if row["snapshot_json"] else {}
-        tile_mode = str(snapshot.get("tile_mode", "FULL"))
-        expected_batches = TILE_COUNTS.get(tile_mode, 1) * len(snapshot.get("batch_plan") or [])
-        active_batch_statuses = [
-            str(b["status"])
+        planned_keys = planned_batch_keys_from_snapshot(snapshot)
+        active_batches = [
+            (int(b["tile_index"]), int(b["batch_index"]), str(b["status"]))
             for b in conn.execute(
                 """
-                SELECT status
+                SELECT tile_index, batch_index, status
                 FROM frame_batches
                 WHERE task_id = ? AND frame_id = ? AND is_active = 1
                 """,
@@ -979,19 +1368,22 @@ def mark_frame_reviewed(
             ).fetchall()
         ]
         review_ready = str(row["preprocess_status"]) == "RETAINED" and _is_frame_review_ready(
-            inference_status=str(row["inference_status"]),
-            active_batch_statuses=active_batch_statuses,
-            expected_batches=expected_batches,
+            active_batches=active_batches,
+            planned_keys=planned_keys,
         )
         if not review_ready:
             pending_or_running = sum(
-                1 for status in active_batch_statuses if status not in TERMINAL_BATCH_STATUSES
+                1 for _, _, status in active_batches if status not in TERMINAL_BATCH_STATUSES
             )
+            missing_planned = len(planned_keys - {(t, b) for t, b, _ in active_batches})
             return JSONResponse(
                 status_code=409,
                 content={
                     "error_code": "CONFLICT",
-                    "message": "该帧仍有未完成的推理批次，待全部计划批次进入终态后才可确认复核",
+                    "message": (
+                        "该帧仍有未完成或缺失的计划推理批次，"
+                        "待全部计划批次进入终态后才可确认复核"
+                    ),
                     "detail": {
                         "frame_id": frame_id,
                         "expected_revision": expected_revision,
@@ -999,6 +1391,7 @@ def mark_frame_reviewed(
                         "review_ready": False,
                         "inference_status": str(row["inference_status"]),
                         "pending_or_running_batches": pending_or_running,
+                        "missing_planned_batches": missing_planned,
                     },
                 },
             )

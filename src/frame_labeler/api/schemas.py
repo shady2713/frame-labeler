@@ -56,6 +56,7 @@ class TaskCreateRequest(BaseModel):
     guardrails: GuardrailOverrides | None = None
     max_retries: int | None = Field(default=None, ge=0, le=10)
     endpoint_cooldown_sec: int | None = Field(default=None, ge=1, le=3600)
+    auto_start: bool = False
 
 
 class TaskAppendTargetsRequest(BaseModel):

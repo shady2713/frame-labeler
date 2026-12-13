@@ -200,25 +200,36 @@ def write_metadata(pack_dir: Path, plan: ExportPlan) -> str:
     )
 
     if plan.options.mode == ExportMode.CVAT_PREANNOTATION:
-        target_names = {
-            target.target_id: target.name
-            for target in (*targets, *plan.omitted_targets)
-        }
-        write_csv_fsync(
-            pack_dir / "incomplete_review.csv",
-            REVIEW_FIELDS,
-            (
+        review_dest = pack_dir / "incomplete_review.csv"
+        streamed_src = plan.streamed_incomplete_review_path
+        if streamed_src is not None and streamed_src.is_file():
+            if streamed_src.resolve() != review_dest.resolve():
+                shutil.copyfile(streamed_src, review_dest)
+                fd = os.open(review_dest, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        else:
+            target_names = {
+                target.target_id: target.name
+                for target in (*targets, *plan.omitted_targets)
+            }
+            write_csv_fsync(
+                review_dest,
+                REVIEW_FIELDS,
                 (
-                    item.file_name,
-                    gap.target_id,
-                    target_names[gap.target_id],
-                    gap.view_index,
-                    gap.reason,
-                )
-                for item in plan.frames
-                for gap in item.gaps
-            ),
-        )
+                    (
+                        item.file_name,
+                        gap.target_id,
+                        target_names[gap.target_id],
+                        gap.view_index,
+                        gap.reason,
+                    )
+                    for item in plan.frames
+                    for gap in item.gaps
+                ),
+            )
 
     counts = Counter(item.split for item in plan.frames)
     box_counts = Counter(
@@ -236,7 +247,7 @@ def write_metadata(pack_dir: Path, plan: ExportPlan) -> str:
             f"任务模式 {plan.task_mode}",
             f"导出模式 {ExportMode(plan.options.mode).value}",
             f"导出帧数 {len(plan.frames)}",
-            f"覆盖不完整帧数 {sum(bool(item.gaps) for item in plan.frames)}",
+            f"覆盖不完整帧数 {sum(bool(item.has_gaps) for item in plan.frames)}",
             f"人工删除帧数 {plan.deleted_frame_count}",
             f"忽略零命中目标 {plan.options.omit_zero_hit}",
             f"分片模式 {SplitMode(plan.options.split_mode).value}（{SPLIT_ALGORITHM_VERSION}）",
@@ -412,7 +423,7 @@ def build_export_manifest(
         "exported_target_count": len(plan.targets),
         "omitted_target_count": len(plan.omitted_targets),
         "frame_count": len(plan.frames),
-        "incomplete_frame_count": sum(bool(item.gaps) for item in plan.frames),
+        "incomplete_frame_count": sum(bool(item.has_gaps) for item in plan.frames),
         "deleted_frame_count": plan.deleted_frame_count,
         "split_counts": split_counts,
         "box_count": box_count,
@@ -540,24 +551,39 @@ def _validate_csvs(
     all_targets = {target.target_id: target.name for target in targets + omitted}
 
     if mode == ExportMode.CVAT_PREANNOTATION:
-        review_rows = _read_csv_rows(review_path, REVIEW_FIELDS)
-        require_unique(
-            (
-                (row["file_name"], row["target_id"], int(row["view_index"]))
-                for row in review_rows
-            ),
-            "incomplete_review.csv frame/target/view",
-        )
-        for row in review_rows:
+        seen_view_masks: dict[tuple[str, str], int] = {}
+        expected_width = len(REVIEW_FIELDS)
+        with review_path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
             require_contract(
-                row["file_name"] in sizes
-                and row["target_id"] in all_targets
-                and all_targets[row["target_id"]] == row["target_name"]
-                and bool(row["reason"])
-                and int(row["view_index"]) >= 0,
-                "Invalid incomplete_review.csv entry",
+                next(reader, None) == list(REVIEW_FIELDS),
+                f"{review_path.name} columns differ from contract",
             )
-            reviewed[row["file_name"]].add(row["target_id"])
+            for row in reader:
+                require_contract(
+                    len(row) == expected_width,
+                    f"{review_path.name}:{reader.line_num} invalid row width",
+                )
+                file_name, target_id, target_name, raw_view_index, reason = row
+                view_index = int(raw_view_index)
+                require_contract(
+                    file_name in sizes
+                    and target_id in all_targets
+                    and all_targets[target_id] == target_name
+                    and bool(reason)
+                    and view_index >= 0,
+                    "Invalid incomplete_review.csv entry",
+                )
+                mask_key = (file_name, target_id)
+                bit = 1 << view_index
+                prev_mask = seen_view_masks.get(mask_key, 0)
+                require_contract(
+                    (prev_mask & bit) == 0,
+                    f"Duplicate incomplete_review.csv frame/target/view "
+                    f"{(file_name, target_id, view_index)!r}",
+                )
+                seen_view_masks[mask_key] = prev_mask | bit
+                reviewed[file_name].add(target_id)
     else:
         require_contract(
             not review_path.exists(),

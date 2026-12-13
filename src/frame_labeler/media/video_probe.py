@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +60,7 @@ class VideoProbeResult:
     raw_height: int
     fps: float | None
     rotation_deg: int
+    format_start_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -538,20 +540,35 @@ def _is_disposition_flag(stream: dict[str, Any], flag_name: str) -> bool:
     return False
 
 
+_HMS_INT_RE = re.compile(r"^[0-9]+$")
+_HMS_SEC_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
+
+
 def _parse_hms_duration(value: Any) -> float | None:
     if not isinstance(value, str):
         return None
     parts = value.strip().split(":")
     if len(parts) != 3:
         return None
-    hours = _parse_float(parts[0])
-    minutes = _parse_float(parts[1])
-    seconds = _parse_float(parts[2])
-    if hours is None or minutes is None or seconds is None:
+    hours_str, minutes_str, seconds_str = parts
+    if not _HMS_INT_RE.fullmatch(hours_str) or not _HMS_INT_RE.fullmatch(minutes_str):
         return None
-    if hours < 0 or minutes < 0 or seconds < 0:
+    if not _HMS_SEC_RE.fullmatch(seconds_str):
         return None
-    total = hours * 3600.0 + minutes * 60.0 + seconds
+    try:
+        hours = int(hours_str)
+        minutes = int(minutes_str)
+        seconds = float(seconds_str)
+    except (ValueError, OverflowError):
+        return None
+    if hours < 0 or not (0 <= minutes <= 59):
+        return None
+    if not math.isfinite(seconds) or not (0.0 <= seconds < 60.0):
+        return None
+    try:
+        total = float(hours) * 3600.0 + float(minutes) * 60.0 + seconds
+    except OverflowError:
+        return None
     return total if math.isfinite(total) and total > 0 else None
 
 
@@ -632,21 +649,53 @@ def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
     ):
         raise VideoProbeError("主视频流宽高无效")
 
-    duration_ms = _seconds_to_ms(_parse_float(selected.get("duration")), require_positive=True)
-    if duration_ms is None:
-        duration_ms = _parse_duration_tags_ms(selected.get("tags"))
-    if duration_ms is None:
-        duration_ms = _seconds_to_ms(_parse_float(fmt_dict.get("duration")), require_positive=True)
-    if duration_ms is None:
-        duration_ms = _parse_duration_tags_ms(fmt_dict.get("tags"))
-    if duration_ms is None:
-        raise VideoProbeError("无法解析有效视频时长")
+    raw_format_start_ms = _seconds_to_ms(_parse_float(fmt_dict.get("start_time")))
+    format_start_ms = raw_format_start_ms if raw_format_start_ms is not None else 0
 
     stream_start_ms = _seconds_to_ms(_parse_float(selected.get("start_time")))
     if stream_start_ms is None:
-        stream_start_ms = _seconds_to_ms(_parse_float(fmt_dict.get("start_time")))
-    if stream_start_ms is None:
-        stream_start_ms = 0
+        stream_start_ms = format_start_ms
+
+    stream_offset_ms = max(0, stream_start_ms - format_start_ms)
+    format_duration_ms = _seconds_to_ms(
+        _parse_float(fmt_dict.get("duration")), require_positive=True
+    )
+    format_available_ms: int | None = None
+    if format_duration_ms is not None and format_duration_ms > stream_offset_ms:
+        format_available_ms = format_duration_ms - stream_offset_ms
+
+    raw_format_name = fmt_dict.get("format_name")
+    format_name = raw_format_name.lower() if isinstance(raw_format_name, str) else ""
+    is_matroska_or_webm = "matroska" in format_name or "webm" in format_name
+    mkv_tag_offset_ms = max(0, stream_start_ms - max(0, format_start_ms))
+
+    duration_ms = _seconds_to_ms(_parse_float(selected.get("duration")), require_positive=True)
+    if duration_ms is None:
+        tag_duration_ms = _parse_duration_tags_ms(selected.get("tags"))
+        if tag_duration_ms is not None:
+            if is_matroska_or_webm and mkv_tag_offset_ms > 0:
+                adjusted_ms = tag_duration_ms - mkv_tag_offset_ms
+                tag_duration_ms = adjusted_ms if adjusted_ms > 0 else None
+            if (
+                tag_duration_ms is not None
+                and format_available_ms is not None
+                and tag_duration_ms > format_available_ms + 1000
+            ):
+                tag_duration_ms = None
+            duration_ms = tag_duration_ms
+    if duration_ms is None:
+        duration_ms = (
+            format_available_ms if format_available_ms is not None else format_duration_ms
+        )
+    if duration_ms is None:
+        fmt_tag_duration_ms = _parse_duration_tags_ms(fmt_dict.get("tags"))
+        if fmt_tag_duration_ms is not None:
+            if is_matroska_or_webm and mkv_tag_offset_ms > 0:
+                adjusted_ms = fmt_tag_duration_ms - mkv_tag_offset_ms
+                fmt_tag_duration_ms = adjusted_ms if adjusted_ms > 0 else None
+            duration_ms = fmt_tag_duration_ms
+    if duration_ms is None:
+        raise VideoProbeError("无法解析有效视频时长")
 
     fps = _parse_fps(selected.get("avg_frame_rate")) or _parse_fps(selected.get("r_frame_rate"))
     rotation_deg = _extract_rotation_deg(selected)
@@ -659,6 +708,7 @@ def parse_ffprobe_output(payload: dict[str, Any]) -> VideoProbeResult:
         raw_height=raw_height,
         fps=fps,
         rotation_deg=rotation_deg,
+        format_start_ms=format_start_ms,
     )
 
 

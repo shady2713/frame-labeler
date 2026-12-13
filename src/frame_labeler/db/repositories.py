@@ -63,9 +63,60 @@ def get_targets_by_ids(
     return [by_id[tid] for tid in target_ids if tid in by_id]
 
 
-def _num_tiles_from_snapshot(snapshot: dict[str, Any]) -> int:
+def _num_tiles_from_snapshot(snapshot: Mapping[str, Any]) -> int:
     tile_mode = snapshot.get("tile_mode", "FULL")
     return TILE_COUNTS.get(tile_mode, 1)
+
+
+def planned_batch_keys_from_snapshot(
+    snapshot: Mapping[str, Any],
+) -> frozenset[tuple[int, int]]:
+    """Compute exact planned (tile_index, batch_index) keys for one frame from a task snapshot."""
+    num_tiles = _num_tiles_from_snapshot(snapshot)
+    batch_plan = snapshot.get("batch_plan") or ()
+    return frozenset(
+        (tile_idx, int(entry["batch_index"]))
+        for tile_idx in range(num_tiles)
+        for entry in batch_plan
+    )
+
+
+def evaluate_active_batch_plan(
+    active_batches: Sequence[tuple[int, int, str]],
+    planned_keys: frozenset[tuple[int, int]],
+) -> tuple[bool, bool, bool]:
+    """Check whether active batch rows match planned_keys 1:1.
+
+    Returns (exact_plan_match, all_terminal, all_succeeded).
+    """
+    seen_keys: set[tuple[int, int]] = set()
+    has_duplicate = False
+    all_terminal = True
+    all_succeeded = True
+    for tile_idx, batch_idx, status in active_batches:
+        key = (int(tile_idx), int(batch_idx))
+        if key in seen_keys:
+            has_duplicate = True
+        seen_keys.add(key)
+        if status not in ("SUCCEEDED", "FAILED"):
+            all_terminal = False
+        if status != "SUCCEEDED":
+            all_succeeded = False
+    exact_match = (
+        not has_duplicate
+        and len(active_batches) == len(planned_keys)
+        and seen_keys == planned_keys
+    )
+    return exact_match, all_terminal, all_succeeded
+
+
+def is_frame_plan_terminal_complete(
+    active_batches: Sequence[tuple[int, int, str]],
+    planned_keys: frozenset[tuple[int, int]],
+) -> bool:
+    """Return True iff active batches cover planned_keys 1:1 and every batch is terminal."""
+    exact_match, all_terminal, _ = evaluate_active_batch_plan(active_batches, planned_keys)
+    return exact_match and all_terminal
 
 
 def _endpoint_max_edge_map(snapshot: Mapping[str, Any]) -> dict[str, int]:
@@ -299,14 +350,25 @@ def recompute_frame_aggregates(
     )
 
     batch_rows = conn.execute(
-        "SELECT status FROM frame_batches WHERE frame_id = ? AND is_active = 1",
+        """
+        SELECT tile_index, batch_index, status
+        FROM frame_batches
+        WHERE frame_id = ? AND is_active = 1
+        """,
         (frame_id,),
     ).fetchall()
-    statuses = [row["status"] for row in batch_rows]
-    expected_batches = _num_tiles_from_snapshot(snapshot) * len(snapshot.get("batch_plan") or [])
+    active_batches = [
+        (int(row["tile_index"]), int(row["batch_index"]), str(row["status"]))
+        for row in batch_rows
+    ]
+    statuses = [status for _, _, status in active_batches]
+    planned_keys = planned_batch_keys_from_snapshot(snapshot)
+    exact_plan_match, all_terminal, all_succeeded = evaluate_active_batch_plan(
+        active_batches, planned_keys
+    )
 
     if not statuses:
-        inference_status = "COMPLETE" if expected_batches == 0 else "PENDING"
+        inference_status = "COMPLETE" if not planned_keys else "PENDING"
     elif any(status == "RUNNING" for status in statuses):
         inference_status = "RUNNING"
     elif any(status == "PENDING" for status in statuses):
@@ -314,7 +376,12 @@ def recompute_frame_aggregates(
             inference_status = "RUNNING"
         else:
             inference_status = "PENDING"
-    elif len(statuses) == expected_batches and all(status == "SUCCEEDED" for status in statuses):
+    elif not exact_plan_match:
+        if any(status in ("SUCCEEDED", "FAILED", "RUNNING") for status in statuses):
+            inference_status = "RUNNING"
+        else:
+            inference_status = "PENDING"
+    elif all_terminal and all_succeeded:
         inference_status = "COMPLETE"
     else:
         inference_status = "PARTIAL_FAILED"

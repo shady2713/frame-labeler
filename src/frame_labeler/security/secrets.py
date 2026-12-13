@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import re
+import stat
 import traceback
 import uuid
 from collections.abc import Iterable
@@ -146,14 +148,81 @@ class SecretStore:
             raise SecretBindingError("secrets.json 不能为符号链接（fail-closed）")
 
     def _load_payload(self, *, strict: bool = True) -> dict[str, Any]:
-        self._ensure_not_symlink()
-        if not self.path.exists():
+        if self.path.is_symlink():
+            if strict:
+                raise SecretBindingError("secrets.json 不能为符号链接（fail-closed）")
+            return {"endpoints": {}}
+
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+
+        try:
+            fd = os.open(self.path, flags)
+        except FileNotFoundError:
+            return {"endpoints": {}}
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                if strict:
+                    raise SecretBindingError("secrets.json 不能为符号链接（fail-closed）") from exc
+                return {"endpoints": {}}
+            if strict:
+                raise SecretBindingError(
+                    "secrets.json 读取或解析失败，已拒绝读取凭据（fail-closed）"
+                ) from exc
             return {"endpoints": {}}
 
         try:
-            raw = self.path.read_text(encoding="utf-8")
-            data = json.loads(raw)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                if strict:
+                    raise SecretBindingError(
+                        "secrets.json 必须为普通文件，已拒绝读取凭据（fail-closed）"
+                    )
+                return {"endpoints": {}}
+
+            if os.name == "posix":
+                if (st.st_mode & 0o077) != 0:
+                    if strict:
+                        raise SecretBindingError(
+                            "secrets.json 文件权限过于宽松（仅允许当前用户读写），"
+                            "请在本机执行 chmod 600 secrets.json 修复后重试（fail-closed）"
+                        )
+                    return {"endpoints": {}}
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                    if strict:
+                        raise SecretBindingError(
+                            "secrets.json 文件归属用户与当前服务进程不一致，"
+                            "请在本机修正文件归属并执行 chmod 600 secrets.json "
+                            "后重试（fail-closed）"
+                        )
+                    return {"endpoints": {}}
+
+            with os.fdopen(fd, "r", encoding="utf-8") as fp:
+                fd = -1
+                raw = fp.read()
+        except SecretBindingError:
+            raise
         except (OSError, ValueError) as exc:
+            if strict:
+                raise SecretBindingError(
+                    "secrets.json 读取或解析失败，已拒绝读取凭据（fail-closed）"
+                ) from exc
+            return {"endpoints": {}}
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
             if strict:
                 raise SecretBindingError(
                     "secrets.json 读取或解析失败，已拒绝读取凭据（fail-closed）"
@@ -216,12 +285,15 @@ class SecretStore:
 
         try:
             os.replace(tmp_path, self.path)
-            os.chmod(self.path, 0o600)
-            _fsync_parent_dir(self.path.parent)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
 
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        _fsync_parent_dir(self.path.parent)
         self._update_cache_locked(payload)
 
     def set_api_key(

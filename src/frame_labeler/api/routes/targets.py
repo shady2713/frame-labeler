@@ -26,6 +26,7 @@ MAX_IMPORT_BYTES = 10 * 1024 * 1024  # 10 MB safety cap for CSV/TXT uploads
 
 VALID_CONFLICT_STRATEGIES = frozenset({"skip", "update", "error"})
 VALID_IMPORT_FORMATS = frozenset({"auto", "csv", "txt"})
+VALID_HEADER_MODES = frozenset({"auto", "header", "headerless"})
 RESERVED_TARGET_NAMES: frozenset[str] = frozenset(
     {"file_name", "split", "video_id", "partial_coverage"}
 )
@@ -57,6 +58,9 @@ _ARCHIVED_FALSE_VALUES: frozenset[str] = frozenset(
 )
 _FATAL_HEADER_ERROR_REASONS: frozenset[str] = frozenset(
     {"UNKNOWN_HEADER_COLUMN", "DUPLICATE_HEADER_COLUMN", "MISSING_NAME_COLUMN"}
+)
+_UNAMBIGUOUS_SCHEMA_HEADERS: frozenset[str] = frozenset(
+    {"target_id", "target_name", "group_name", "is_archived"}
 )
 
 
@@ -255,6 +259,18 @@ def _resolve_import_format(format_value: Any, filename: str | None = None) -> st
     return chosen
 
 
+def _resolve_header_mode(header_mode_value: Any) -> str:
+    chosen = str(header_mode_value).strip().lower() if header_mode_value is not None else "auto"
+    if not chosen:
+        chosen = "auto"
+    if chosen not in VALID_HEADER_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的表头模式: {chosen}（仅支持 auto / header / headerless）",
+        )
+    return chosen
+
+
 def _decode_utf8_bytes(raw_bytes: bytes) -> str:
     if len(raw_bytes) > MAX_IMPORT_BYTES:
         raise HTTPException(
@@ -273,7 +289,11 @@ def _decode_utf8_bytes(raw_bytes: bytes) -> str:
     return text
 
 
-def _inspect_header_row(cells: list[str]) -> _HeaderInspection:
+def _inspect_header_row(
+    cells: list[str],
+    *,
+    require_header: bool = False,
+) -> _HeaderInspection:
     if not cells:
         return _HeaderInspection(status="none")
     raw_cells = [cell.strip().lstrip("\ufeff") for cell in cells]
@@ -286,7 +306,21 @@ def _inspect_header_row(cells: list[str]) -> _HeaderInspection:
         canonical = _HEADER_ALIASES.get(raw_cells[0].lower())
         if canonical == "name":
             return _HeaderInspection(status="valid", mapping={"name": 0})
-        return _HeaderInspection(status="none")
+        if not require_header:
+            return _HeaderInspection(status="none")
+        if canonical is None:
+            return _HeaderInspection(
+                status="error",
+                error_reason="UNKNOWN_HEADER_COLUMN",
+                error_message=f"表头包含未识别的扩展列: {raw_cells[0]}",
+                columns=(raw_cells[0],),
+            )
+        return _HeaderInspection(
+            status="error",
+            error_reason="MISSING_NAME_COLUMN",
+            error_message="表头缺少必需的目标名称列 (name)",
+            columns=(),
+        )
 
     mapping: dict[str, int] = {}
     unknown_cols: list[str] = []
@@ -307,14 +341,14 @@ def _inspect_header_row(cells: list[str]) -> _HeaderInspection:
     if has_name and not unknown_cols and not duplicate_cols:
         return _HeaderInspection(status="valid", mapping=mapping)
 
-    first_is_known_alias = raw_cells[0].lower() in _HEADER_ALIASES
+    first_is_unambiguous_schema_col = raw_cells[0].lower() in _UNAMBIGUOUS_SCHEMA_HEADERS
     looks_like_header = (
         has_name
         or len(mapping) >= 2
         or (recognized_total >= 2 and bool(duplicate_cols))
-        or (first_is_known_alias and bool(unknown_cols))
+        or (first_is_unambiguous_schema_col and bool(unknown_cols))
     )
-    if not looks_like_header:
+    if not looks_like_header and not require_header:
         return _HeaderInspection(status="none")
 
     if duplicate_cols:
@@ -344,18 +378,27 @@ def _detect_csv_header(cells: list[str]) -> dict[str, int] | None:
     return inspection.mapping if inspection.status == "valid" else None
 
 
-def _detect_auto_format(text: str) -> str:
+def _detect_auto_format(text: str, *, header_mode: str = "auto") -> str:
     lines = [line for line in _split_lines_lf(text) if line.strip()]
     if not lines:
         return "csv"
 
     first_line = lines[0]
-    if not first_line.lstrip().startswith("#") and "\t" not in first_line:
+    if (
+        header_mode != "headerless"
+        and not first_line.lstrip().startswith("#")
+        and "\t" not in first_line
+    ):
         try:
             first_cells = next(csv.reader([first_line]), [])
         except csv.Error:
             first_cells = []
-        if _inspect_header_row(first_cells).status != "none":
+        if (
+            _inspect_header_row(
+                first_cells, require_header=(header_mode == "header")
+            ).status
+            != "none"
+        ):
             return "csv"
 
     in_quotes = False
@@ -488,7 +531,11 @@ def _validate_parsed_fields(
     ), None
 
 
-def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str, Any]]]:
+def _parse_csv_content(
+    text: str,
+    *,
+    header_mode: str = "auto",
+) -> tuple[list[_ParsedImportRow], list[dict[str, Any]]]:
     if "\x00" in text:
         raise HTTPException(status_code=400, detail="CSV 内容包含非法空字节 (NUL)")
 
@@ -507,21 +554,24 @@ def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
             raw_repr = ",".join(cells)
             if not saw_first_non_empty:
                 saw_first_non_empty = True
-                header_info = _inspect_header_row(cells)
-                if header_info.status == "valid":
-                    header_map = header_info.mapping
-                    header_col_count = (max(header_map.values()) + 1) if header_map else 0
-                    continue
-                if header_info.status == "error":
-                    return [], [
-                        {
-                            "row": row_num,
-                            "raw": raw_repr,
-                            "reason": header_info.error_reason,
-                            "message": header_info.error_message,
-                            "columns": list(header_info.columns),
-                        }
-                    ]
+                if header_mode != "headerless":
+                    header_info = _inspect_header_row(
+                        cells, require_header=(header_mode == "header")
+                    )
+                    if header_info.status == "valid":
+                        header_map = header_info.mapping
+                        header_col_count = (max(header_map.values()) + 1) if header_map else 0
+                        continue
+                    if header_info.status == "error":
+                        return [], [
+                            {
+                                "row": row_num,
+                                "raw": raw_repr,
+                                "reason": header_info.error_reason,
+                                "message": header_info.error_message,
+                                "columns": list(header_info.columns),
+                            }
+                        ]
 
             if header_map is not None:
                 if any(cell.strip() for cell in cells[header_col_count:]):
@@ -587,7 +637,11 @@ def _parse_csv_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
     return parsed_rows, errors
 
 
-def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str, Any]]]:
+def _parse_txt_content(
+    text: str,
+    *,
+    header_mode: str = "auto",
+) -> tuple[list[_ParsedImportRow], list[dict[str, Any]]]:
     if "\x00" in text:
         raise HTTPException(status_code=400, detail="TXT 内容包含非法空字节 (NUL)")
 
@@ -618,22 +672,25 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
 
         if not saw_first_data:
             saw_first_data = True
-            header_info = _inspect_header_row(parts)
-            if header_info.status == "valid":
-                header_map = header_info.mapping
-                header_col_count = (max(header_map.values()) + 1) if header_map else 0
-                header_is_tsv = "\t" in raw_line
-                continue
-            if header_info.status == "error":
-                return [], [
-                    {
-                        "row": row_num,
-                        "raw": raw_line,
-                        "reason": header_info.error_reason,
-                        "message": header_info.error_message,
-                        "columns": list(header_info.columns),
-                    }
-                ]
+            if header_mode != "headerless":
+                header_info = _inspect_header_row(
+                    parts, require_header=(header_mode == "header")
+                )
+                if header_info.status == "valid":
+                    header_map = header_info.mapping
+                    header_col_count = (max(header_map.values()) + 1) if header_map else 0
+                    header_is_tsv = "\t" in raw_line
+                    continue
+                if header_info.status == "error":
+                    return [], [
+                        {
+                            "row": row_num,
+                            "raw": raw_line,
+                            "reason": header_info.error_reason,
+                            "message": header_info.error_message,
+                            "columns": list(header_info.columns),
+                        }
+                    ]
 
         if header_map is not None:
             if any(part.strip() for part in parts[header_col_count:]):
@@ -701,14 +758,20 @@ def _parse_txt_content(text: str) -> tuple[list[_ParsedImportRow], list[dict[str
 def _parse_import_payload(
     text: str,
     file_format: str,
+    *,
+    header_mode: str = "auto",
 ) -> tuple[str, list[_ParsedImportRow], list[dict[str, Any]]]:
     if text.startswith("\ufeff"):
         text = text[1:]
-    effective_format = _detect_auto_format(text) if file_format == "auto" else file_format
+    effective_format = (
+        _detect_auto_format(text, header_mode=header_mode)
+        if file_format == "auto"
+        else file_format
+    )
     if effective_format == "csv":
-        rows, errors = _parse_csv_content(text)
+        rows, errors = _parse_csv_content(text, header_mode=header_mode)
     else:
-        rows, errors = _parse_txt_content(text)
+        rows, errors = _parse_txt_content(text, header_mode=header_mode)
     return effective_format, rows, errors
 
 
@@ -959,6 +1022,7 @@ async def import_targets(
     conflict_strategy: str | None = Query(default=None),
     dry_run: str | None = Query(default=None),
     format: str | None = Query(default=None),
+    header_mode: str | None = Query(default=None),
 ) -> dict[str, Any]:
     content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     raw_text: str | None = None
@@ -968,6 +1032,7 @@ async def import_targets(
     effective_strategy = conflict_strategy
     effective_dry_run: Any = dry_run
     effective_format: Any = format
+    effective_header_mode: Any = header_mode
 
     if content_type == "multipart/form-data":
         form = await request.form()
@@ -1001,6 +1066,8 @@ async def import_targets(
             effective_dry_run = form.get("dry_run")
         if form.get("format") not in (None, ""):
             effective_format = form.get("format")
+        if form.get("header_mode") not in (None, ""):
+            effective_header_mode = form.get("header_mode")
     elif content_type in ("text/csv", "text/plain"):
         raw_bytes = await request.body()
         raw_text = _decode_utf8_bytes(raw_bytes)
@@ -1028,12 +1095,17 @@ async def import_targets(
             effective_dry_run = body["dry_run"]
         if body.get("format") is not None:
             effective_format = body.get("format")
+        if body.get("header_mode") is not None:
+            effective_header_mode = body.get("header_mode")
 
     strategy = _resolve_conflict_strategy(effective_mode, effective_strategy)
     is_dry_run = _parse_bool_flag(effective_dry_run, field_name="dry_run", default=False)
     resolved_format = _resolve_import_format(effective_format, filename=filename)
+    resolved_header_mode = _resolve_header_mode(effective_header_mode)
 
-    detected_format, parsed_rows, errors = _parse_import_payload(raw_text or "", resolved_format)
+    detected_format, parsed_rows, errors = _parse_import_payload(
+        raw_text or "", resolved_format, header_mode=resolved_header_mode
+    )
     total_rows = len(parsed_rows) + len(errors)
     has_fatal_header_error = any(
         err.get("reason") in _FATAL_HEADER_ERROR_REASONS for err in errors
@@ -1044,6 +1116,7 @@ async def import_targets(
             "dry_run": is_dry_run,
             "committed": False,
             "format": detected_format,
+            "header_mode": resolved_header_mode,
             "conflict_strategy": strategy,
             "total_rows": total_rows,
             "added_count": 0,
@@ -1069,6 +1142,7 @@ async def import_targets(
             "dry_run": True,
             "committed": False,
             "format": detected_format,
+            "header_mode": resolved_header_mode,
             "conflict_strategy": strategy,
             "total_rows": total_rows,
             "added_count": len(to_add),
@@ -1094,6 +1168,7 @@ async def import_targets(
                 "dry_run": False,
                 "committed": False,
                 "format": detected_format,
+                "header_mode": resolved_header_mode,
                 "conflict_strategy": strategy,
                 "total_rows": total_rows,
                 "added_count": 0,
@@ -1175,6 +1250,7 @@ async def import_targets(
         "dry_run": False,
         "committed": True,
         "format": detected_format,
+        "header_mode": resolved_header_mode,
         "conflict_strategy": strategy,
         "total_rows": total_rows,
         "added_count": len(added_report),

@@ -128,7 +128,7 @@ async def upload_playground_media(
                 {
                     "error_code": "ENOSPC",
                     "message": "磁盘空间不足（ENOSPC）",
-                    "detail": str(exc),
+                    "detail": None,
                 },
                 status_code=507,
             )
@@ -201,6 +201,11 @@ async def delete_playground_session(
     service = _get_playground_service(request)
     try:
         await service.delete_session(session_id)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="清理测试会话目录失败，请稍后重试",
+        ) from exc
     except Exception as exc:
         raise _translate_playground_error(exc) from exc
     return {"session_id": session_id, "deleted": True}

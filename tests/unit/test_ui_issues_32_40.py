@@ -622,7 +622,13 @@ def test_issues_33_34_36_37_38_39_pages_contracts() -> None:
         await flushMicrotasks();
         const diskInvalidAttr = minDiskInp.getAttribute("aria-invalid");
         const diskErrId = minDiskInp.getAttribute("aria-describedby");
-        const diskErrText = diskErrId ? setEl.querySelector(`#${diskErrId}`)?.textContent : "";
+        const diskErrText = diskErrId
+          ? diskErrId
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((id) => setEl.querySelector(`#${id}`)?.textContent || "")
+              .join(" ")
+          : "";
         setCtrl.destroy();
 
         // --- #39 Targets: 3 status tabs, neutral archive button, recovery banner ---

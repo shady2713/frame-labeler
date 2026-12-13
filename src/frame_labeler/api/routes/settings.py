@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -318,6 +319,7 @@ class SettingsUpdateRequest(BaseModel):
     blank_filter: BlankFilterPatch | None = None
     dedup: DedupPatch | None = None
     inference_defaults: InferenceDefaultsPatch | None = None
+    expected_values: dict[str, Any] | None = None
 
     @field_validator("allowed_video_roots", mode="before")
     @classmethod
@@ -329,12 +331,70 @@ class SettingsUpdateRequest(BaseModel):
     def _check_floats(cls, v: Any) -> float | None:
         return None if v is None else _strict_float(v)
 
+    @field_validator("expected_values", mode="before")
+    @classmethod
+    def _check_expected_values(cls, v: Any) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        if not isinstance(v, dict):
+            raise ValueError("expected_values 必须为对象")
+        nested_allowed: dict[str, frozenset[str]] = {
+            "blank_filter": frozenset(BlankFilterConfig.model_fields.keys()),
+            "dedup": frozenset(DedupConfig.model_fields.keys()),
+            "inference_defaults": frozenset(InferenceDefaultsConfig.model_fields.keys()),
+        }
+        allowed_top = frozenset(SETTING_KEYS)
+        for key, val in v.items():
+            if not isinstance(key, str) or key not in allowed_top:
+                raise ValueError(f"expected_values 包含不支持的设置项: {key}")
+            if key in nested_allowed:
+                if not isinstance(val, dict):
+                    raise ValueError(f"expected_values.{key} 必须为对象")
+                for subkey in val:
+                    if not isinstance(subkey, str) or subkey not in nested_allowed[key]:
+                        raise ValueError(f"expected_values.{key} 包含不支持的字段: {subkey}")
+            elif key == "allowed_video_roots":
+                if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+                    raise ValueError("expected_values.allowed_video_roots 必须是字符串列表")
+        return v
+
     @model_validator(mode="after")
     def _reject_explicit_nulls(self) -> "SettingsUpdateRequest":
         for field_name in self.model_fields_set:
+            if field_name == "expected_values":
+                continue
             if getattr(self, field_name) is None:
                 raise ValueError(f"设置项 {field_name} 不能为 null")
         return self
+
+
+def _settings_values_equal(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is bool and type(expected) is bool and actual == expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        a_val = float(actual)
+        e_val = float(expected)
+        if not (math.isfinite(a_val) and math.isfinite(e_val)):
+            return False
+        return math.isclose(a_val, e_val, rel_tol=1e-9, abs_tol=1e-9)
+    return actual == expected
+
+
+def _find_settings_conflicts(
+    current: dict[str, Any],
+    expected_values: dict[str, Any],
+) -> list[str]:
+    conflicts: list[str] = []
+    for key, expected in expected_values.items():
+        actual = current.get(key)
+        if isinstance(actual, dict) and isinstance(expected, dict):
+            for subkey, sub_expected in expected.items():
+                if not _settings_values_equal(actual.get(subkey), sub_expected):
+                    conflicts.append(f"{key}.{subkey}")
+        else:
+            if not _settings_values_equal(actual, expected):
+                conflicts.append(key)
+    return conflicts
 
 
 def _derive_blank_filter_preset(cfg: dict[str, Any]) -> str:
@@ -391,6 +451,21 @@ def update_settings(payload: SettingsUpdateRequest, request: Request) -> Any:
 
     with db.write_tx() as conn:
         current = _load_all_settings(conn)
+        if payload.expected_values:
+            conflicts = _find_settings_conflicts(current, payload.expected_values)
+            if conflicts:
+                fields_str = ", ".join(conflicts)
+                return JSONResponse(
+                    {
+                        "error_code": "CONFLICT",
+                        "message": (
+                            f"设置项已被其他操作修改（冲突字段: {fields_str}），"
+                            "请刷新核对后再保存"
+                        ),
+                        "detail": {"conflicting_fields": conflicts},
+                    },
+                    status_code=409,
+                )
         updates: dict[str, Any] = {}
 
         if "allowed_video_roots" in fields_set:
@@ -505,7 +580,7 @@ def _collect_directory_contents(
 ) -> tuple[int, int, set[str]]:
     """Return (direct_subdir_count, direct_video_count, unique_canonical_video_paths) safely."""
     direct_subdirs = 0
-    direct_videos = 0
+    direct_video_paths: set[str] = set()
     seen_files: set[str] = set()
     visited_dirs: set[tuple[int, int]] = set()
     stack: list[tuple[Path, bool]] = [(real_dir, True)]
@@ -530,21 +605,21 @@ def _collect_directory_contents(
             candidate_real = os.path.realpath(entry.path)
             if not _is_within_any_root(candidate_real, roots):
                 continue
+            try:
+                cand_st = os.stat(candidate_real)
+            except OSError:
+                continue
             candidate_path = Path(candidate_real)
-            if candidate_path.is_dir():
+            if stat.S_ISDIR(cand_st.st_mode):
                 if is_top:
                     direct_subdirs += 1
                 stack.append((candidate_path, False))
-            elif (
-                candidate_path.is_file()
-                and is_supported_video(entry.name)
-                and is_supported_video(candidate_path)
-            ):
+            elif stat.S_ISREG(cand_st.st_mode) and is_supported_video(candidate_path):
                 if is_top:
-                    direct_videos += 1
+                    direct_video_paths.add(candidate_real)
                 seen_files.add(candidate_real)
 
-    return direct_subdirs, direct_videos, seen_files
+    return direct_subdirs, len(direct_video_paths), seen_files
 
 
 def _count_directory_contents(
@@ -635,12 +710,17 @@ def browse_filesystem(
     except OSError as exc:
         raise HTTPException(status_code=400, detail=f"无法读取目录: {exc}") from exc
 
+    seen_video_indices: dict[str, int] = {}
     for entry in entries:
         candidate_real = os.path.realpath(entry.path)
         if not _is_within_any_root(candidate_real, roots):
             continue
+        try:
+            st = os.stat(candidate_real)
+        except OSError:
+            continue
         candidate_path = Path(candidate_real)
-        if candidate_path.is_dir():
+        if stat.S_ISDIR(st.st_mode):
             sub_dirs, sub_vids, sub_rec_vids = _count_directory_contents(candidate_path, roots)
             directories.append(
                 {
@@ -652,21 +732,18 @@ def browse_filesystem(
                     "recursive_video_count": sub_rec_vids,
                 }
             )
-        elif (
-            candidate_path.is_file()
-            and is_supported_video(entry.name)
-            and is_supported_video(candidate_path)
-        ):
-            try:
-                st = os.stat(candidate_path)
-                size_bytes = st.st_size
-            except OSError:
+        elif stat.S_ISREG(st.st_mode) and is_supported_video(candidate_path):
+            existing_idx = seen_video_indices.get(candidate_real)
+            if existing_idx is not None:
+                if not entry.is_symlink():
+                    videos[existing_idx]["name"] = entry.name
                 continue
+            seen_video_indices[candidate_real] = len(videos)
             videos.append(
                 {
                     "name": entry.name,
                     "path": candidate_real,
-                    "size_bytes": size_bytes,
+                    "size_bytes": st.st_size,
                     "extension": candidate_path.suffix.lower(),
                 }
             )

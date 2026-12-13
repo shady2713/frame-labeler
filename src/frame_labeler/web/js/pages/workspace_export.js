@@ -158,8 +158,71 @@ async function copyPathText(fullPath, label, showToast, triggerBtn = null) {
   } catch {
     // Fallback notice below
   }
-  showToast(`路径：${value}`, "info", { durationMs: 6000 });
+  showToast(`自动复制失败，请手动复制${label}路径：${value}`, "warning", { durationMs: 8000 });
   return false;
+}
+
+function parseIncompleteCount(item) {
+  if (!item || typeof item !== "object") {
+    return { valid: false, value: null };
+  }
+  const raw = item.incomplete_frame_count;
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") {
+    return { valid: false, value: null };
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+    return { valid: false, value: null };
+  }
+  const rawFrameCount = item.frame_count;
+  if (
+    rawFrameCount !== null &&
+    rawFrameCount !== undefined &&
+    rawFrameCount !== "" &&
+    typeof rawFrameCount !== "boolean"
+  ) {
+    const frameCount = Number(rawFrameCount);
+    if (Number.isFinite(frameCount) && Number.isInteger(frameCount) && frameCount >= 0) {
+      if (parsed > frameCount) {
+        return { valid: false, value: null };
+      }
+    }
+  }
+  return { valid: true, value: parsed };
+}
+
+function getDurabilityMeta(item) {
+  if (
+    item?.durability_confirmed === false ||
+    Boolean(item?.durability_warning) ||
+    item?.publish_status === "PUBLISHED_UNCONFIRMED_DURABILITY"
+  ) {
+    return {
+      state: "unconfirmed",
+      badgeText: "落盘持久化：未确认",
+      shortBadgeText: "落盘未确认",
+      tone: "warn",
+      warning:
+        item?.durability_warning ||
+        "导出目录已发布，但父目录持久化同步未确认，断电或异常关机可能影响目录项可见性。",
+    };
+  }
+  if (item?.durability_confirmed === true) {
+    return {
+      state: "confirmed",
+      badgeText: "落盘持久化：已确认",
+      shortBadgeText: "落盘已确认",
+      tone: "ok",
+      warning: "",
+    };
+  }
+  return {
+    state: "unknown",
+    badgeText: "落盘持久化：旧记录/未知",
+    shortBadgeText: "落盘未知",
+    tone: "default",
+    warning: "",
+  };
 }
 
 const EXPORT_MODE_LABELS = {
@@ -264,7 +327,9 @@ export function mount(container, ctx = {}) {
   let historyItems = [];
   let selectedExport = null;
   const exportingTaskIds = new Set();
+  const recentExportsByTask = new Map();
   let loadSeq = 0;
+  let loadInFlight = false;
 
   let selectedMode = "CVAT_PREANNOTATION";
   let selectedSplitMode = "NONE";
@@ -691,22 +756,33 @@ export function mount(container, ctx = {}) {
     }
     resultBlock.hidden = false;
 
-    const rawIncomplete = selectedExport.incomplete_frame_count;
-    const parsedIncomplete = rawIncomplete === null || rawIncomplete === undefined ? 0 : Number(rawIncomplete);
-    const incompleteInvalid = !Number.isFinite(parsedIncomplete) || parsedIncomplete < 0;
-    const incompleteCount = incompleteInvalid ? 0 : parsedIncomplete;
-    const durabilityUnconfirmed =
-      selectedExport.durability_confirmed === false || Boolean(selectedExport.durability_warning);
+    const incompleteInfo = parseIncompleteCount(selectedExport);
+    const incompleteInvalid = !incompleteInfo.valid;
+    const incompleteCount = incompleteInfo.valid ? incompleteInfo.value : null;
+    const durability = getDurabilityMeta(selectedExport);
     const cvatStatus = selectedExport.cvat_roundtrip || "UNVERIFIED";
+
+    const frozenTargets = Array.isArray(currentTaskSummary?.snapshot?.targets)
+      ? currentTaskSummary.snapshot.targets
+      : [];
+    const exportedTargetIds = Array.isArray(selectedExport.selected_target_ids)
+      ? selectedExport.selected_target_ids
+      : null;
+    const isSubsetExport =
+      exportedTargetIds !== null &&
+      frozenTargets.length > 0 &&
+      exportedTargetIds.length > 0 &&
+      exportedTargetIds.length < frozenTargets.length;
 
     resultTitle.textContent = `快照 ${selectedExport.export_id}`;
     resultBadges.replaceChildren();
     resultBadges.appendChild(
       makeBadge(
-        durabilityUnconfirmed ? "产物已发布（落盘同步待确认）" : "产物已发布",
-        durabilityUnconfirmed ? "warn" : "ok"
+        durability.state === "unconfirmed" ? "产物已发布（落盘未确认）" : "产物已发布",
+        durability.state === "unconfirmed" ? "warn" : "ok"
       )
     );
+    resultBadges.appendChild(makeBadge(durability.badgeText, durability.tone));
     resultBadges.appendChild(
       makeBadge(
         EXPORT_MODE_LABELS[selectedExport.mode] || selectedExport.mode,
@@ -716,11 +792,11 @@ export function mount(container, ctx = {}) {
     resultBadges.appendChild(
       makeBadge(
         incompleteInvalid
-          ? "覆盖统计异常"
+          ? "覆盖统计未知"
           : incompleteCount > 0
             ? `覆盖不足 ${incompleteCount} 帧`
             : "覆盖完整",
-        incompleteInvalid || incompleteCount > 0 ? "warn" : "ok"
+        incompleteInvalid || (incompleteCount !== null && incompleteCount > 0) ? "warn" : "ok"
       )
     );
     if (selectedExport.task_mode === "DETECTION") {
@@ -736,12 +812,27 @@ export function mount(container, ctx = {}) {
       resultBadges.appendChild(makeBadge("纯分类导出", "default"));
     }
 
-    const clarifyParts = [
-      `发布状态：快照已写入并自检通过（${SPLIT_MODE_LABELS[selectedExport.split_mode] || selectedExport.split_mode}）。`,
-      incompleteCount > 0
+    const splitLabel = SPLIT_MODE_LABELS[selectedExport.split_mode] || selectedExport.split_mode;
+    const publishClarify =
+      durability.state === "unconfirmed"
+        ? `发布状态：快照已发布，但落盘持久化未确认（${durability.warning}）。`
+        : durability.state === "confirmed"
+          ? `发布状态：快照已写入并自检通过，落盘持久化已确认（${splitLabel}）。`
+          : `发布状态：快照已写入并自检通过，落盘持久化状态为旧记录/未知（${splitLabel}）。`;
+    const coverageClarify = incompleteInvalid
+      ? "覆盖风险：覆盖统计异常（缺失或越界），当前覆盖状态未知，请核查导出清单。"
+      : incompleteCount > 0
         ? `覆盖风险：含 ${incompleteCount} 帧未判完或滤框未决，请核查 incomplete_review.csv。`
-        : "覆盖风险：本次导出帧全部达到目标与视图全覆盖。",
-    ];
+        : isSubsetExport
+          ? "覆盖风险：本次导出帧在所选导出目标子集范围内达到目标与视图全覆盖。"
+          : "覆盖风险：本次导出帧全部达到目标与视图全覆盖。";
+
+    const clarifyParts = [publishClarify, coverageClarify];
+    if (isSubsetExport) {
+      clarifyParts.push(
+        `范围说明：本次按自定义目标子集导出（${exportedTargetIds.length}/${frozenTargets.length} 类），覆盖缺口统计仅针对所选导出子集；点击“前往复核”将按任务全目标口径筛选覆盖不足帧。`
+      );
+    }
     if (selectedExport.task_mode === "DETECTION") {
       clarifyParts.push(
         cvatStatus === "VERIFIED"
@@ -777,21 +868,26 @@ export function mount(container, ctx = {}) {
       );
       primaryActionsRow.appendChild(dirBtn);
     }
-    if (incompleteCount > 0) {
+    if (!incompleteInvalid && incompleteCount > 0) {
       if (art.incomplete_review_csv) {
         const incBtn = document.createElement("button");
         incBtn.type = "button";
         incBtn.dataset.copyPath = String(art.incomplete_review_csv);
         incBtn.textContent = "复制复核清单 (incomplete_review.csv)";
         incBtn.addEventListener("click", () =>
-          copyPathText(art.incomplete_review_csv, "复核清单 ", showToast)
+          copyPathText(art.incomplete_review_csv, "复核清单 ", showToast, incBtn)
         );
         primaryActionsRow.appendChild(incBtn);
       }
       if (typeof ctx.openReviewTab === "function") {
         const goReviewBtn = document.createElement("button");
         goReviewBtn.type = "button";
-        goReviewBtn.textContent = `前往复核覆盖不足帧 (${incompleteCount})`;
+        goReviewBtn.textContent = isSubsetExport
+          ? `前往复核覆盖不足帧（任务全目标口径）`
+          : `前往复核覆盖不足帧 (${incompleteCount})`;
+        if (isSubsetExport) {
+          goReviewBtn.title = "复核页按任务全目标口径筛选覆盖不足帧，范围可能大于本次子集导出";
+        }
         goReviewBtn.addEventListener("click", () => {
           ctx.openReviewTab({ coverage: "INCOMPLETE" });
         });
@@ -810,10 +906,14 @@ export function mount(container, ctx = {}) {
     resultStats.appendChild(
       makeStatCard(
         "覆盖不足帧数",
-        incompleteCount,
-        selectedExport.mode === "CVAT_PREANNOTATION"
-          ? "明细见 incomplete_review.csv"
-          : "严格包已排除所有覆盖不足帧"
+        incompleteInvalid ? "未知" : incompleteCount,
+        incompleteInvalid
+          ? "清单缺少有效覆盖统计或数值越界"
+          : selectedExport.mode === "CVAT_PREANNOTATION"
+            ? isSubsetExport
+              ? "仅统计导出目标子集；明细见 incomplete_review.csv"
+              : "明细见 incomplete_review.csv"
+            : "严格包已排除所有覆盖不足帧"
       )
     );
     resultStats.appendChild(
@@ -913,12 +1013,28 @@ export function mount(container, ctx = {}) {
       tr.appendChild(timeTd);
 
       const modeTd = document.createElement("td");
-      modeTd.appendChild(
+      const modeStack = document.createElement("div");
+      modeStack.className = "fl-action-row";
+      modeStack.appendChild(
         makeBadge(
           EXPORT_MODE_LABELS[item.mode] || item.mode,
           item.mode === "STRICT_COMPLETE" ? "ok" : "info"
         )
       );
+      const itemDurability = getDurabilityMeta(item);
+      const durBadge = makeBadge(itemDurability.shortBadgeText, itemDurability.tone);
+      if (itemDurability.warning) {
+        durBadge.title = itemDurability.warning;
+      }
+      modeStack.appendChild(durBadge);
+      modeTd.appendChild(modeStack);
+      if (itemDurability.state === "unconfirmed" && itemDurability.warning) {
+        const warnNote = document.createElement("div");
+        warnNote.className = "fl-ep-meta";
+        warnNote.style.color = "var(--warn-ink)";
+        warnNote.textContent = itemDurability.warning;
+        modeTd.appendChild(warnNote);
+      }
       tr.appendChild(modeTd);
 
       const splitTd = document.createElement("td");
@@ -926,8 +1042,9 @@ export function mount(container, ctx = {}) {
       tr.appendChild(splitTd);
 
       const countTd = document.createElement("td");
+      const rowIncomplete = parseIncompleteCount(item);
       countTd.textContent =
-        `${item.frame_count ?? 0} / ${item.incomplete_frame_count ?? 0} / ${item.deleted_frame_count ?? 0}`;
+        `${item.frame_count ?? 0} / ${rowIncomplete.valid ? rowIncomplete.value : "未知"} / ${item.deleted_frame_count ?? 0}`;
       tr.appendChild(countTd);
 
       const dirTd = document.createElement("td");
@@ -1010,6 +1127,7 @@ export function mount(container, ctx = {}) {
     currentTaskId = normalizedTaskId;
 
     if (!currentTaskId) {
+      loadInFlight = false;
       emptyNotice.hidden = false;
       workspaceBody.hidden = true;
       currentTaskSummary = null;
@@ -1029,6 +1147,7 @@ export function mount(container, ctx = {}) {
       renderHistoryTable();
       renderTargetSubsetSelector();
     }
+    loadInFlight = true;
     updateExportButtonState();
 
     try {
@@ -1059,7 +1178,16 @@ export function mount(container, ctx = {}) {
         }
       }
 
-      historyItems = Array.isArray(exportsResp?.items) ? exportsResp.items : [];
+      const serverItems = Array.isArray(exportsResp?.items) ? exportsResp.items : [];
+      const serverIds = new Set(serverItems.map((it) => it.export_id));
+      const cachedRecent = recentExportsByTask.get(normalizedTaskId) || [];
+      const missingRecent = cachedRecent.filter((it) => !serverIds.has(it.export_id));
+      if (missingRecent.length > 0) {
+        recentExportsByTask.set(normalizedTaskId, missingRecent);
+      } else {
+        recentExportsByTask.delete(normalizedTaskId);
+      }
+      historyItems = [...missingRecent, ...serverItems];
       renderTaskHeader();
       renderTargetSubsetSelector();
 
@@ -1079,6 +1207,13 @@ export function mount(container, ctx = {}) {
     } catch (error) {
       if (!destroyed && seq === loadSeq) {
         showToast(error.message || "加载导出历史失败", "error");
+      }
+    } finally {
+      if (seq === loadSeq) {
+        loadInFlight = false;
+        if (!destroyed) {
+          updateExportButtonState();
+        }
       }
     }
   }
@@ -1111,6 +1246,11 @@ export function mount(container, ctx = {}) {
       if (destroyed) {
         return;
       }
+      const prevRecent = recentExportsByTask.get(taskId) || [];
+      recentExportsByTask.set(taskId, [
+        created,
+        ...prevRecent.filter((item) => item.export_id !== created.export_id),
+      ]);
       const taskPrefix = currentTaskId !== taskId ? `任务 ${taskId} ` : "";
       if (created.durability_confirmed === false || created.durability_warning) {
         showToast(
@@ -1127,7 +1267,10 @@ export function mount(container, ctx = {}) {
       if (currentTaskId !== taskId) {
         return;
       }
-      loadSeq += 1;
+      const needsLoad = loadInFlight || !currentTaskSummary;
+      if (!needsLoad) {
+        loadSeq += 1;
+      }
       selectedExport = created;
       historyItems = [
         created,
@@ -1135,6 +1278,9 @@ export function mount(container, ctx = {}) {
       ];
       renderSelectedExport(created);
       renderHistoryTable();
+      if (!loadInFlight && !currentTaskSummary) {
+        loadTaskExportState(taskId, currentMonitor);
+      }
     } catch (error) {
       if (!destroyed) {
         const taskPrefix = currentTaskId !== taskId ? `任务 ${taskId} ` : "";

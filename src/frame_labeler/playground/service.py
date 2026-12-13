@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import io
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import stat
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -45,10 +47,13 @@ from frame_labeler.inference.prompts import build_batch_prompt
 from frame_labeler.media.extractor import (
     FrameExtractionError,
     compute_sample_timestamps_ms,
+    extract_frame_bytes,
     extract_frame_to_tmp,
+    run_in_thread_drain_on_cancel,
 )
 from frame_labeler.media.tiling import NMSBox, run_cross_tile_nms
 from frame_labeler.media.video_probe import VideoProbeError, probe_video
+from frame_labeler.scheduler.batching import DEFAULT_GROUP_NAME, build_batch_plan
 from frame_labeler.security.paths import VIDEO_EXTENSIONS
 from frame_labeler.security.secrets import SecretStore
 
@@ -213,13 +218,74 @@ def _scrub_secret(text: str | None, secret: str | None) -> str | None:
     return scrubbed
 
 
-def _bake_uploaded_image(
+def _dir_actual_bytes(path: Path, fallback_bytes: int = 0) -> int:
+    """Compute actual regular-file bytes under path without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return max(0, fallback_bytes)
+    if stat.S_ISLNK(st.st_mode):
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+    total = 0
+    had_error = False
+
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal had_error
+        had_error = True
+
+    for root, _dirs, files in os.walk(path, followlinks=False, onerror=_on_walk_error):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            try:
+                fst = os.lstat(fpath)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                had_error = True
+                continue
+            if stat.S_ISREG(fst.st_mode):
+                total += fst.st_size
+    if had_error:
+        return max(total, max(0, fallback_bytes))
+    return total
+
+
+def _remove_session_dir_strict(path: Path) -> None:
+    """Remove session dir or symlink strictly, ignoring only FileNotFoundError."""
+    if path.is_symlink():
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        return
+    try:
+        shutil.rmtree(path, ignore_errors=False)
+    except FileNotFoundError:
+        pass
+    if path.exists() or path.is_symlink():
+        raise OSError(errno.EIO, f"目录清理后仍残留: {path.name}")
+
+
+def _write_bytes_to_path(dest_path: Path, data: bytes) -> None:
+    try:
+        with dest_path.open("wb") as handle:
+            handle.write(data)
+    except BaseException:
+        dest_path.unlink(missing_ok=True)
+        raise
+
+
+def _encode_uploaded_image_to_bytes(
     raw_path: Path,
-    dest_path: Path,
     *,
     max_image_pixels: int,
-) -> tuple[int, int, int]:
-    """Enforce pixel ceiling, apply ImageOps.exif_transpose, strip EXIF, save upright JPEG."""
+) -> tuple[int, int, bytes]:
+    """Enforce pixel ceiling, apply ImageOps.exif_transpose, strip EXIF, encode JPEG in RAM."""
     try:
         with Image.open(raw_path, formats=("JPEG", "PNG", "WEBP")) as opened:
             orig_w, orig_h = opened.size
@@ -261,16 +327,43 @@ def _bake_uploaded_image(
                 rgb = transposed.convert("RGB")
             width, height = rgb.size
             # Omit exif parameter so all EXIF tags (including Orientation) are stripped.
-            rgb.save(dest_path, format="JPEG", quality=92)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=92)
+            encoded = buf.getvalue()
+    except PlaygroundValidationError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise PlaygroundValidationError("上传图像像素数超过安全上限") from exc
+    except (OSError, SyntaxError, ValueError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise
+        raise PlaygroundValidationError(
+            "无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片"
+        ) from exc
+
+    if not encoded:
+        raise PlaygroundValidationError("烘焙后的图像文件为空")
+    return width, height, encoded
+
+
+def _bake_uploaded_image(
+    raw_path: Path,
+    dest_path: Path,
+    *,
+    max_image_pixels: int,
+) -> tuple[int, int, int]:
+    """Enforce pixel ceiling, apply ImageOps.exif_transpose, strip EXIF, save upright JPEG."""
+    try:
+        width, height, encoded = _encode_uploaded_image_to_bytes(
+            raw_path, max_image_pixels=max_image_pixels
+        )
+        _write_bytes_to_path(dest_path, encoded)
     except PlaygroundValidationError:
         dest_path.unlink(missing_ok=True)
         raise
-    except Image.DecompressionBombError as exc:
+    except OSError as exc:
         dest_path.unlink(missing_ok=True)
-        raise PlaygroundValidationError("上传图像像素数超过安全上限") from exc
-    except (OSError, SyntaxError, ValueError) as exc:
-        dest_path.unlink(missing_ok=True)
-        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        if exc.errno == errno.ENOSPC:
             raise
         raise PlaygroundValidationError(
             "无法解码上传图像，请确认文件未损坏且为有效的 JPG/PNG/WebP 图片"
@@ -280,6 +373,114 @@ def _bake_uploaded_image(
         dest_path.unlink(missing_ok=True)
         raise PlaygroundValidationError("烘焙后的图像文件为空")
     return width, height, dest_path.stat().st_size
+
+
+_ORIG_BAKE_UPLOADED_IMAGE = _bake_uploaded_image
+_ORIG_EXTRACT_FRAME_TO_TMP = extract_frame_to_tmp
+
+
+@dataclass
+class _ViewCacheEntry:
+    remaining_uses: int
+    value: tuple[str, tuple[int, int]] | None = None
+    in_flight: asyncio.Task[tuple[str, tuple[int, int]]] | None = None
+    waiter_count: int = 0
+
+
+class _ViewImageCache:
+    """Single-flight + ref-counted per-view base64 cache keyed by (file, crop_box, max_edge)."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, tuple[int, int, int, int], int], _ViewCacheEntry] = {}
+
+    def register(self, key: tuple[str, tuple[int, int, int, int], int], uses: int) -> None:
+        if uses <= 0:
+            return
+        entry = self._entries.get(key)
+        if entry is None:
+            self._entries[key] = _ViewCacheEntry(remaining_uses=uses)
+        else:
+            entry.remaining_uses += uses
+
+    async def get_or_prepare(
+        self,
+        key: tuple[str, tuple[int, int, int, int], int],
+        loader: Callable[[], Awaitable[tuple[str, tuple[int, int]]]],
+    ) -> tuple[str, tuple[int, int]]:
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = _ViewCacheEntry(remaining_uses=1)
+            self._entries[key] = entry
+
+        if entry.value is not None:
+            return entry.value
+
+        task = entry.in_flight
+        if task is None:
+            task = asyncio.create_task(loader())
+            entry.in_flight = task
+
+        entry.waiter_count += 1
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            entry.waiter_count = max(0, entry.waiter_count - 1)
+            if entry.waiter_count == 0 and entry.in_flight is task:
+                if not task.done():
+                    task.cancel()
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except BaseException:
+                        break
+                if not task.cancelled():
+                    task.exception()
+                if entry.in_flight is task:
+                    entry.in_flight = None
+            raise
+        except BaseException:
+            entry.waiter_count = max(0, entry.waiter_count - 1)
+            if entry.in_flight is task:
+                entry.in_flight = None
+            raise
+        else:
+            entry.waiter_count = max(0, entry.waiter_count - 1)
+            if entry.in_flight is task:
+                entry.in_flight = None
+            if entry.remaining_uses > 0:
+                entry.value = result
+            return result
+
+    def release(self, key: tuple[str, tuple[int, int, int, int], int]) -> None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return
+        entry.remaining_uses = max(0, entry.remaining_uses - 1)
+        if entry.remaining_uses == 0:
+            entry.value = None
+            if entry.in_flight is None:
+                self._entries.pop(key, None)
+
+    async def aclose(self) -> None:
+        tasks = [
+            entry.in_flight
+            for entry in self._entries.values()
+            if entry.in_flight is not None and not entry.in_flight.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        pending = list(tasks)
+        while pending:
+            try:
+                await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+            pending = [task for task in pending if not task.done()]
+        self._entries.clear()
 
 
 def _apply_cross_tile_nms(
@@ -442,6 +643,7 @@ class PlaygroundService:
 
         self._sessions: dict[str, PlaygroundSession] = {}
         self._pending_uploads: dict[str, _PendingUpload] = {}
+        self._residual_failed_dirs: dict[str, tuple[Path, int]] = {}
         self._cleanup_task: asyncio.Task[None] | None = None
 
     @property
@@ -500,31 +702,56 @@ class PlaygroundService:
                 entry.unlink(missing_ok=True)
         self._sessions.clear()
         self._pending_uploads.clear()
+        self._residual_failed_dirs.clear()
 
     def _current_used_bytes(self) -> int:
         session_bytes = sum(session.size_bytes for session in self._sessions.values())
         pending_bytes = sum(upload.bytes_written for upload in self._pending_uploads.values())
-        return session_bytes + pending_bytes
+        residual_bytes = sum(size for _, size in self._residual_failed_dirs.values())
+        return session_bytes + pending_bytes + residual_bytes
+
+    async def _cleanup_residual_dirs(self) -> None:
+        for dir_id, (path, prev_size) in list(self._residual_failed_dirs.items()):
+            try:
+                await run_in_thread_drain_on_cancel(_remove_session_dir_strict, path)
+            except OSError:
+                remaining = await run_in_thread_drain_on_cancel(
+                    _dir_actual_bytes, path, prev_size
+                )
+                self._residual_failed_dirs[dir_id] = (path, remaining)
+            else:
+                if not path.exists() and not path.is_symlink():
+                    self._residual_failed_dirs.pop(dir_id, None)
 
     def _is_expired(self, session: PlaygroundSession, now: float | None = None) -> bool:
         current = self._monotonic() if now is None else now
         return (current - session.last_accessed_at) >= self.ttl_sec
 
-    def _pick_oldest_idle_session(self) -> PlaygroundSession | None:
+    def _pick_oldest_idle_session(
+        self, *, exclude: set[str] | None = None
+    ) -> PlaygroundSession | None:
+        excluded = exclude or set()
         idle = [
             session
             for session in self._sessions.values()
-            if session.active_ops == 0 and not session.deleting
+            if session.active_ops == 0
+            and not session.deleting
+            and session.session_id not in excluded
         ]
         if not idle:
             return None
         return min(idle, key=lambda s: (s.last_accessed_at, s.created_at, s.session_id))
 
-    def _pick_deleting_idle_session(self) -> PlaygroundSession | None:
+    def _pick_deleting_idle_session(
+        self, *, exclude: set[str] | None = None
+    ) -> PlaygroundSession | None:
+        excluded = exclude or set()
         deleting_idle = [
             session
             for session in self._sessions.values()
-            if session.deleting and session.active_ops == 0 and session._delete_task is not None
+            if session.deleting
+            and session.active_ops == 0
+            and session.session_id not in excluded
         ]
         if not deleting_idle:
             return None
@@ -540,27 +767,57 @@ class PlaygroundService:
                 future.set_result(None)
 
     async def _finalize_session_deletion(self, session: PlaygroundSession) -> None:
-        """Wait for all active_ops to finish, then delete session_dir and unlink state."""
+        """Wait for all active_ops to finish, then strictly delete session_dir before unlinking."""
         try:
             while session.active_ops > 0:
                 waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
                 session._idle_waiters.append(waiter)
                 await waiter
-            if session.session_dir.is_symlink():
-                session.session_dir.unlink(missing_ok=True)
-            elif session.session_dir.exists():
-                await asyncio.to_thread(shutil.rmtree, session.session_dir, True)
-        finally:
-            self._sessions.pop(session.session_id, None)
+            await run_in_thread_drain_on_cancel(_remove_session_dir_strict, session.session_dir)
+        except OSError:
+            session.size_bytes = await run_in_thread_drain_on_cancel(
+                _dir_actual_bytes, session.session_dir, session.size_bytes
+            )
+            session._delete_task = None
+            raise
+        except BaseException:
+            if not session.session_dir.exists() and not session.session_dir.is_symlink():
+                self._sessions.pop(session.session_id, None)
+            else:
+                session.size_bytes = _dir_actual_bytes(session.session_dir, session.size_bytes)
+                session._delete_task = None
+            raise
+        else:
+            if not session.session_dir.exists() and not session.session_dir.is_symlink():
+                self._sessions.pop(session.session_id, None)
+            else:
+                session.size_bytes = await run_in_thread_drain_on_cancel(
+                    _dir_actual_bytes, session.session_dir, session.size_bytes
+                )
+                session._delete_task = None
+                raise OSError(errno.EIO, f"会话目录清理未完成: {session.session_id}")
 
     def _start_session_deletion(self, session: PlaygroundSession) -> asyncio.Task[None]:
         session.deleting = True
-        if session._delete_task is None:
+        if session._delete_task is None or session._delete_task.done():
             session._delete_task = asyncio.create_task(
                 self._finalize_session_deletion(session),
                 name=f"playground-delete-{session.session_id}",
             )
         return session._delete_task
+
+    async def _try_evict_session(self, session: PlaygroundSession) -> bool:
+        task = self._start_session_deletion(session)
+        try:
+            await asyncio.shield(task)
+        except OSError as exc:
+            logger.warning(
+                "Failed to evict playground session %s: %s",
+                session.session_id,
+                exc,
+            )
+            return False
+        return True
 
     async def delete_session(self, session_id: str) -> None:
         """Mark session deleting, wait for active_ops == 0, and remove session directory."""
@@ -574,6 +831,7 @@ class PlaygroundService:
 
     async def cleanup_expired_sessions(self) -> list[str]:
         """Gracefully expire sessions past TTL (mark deleting -> wait active_ops == 0 -> delete)."""
+        await self._cleanup_residual_dirs()
         now = self._monotonic()
         expired = [
             session
@@ -583,10 +841,26 @@ class PlaygroundService:
         if not expired:
             return []
         tasks = [self._start_session_deletion(session) for session in expired]
-        await asyncio.gather(*(asyncio.shield(task) for task in tasks))
-        return [session.session_id for session in expired]
+        outcomes = await asyncio.gather(
+            *(asyncio.shield(task) for task in tasks), return_exceptions=True
+        )
+        deleted_ids: list[str] = []
+        for session, outcome in zip(expired, outcomes):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                logger.warning(
+                    "Failed to clean up expired playground session %s: %s",
+                    session.session_id,
+                    outcome,
+                )
+            else:
+                deleted_ids.append(session.session_id)
+        return deleted_ids
 
-    async def _evict_expired_idle_sessions(self) -> None:
+    async def _evict_expired_idle_sessions(self) -> set[str]:
+        await self._cleanup_residual_dirs()
+        failed_ids: set[str] = set()
         now = self._monotonic()
         expired_idle = [
             session
@@ -594,46 +868,47 @@ class PlaygroundService:
             if self._is_expired(session, now) and session.active_ops == 0
         ]
         for session in expired_idle:
-            task = self._start_session_deletion(session)
-            await asyncio.shield(task)
+            if not await self._try_evict_session(session):
+                failed_ids.add(session.session_id)
 
         # For expired sessions still running, mark them deleting asynchronously so they
         # stop accepting new ops and clean up as soon as active_ops reaches 0.
         for session in list(self._sessions.values()):
             if self._is_expired(session, now) and not session.deleting:
                 self._start_session_deletion(session)
+        return failed_ids
 
     async def _ensure_session_slot(self) -> None:
-        await self._evict_expired_idle_sessions()
+        failed_ids = await self._evict_expired_idle_sessions()
         while len(self._sessions) + len(self._pending_uploads) >= self.max_sessions:
-            deleting_idle = self._pick_deleting_idle_session()
+            deleting_idle = self._pick_deleting_idle_session(exclude=failed_ids)
             if deleting_idle is not None:
-                task = self._start_session_deletion(deleting_idle)
-                await asyncio.shield(task)
+                if not await self._try_evict_session(deleting_idle):
+                    failed_ids.add(deleting_idle.session_id)
                 continue
-            evicted = self._pick_oldest_idle_session()
+            evicted = self._pick_oldest_idle_session(exclude=failed_ids)
             if evicted is None:
                 raise PlaygroundTooManySessionsError(
                     f"测试台活跃会话数已达上限（{self.max_sessions}），且均在运行中，请稍后重试"
                 )
-            task = self._start_session_deletion(evicted)
-            await asyncio.shield(task)
+            if not await self._try_evict_session(evicted):
+                failed_ids.add(evicted.session_id)
 
     async def _ensure_storage_available(self, additional_bytes: int) -> None:
-        await self._evict_expired_idle_sessions()
+        failed_ids = await self._evict_expired_idle_sessions()
         while self._current_used_bytes() + additional_bytes > self.max_storage_bytes:
-            deleting_idle = self._pick_deleting_idle_session()
+            deleting_idle = self._pick_deleting_idle_session(exclude=failed_ids)
             if deleting_idle is not None:
-                task = self._start_session_deletion(deleting_idle)
-                await asyncio.shield(task)
+                if not await self._try_evict_session(deleting_idle):
+                    failed_ids.add(deleting_idle.session_id)
                 continue
-            evicted = self._pick_oldest_idle_session()
+            evicted = self._pick_oldest_idle_session(exclude=failed_ids)
             if evicted is None:
                 raise PlaygroundStorageQuotaError(
                     "模型测试台暂存目录容量已达上限且无可淘汰空闲会话，请稍后重试或清理旧会话"
                 )
-            task = self._start_session_deletion(evicted)
-            await asyncio.shield(task)
+            if not await self._try_evict_session(evicted):
+                failed_ids.add(evicted.session_id)
 
     def list_sessions(self) -> list[dict[str, Any]]:
         """Return lightweight metadata for active non-deleting sessions."""
@@ -747,7 +1022,7 @@ class PlaygroundService:
 
         async with self._hold_session(session_id):
             frame_path = self.get_frame_path(session_id, file_name)
-            return await asyncio.to_thread(frame_path.read_bytes)
+            return await run_in_thread_drain_on_cancel(frame_path.read_bytes)
 
     async def upload_media(
         self,
@@ -819,7 +1094,7 @@ class PlaygroundService:
                     # Reserve quota synchronously BEFORE yielding to thread-pool write.
                     pending.bytes_written += chunk_len
                     try:
-                        await asyncio.to_thread(handle.write, chunk)
+                        await run_in_thread_drain_on_cancel(handle.write, chunk)
                     except BaseException:
                         pending.bytes_written = max(0, pending.bytes_written - chunk_len)
                         raise
@@ -832,20 +1107,45 @@ class PlaygroundService:
             if media_type == "IMAGE":
                 file_name = "frame_000.jpg"
                 dest_path = session_dir / file_name
-                try:
-                    width, height, baked_size = await asyncio.to_thread(
-                        _bake_uploaded_image,
-                        raw_path,
-                        dest_path,
-                        max_image_pixels=self.max_image_pixels,
-                    )
-                finally:
-                    raw_path.unlink(missing_ok=True)
+                if _bake_uploaded_image is _ORIG_BAKE_UPLOADED_IMAGE:
+                    try:
+                        width, height, baked_bytes = await run_in_thread_drain_on_cancel(
+                            _encode_uploaded_image_to_bytes,
+                            raw_path,
+                            max_image_pixels=self.max_image_pixels,
+                        )
+                    finally:
+                        raw_path.unlink(missing_ok=True)
+                        if not raw_path.exists():
+                            pending.bytes_written = 0
 
-                extra_bytes = baked_size - pending.bytes_written
-                if extra_bytes > 0:
-                    await self._ensure_storage_available(extra_bytes)
-                pending.bytes_written = baked_size
+                    baked_size = len(baked_bytes)
+                    await self._ensure_storage_available(baked_size)
+                    pending.bytes_written += baked_size
+                    try:
+                        await run_in_thread_drain_on_cancel(
+                            _write_bytes_to_path, dest_path, baked_bytes
+                        )
+                    except BaseException:
+                        dest_path.unlink(missing_ok=True)
+                        pending.bytes_written = max(0, pending.bytes_written - baked_size)
+                        raise
+                else:
+                    try:
+                        width, height, baked_size = await run_in_thread_drain_on_cancel(
+                            _bake_uploaded_image,
+                            raw_path,
+                            dest_path,
+                            max_image_pixels=self.max_image_pixels,
+                        )
+                    finally:
+                        raw_path.unlink(missing_ok=True)
+
+                    extra_bytes = baked_size - pending.bytes_written
+                    if extra_bytes > 0:
+                        await self._ensure_storage_available(extra_bytes)
+                    pending.bytes_written = baked_size
+
                 registered_frames[file_name] = FrameMeta(
                     file_name=file_name,
                     frame_index=0,
@@ -868,46 +1168,94 @@ class PlaygroundService:
                     timestamps_ms = compute_sample_timestamps_ms(
                         probe.duration_ms, float(interval_sec)
                     )[:max_frames]
+                    seek_offset_ms = max(0, probe.stream_start_ms - probe.format_start_ms)
 
                     for idx, target_t_ms in enumerate(timestamps_ms):
                         file_name = f"frame_{idx:03d}.jpg"
                         frame_path = session_dir / file_name
-                        try:
-                            extracted = await extract_frame_to_tmp(
-                                video_path=raw_path,
-                                stream_index=probe.stream_index,
-                                target_t_ms=target_t_ms,
-                                stream_start_ms=probe.stream_start_ms,
-                                tmp_jpg_path=frame_path,
-                                semaphore=self._ffmpeg_sem,
-                            )
-                        except OSError as exc:
-                            if exc.errno == errno.ENOSPC:
-                                raise
-                            raise PlaygroundValidationError(
-                                "视频抽帧失败，请确认视频编码完好后重新选择文件"
-                            ) from exc
-                        except FrameExtractionError as exc:
-                            raise PlaygroundValidationError(
-                                "视频抽帧失败，请确认视频编码完好后重新选择文件"
-                            ) from exc
+                        if extract_frame_to_tmp is _ORIG_EXTRACT_FRAME_TO_TMP:
+                            try:
+                                extracted_mem = await extract_frame_bytes(
+                                    video_path=raw_path,
+                                    stream_index=probe.stream_index,
+                                    target_t_ms=target_t_ms,
+                                    stream_start_ms=probe.stream_start_ms,
+                                    seek_offset_ms=seek_offset_ms,
+                                    semaphore=self._ffmpeg_sem,
+                                )
+                            except OSError as exc:
+                                if exc.errno == errno.ENOSPC:
+                                    raise
+                                raise PlaygroundValidationError(
+                                    "视频抽帧失败，请确认视频编码完好后重新选择文件"
+                                ) from exc
+                            except FrameExtractionError as exc:
+                                raise PlaygroundValidationError(
+                                    "视频抽帧失败，请确认视频编码完好后重新选择文件"
+                                ) from exc
 
-                        frame_size = frame_path.stat().st_size
-                        await self._ensure_storage_available(frame_size)
-                        extracted_total_bytes += frame_size
-                        pending.bytes_written = total_written + extracted_total_bytes
+                            frame_size = len(extracted_mem.jpeg_bytes)
+                            await self._ensure_storage_available(frame_size)
+                            pending.bytes_written += frame_size
+                            try:
+                                await run_in_thread_drain_on_cancel(
+                                    _write_bytes_to_path,
+                                    frame_path,
+                                    extracted_mem.jpeg_bytes,
+                                )
+                            except BaseException:
+                                frame_path.unlink(missing_ok=True)
+                                pending.bytes_written = max(
+                                    0, pending.bytes_written - frame_size
+                                )
+                                raise
+                            extracted_total_bytes += frame_size
+                            width = extracted_mem.width
+                            height = extracted_mem.height
+                            actual_pts_ms = extracted_mem.actual_pts_ms
+                        else:
+                            try:
+                                extracted = await extract_frame_to_tmp(
+                                    video_path=raw_path,
+                                    stream_index=probe.stream_index,
+                                    target_t_ms=target_t_ms,
+                                    stream_start_ms=probe.stream_start_ms,
+                                    tmp_jpg_path=frame_path,
+                                    seek_offset_ms=seek_offset_ms,
+                                    semaphore=self._ffmpeg_sem,
+                                )
+                            except OSError as exc:
+                                if exc.errno == errno.ENOSPC:
+                                    raise
+                                raise PlaygroundValidationError(
+                                    "视频抽帧失败，请确认视频编码完好后重新选择文件"
+                                ) from exc
+                            except FrameExtractionError as exc:
+                                raise PlaygroundValidationError(
+                                    "视频抽帧失败，请确认视频编码完好后重新选择文件"
+                                ) from exc
+
+                            frame_size = frame_path.stat().st_size
+                            await self._ensure_storage_available(frame_size)
+                            extracted_total_bytes += frame_size
+                            pending.bytes_written = total_written + extracted_total_bytes
+                            width = extracted.width
+                            height = extracted.height
+                            actual_pts_ms = extracted.actual_pts_ms
+
                         registered_frames[file_name] = FrameMeta(
                             file_name=file_name,
                             frame_index=idx,
-                            width=extracted.width,
-                            height=extracted.height,
+                            width=width,
+                            height=height,
                             target_t_ms=target_t_ms,
-                            actual_pts_ms=extracted.actual_pts_ms,
+                            actual_pts_ms=actual_pts_ms,
                             size_bytes=frame_size,
                         )
                 finally:
                     raw_path.unlink(missing_ok=True)
-                    pending.bytes_written = extracted_total_bytes
+                    if not raw_path.exists():
+                        pending.bytes_written = extracted_total_bytes
 
                 if not registered_frames:
                     raise PlaygroundValidationError("未能从上传视频中抽取任何有效帧")
@@ -935,12 +1283,35 @@ class PlaygroundService:
             committed = True
             return self._serialize_session(session)
         finally:
-            self._pending_uploads.pop(session_id, None)
             if not committed:
-                if session_dir.is_symlink():
-                    session_dir.unlink(missing_ok=True)
-                elif session_dir.exists():
-                    await asyncio.to_thread(shutil.rmtree, session_dir, True)
+                try:
+                    if session_dir.is_symlink() or session_dir.exists():
+                        await run_in_thread_drain_on_cancel(
+                            _remove_session_dir_strict, session_dir
+                        )
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "Failed to remove uncommitted playground directory %s: %s",
+                        session_dir,
+                        cleanup_exc,
+                    )
+                    residual_bytes = await run_in_thread_drain_on_cancel(
+                        _dir_actual_bytes, session_dir, pending.bytes_written
+                    )
+                    self._residual_failed_dirs[session_id] = (session_dir, residual_bytes)
+                except asyncio.CancelledError:
+                    if session_dir.is_symlink() or session_dir.exists():
+                        residual_bytes = _dir_actual_bytes(session_dir, pending.bytes_written)
+                        self._residual_failed_dirs[session_id] = (session_dir, residual_bytes)
+                    self._pending_uploads.pop(session_id, None)
+                    raise
+                else:
+                    if session_dir.is_symlink() or session_dir.exists():
+                        residual_bytes = await run_in_thread_drain_on_cancel(
+                            _dir_actual_bytes, session_dir, pending.bytes_written
+                        )
+                        self._residual_failed_dirs[session_id] = (session_dir, residual_bytes)
+            self._pending_uploads.pop(session_id, None)
 
     def _resolve_targets_for_simulation(
         self,
@@ -956,11 +1327,12 @@ class PlaygroundService:
             if not name or name in seen_names:
                 continue
             seen_names.add(name)
+            raw_group = str(row.get("group_name") or "").strip()
             resolved.append(
                 {
                     "target_id": str(row["target_id"]),
                     "name": name,
-                    "group_name": str(row.get("group_name") or ""),
+                    "group_name": raw_group or DEFAULT_GROUP_NAME,
                     "description": str(row.get("description") or ""),
                 }
             )
@@ -970,9 +1342,11 @@ class PlaygroundService:
             if isinstance(item, str):
                 name = item.strip()
                 desc = ""
+                custom_group = "自定义"
             elif isinstance(item, Mapping):
                 name = str(item.get("name") or "").strip()
                 desc = str(item.get("description") or "").strip()
+                custom_group = str(item.get("group_name") or "").strip() or "自定义"
             else:
                 raise PlaygroundValidationError("targets 条目必须为字符串或对象")
             if not name or name in seen_names:
@@ -983,7 +1357,7 @@ class PlaygroundService:
                 {
                     "target_id": f"custom_{custom_idx}",
                     "name": name,
-                    "group_name": "自定义",
+                    "group_name": custom_group,
                     "description": desc,
                 }
             )
@@ -1029,31 +1403,31 @@ class PlaygroundService:
                 "raw_text": "",
             }
 
-        try:
-            frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
-            image_url, _ = await asyncio.to_thread(
-                prepare_tile_image_url,
-                frame_file,
-                tile,
-                max_image_edge=max_image_edge,
-            )
-        except (
-            OSError,
-            SyntaxError,
-            ValueError,
-            Image.DecompressionBombError,
-            PlaygroundError,
-        ) as exc:
-            if _is_disk_full_error(exc):
-                raise
-            return _free_prompt_error("FRAME_READ_ERROR", f"读取或解码测试图像失败: {exc}")
-        except Exception as exc:
-            if _is_disk_full_error(exc):
-                raise
-            return _free_prompt_error("INTERNAL_ERROR", f"准备测试图像失败: {exc}")
+        async with self.limiter.acquire(endpoint_id, max_concurrency, TrafficClass.PLAYGROUND):
+            try:
+                frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
+                image_url, _ = await run_in_thread_drain_on_cancel(
+                    prepare_tile_image_url,
+                    frame_file,
+                    tile,
+                    max_image_edge=max_image_edge,
+                )
+            except (
+                OSError,
+                SyntaxError,
+                ValueError,
+                Image.DecompressionBombError,
+                PlaygroundError,
+            ) as exc:
+                if _is_disk_full_error(exc):
+                    raise
+                return _free_prompt_error("FRAME_READ_ERROR", f"读取或解码测试图像失败: {exc}")
+            except Exception as exc:
+                if _is_disk_full_error(exc):
+                    raise
+                return _free_prompt_error("INTERNAL_ERROR", f"准备测试图像失败: {exc}")
 
-        try:
-            async with self.limiter.acquire(endpoint_id, max_concurrency, TrafficClass.PLAYGROUND):
+            try:
                 call_result = await self.openai_client.call_vision(
                     base_url=str(endpoint["base_url"]),
                     model=str(endpoint["model"]),
@@ -1063,10 +1437,10 @@ class PlaygroundService:
                     api_key=api_key,
                     system_prompt=system_prompt,
                 )
-        except Exception as exc:
-            if _is_disk_full_error(exc):
-                raise
-            return _free_prompt_error("REQUEST_ERROR", f"模型推理调用异常: {exc}")
+            except Exception as exc:
+                if _is_disk_full_error(exc):
+                    raise
+                return _free_prompt_error("REQUEST_ERROR", f"模型推理调用异常: {exc}")
 
         raw_text = (
             call_result.content
@@ -1111,11 +1485,23 @@ class PlaygroundService:
         timeout_sec = float(endpoint.get("timeout_sec", 60))
 
         tiles = build_tile_regions(frame.width, frame.height, tile_mode, tile_overlap)
-        target_batches = [
-            targets[start : start + batch_size]
-            for start in range(0, len(targets), batch_size)
+        target_by_id = {str(t["target_id"]): t for t in targets}
+        batch_plan = build_batch_plan(targets, batch_size)
+        target_batches: list[tuple[int, list[dict[str, Any]]]] = [
+            (
+                int(entry["batch_index"]),
+                [target_by_id[str(tid)] for tid in entry["target_ids"]],
+            )
+            for entry in batch_plan
         ]
         target_name_by_id = {str(t["target_id"]): str(t["name"]) for t in targets}
+
+        view_cache = _ViewImageCache()
+        for tile in tiles:
+            view_cache.register(
+                (frame.file_name, tile.crop_box, max_image_edge),
+                len(target_batches),
+            )
 
         frame_start = time.monotonic()
 
@@ -1123,6 +1509,7 @@ class PlaygroundService:
             tile: TileRegion, batch_index: int, batch_targets: list[dict[str, Any]]
         ) -> dict[str, Any]:
             target_names = [str(t["name"]) for t in batch_targets]
+            view_key = (frame.file_name, tile.crop_box, max_image_edge)
             batch_start = time.monotonic()
 
             def _batch_error(
@@ -1162,159 +1549,190 @@ class PlaygroundService:
                     ],
                 }
 
+            released = False
             try:
-                frame_file = self._resolve_safe_frame_file(session_dir, frame.file_name)
-                image_url, sent_size = await asyncio.to_thread(
-                    prepare_tile_image_url,
-                    frame_file,
-                    tile,
-                    max_image_edge=max_image_edge,
-                )
-            except (
-                OSError,
-                SyntaxError,
-                ValueError,
-                Image.DecompressionBombError,
-                PlaygroundError,
-            ) as exc:
-                if _is_disk_full_error(exc):
-                    raise
-                return _batch_error(
-                    err_code="FRAME_READ_ERROR",
-                    err_msg=f"读取或解码测试图像失败: {exc}",
-                )
-            except Exception as exc:
-                if _is_disk_full_error(exc):
-                    raise
-                return _batch_error(
-                    err_code="INTERNAL_ERROR",
-                    err_msg=f"准备测试切片图像失败: {exc}",
-                )
-
-            try:
-                prompt = build_batch_prompt(
-                    batch_targets,
-                    mode=ep_mode,
-                    parser_profile=parser_profile,
-                    coord_space=guardrail_config.coord_space,
-                )
+                try:
+                    prompt = build_batch_prompt(
+                        batch_targets,
+                        mode=ep_mode,
+                        parser_profile=parser_profile,
+                        coord_space=guardrail_config.coord_space,
+                    )
+                except Exception as exc:
+                    if _is_disk_full_error(exc):
+                        raise
+                    return _batch_error(
+                        err_code="REQUEST_ERROR",
+                        err_msg=f"构造提示词失败: {exc}",
+                    )
 
                 async with self.limiter.acquire(
                     endpoint_id, max_concurrency, TrafficClass.PLAYGROUND
                 ):
-                    call_result = await self.openai_client.call_vision(
-                        base_url=str(endpoint["base_url"]),
-                        model=str(endpoint["model"]),
-                        image_url=image_url,
-                        prompt=prompt,
-                        timeout_sec=timeout_sec,
-                        api_key=api_key,
-                    )
-            except Exception as exc:
-                if _is_disk_full_error(exc):
-                    raise
-                return _batch_error(
-                    err_code="REQUEST_ERROR",
-                    err_msg=f"模型推理调用异常: {exc}",
-                )
+                    try:
+                        async def _load_view() -> tuple[str, tuple[int, int]]:
+                            frame_file = self._resolve_safe_frame_file(
+                                session_dir, frame.file_name
+                            )
+                            return await run_in_thread_drain_on_cancel(
+                                prepare_tile_image_url,
+                                frame_file,
+                                tile,
+                                max_image_edge=max_image_edge,
+                            )
 
-            raw_text = (
-                call_result.content
-                if call_result.ok and call_result.content is not None
-                else (call_result.raw_response_excerpt or "")
-            )
-            raw_text = _scrub_secret(raw_text, api_key) or ""
-
-            if not call_result.ok:
-                err_code = call_result.error_code or "REQUEST_ERROR"
-                err_msg = _scrub_secret(call_result.error_message, api_key) or "请求失败"
-                return _batch_error(
-                    err_code=err_code,
-                    err_msg=err_msg,
-                    finish_reason=call_result.finish_reason,
-                    latency_ms=call_result.latency_ms,
-                    prompt_tokens=call_result.prompt_tokens,
-                    completion_tokens=call_result.completion_tokens,
-                    raw_text=raw_text,
-                )
-
-            try:
-                parser = get_parser(parser_profile, mode=ep_mode)
-                parsed = parser.parse(call_result.content or "", target_names)
-            except ParserError as exc:
-                return _batch_error(
-                    err_code="PARSE_ERROR",
-                    err_msg=str(exc) or "响应解析失败",
-                    finish_reason=call_result.finish_reason,
-                    latency_ms=call_result.latency_ms,
-                    prompt_tokens=call_result.prompt_tokens,
-                    completion_tokens=call_result.completion_tokens,
-                    raw_text=raw_text,
-                )
-            except Exception as exc:
-                return _batch_error(
-                    err_code="INTERNAL_ERROR",
-                    err_msg=f"响应解析异常: {exc}",
-                    finish_reason=call_result.finish_reason,
-                    latency_ms=call_result.latency_ms,
-                    prompt_tokens=call_result.prompt_tokens,
-                    completion_tokens=call_result.completion_tokens,
-                    raw_text=raw_text,
-                )
-
-            try:
-                if parsed.mode == "CLASSIFICATION":
-                    name_to_id = {str(t["name"]): str(t["target_id"]) for t in batch_targets}
-                    judgments = [
-                        ViewJudgment(
-                            target_id=name_to_id[name],
-                            status="POSITIVE" if present else "NEGATIVE",
-                            reason=None,
+                        image_url, sent_size = await view_cache.get_or_prepare(
+                            view_key, _load_view
                         )
-                        for name, present in (parsed.classifications or {}).items()
-                    ]
-                    evaluated_dets = []
-                else:
-                    evaluated_dets, judgments = evaluate_detection_batch(
-                        parsed.detections,
-                        batch_targets=batch_targets,
-                        tile=tile,
-                        sent_size=sent_size,
-                        frame_size=(frame.width, frame.height),
-                        config=guardrail_config,
-                    )
-            except Exception as exc:
-                return _batch_error(
-                    err_code="INTERNAL_ERROR",
-                    err_msg=f"护栏评估异常: {exc}",
-                    finish_reason=call_result.finish_reason,
-                    latency_ms=call_result.latency_ms,
-                    prompt_tokens=call_result.prompt_tokens,
-                    completion_tokens=call_result.completion_tokens,
-                    raw_text=raw_text,
-                )
+                    except (
+                        OSError,
+                        SyntaxError,
+                        ValueError,
+                        Image.DecompressionBombError,
+                        PlaygroundError,
+                    ) as exc:
+                        if _is_disk_full_error(exc):
+                            raise
+                        return _batch_error(
+                            err_code="FRAME_READ_ERROR",
+                            err_msg=f"读取或解码测试图像失败: {exc}",
+                        )
+                    except Exception as exc:
+                        if _is_disk_full_error(exc):
+                            raise
+                        return _batch_error(
+                            err_code="INTERNAL_ERROR",
+                            err_msg=f"准备测试切片图像失败: {exc}",
+                        )
 
-            return {
-                "tile_index": tile.tile_index,
-                "batch_index": batch_index,
-                "ok": True,
-                "finish_reason": call_result.finish_reason,
-                "error_code": None,
-                "error_message": None,
-                "latency_ms": call_result.latency_ms,
-                "prompt_tokens": call_result.prompt_tokens,
-                "completion_tokens": call_result.completion_tokens,
-                "raw_text": raw_text,
-                "evaluated_detections": evaluated_dets,
-                "judgments": judgments,
-            }
+                    try:
+                        call_result = await self.openai_client.call_vision(
+                            base_url=str(endpoint["base_url"]),
+                            model=str(endpoint["model"]),
+                            image_url=image_url,
+                            prompt=prompt,
+                            timeout_sec=timeout_sec,
+                            api_key=api_key,
+                        )
+                    except Exception as exc:
+                        if _is_disk_full_error(exc):
+                            raise
+                        return _batch_error(
+                            err_code="REQUEST_ERROR",
+                            err_msg=f"模型推理调用异常: {exc}",
+                        )
+                    finally:
+                        image_url = ""
+
+                view_cache.release(view_key)
+                released = True
+
+                raw_text = (
+                    call_result.content
+                    if call_result.ok and call_result.content is not None
+                    else (call_result.raw_response_excerpt or "")
+                )
+                raw_text = _scrub_secret(raw_text, api_key) or ""
+
+                if not call_result.ok:
+                    err_code = call_result.error_code or "REQUEST_ERROR"
+                    err_msg = _scrub_secret(call_result.error_message, api_key) or "请求失败"
+                    return _batch_error(
+                        err_code=err_code,
+                        err_msg=err_msg,
+                        finish_reason=call_result.finish_reason,
+                        latency_ms=call_result.latency_ms,
+                        prompt_tokens=call_result.prompt_tokens,
+                        completion_tokens=call_result.completion_tokens,
+                        raw_text=raw_text,
+                    )
+
+                try:
+                    parser = get_parser(parser_profile, mode=ep_mode)
+                    parsed = parser.parse(call_result.content or "", target_names)
+                except ParserError as exc:
+                    return _batch_error(
+                        err_code="PARSE_ERROR",
+                        err_msg=str(exc) or "响应解析失败",
+                        finish_reason=call_result.finish_reason,
+                        latency_ms=call_result.latency_ms,
+                        prompt_tokens=call_result.prompt_tokens,
+                        completion_tokens=call_result.completion_tokens,
+                        raw_text=raw_text,
+                    )
+                except Exception as exc:
+                    return _batch_error(
+                        err_code="INTERNAL_ERROR",
+                        err_msg=f"响应解析异常: {exc}",
+                        finish_reason=call_result.finish_reason,
+                        latency_ms=call_result.latency_ms,
+                        prompt_tokens=call_result.prompt_tokens,
+                        completion_tokens=call_result.completion_tokens,
+                        raw_text=raw_text,
+                    )
+
+                try:
+                    if parsed.mode == "CLASSIFICATION":
+                        name_to_id = {
+                            str(t["name"]): str(t["target_id"]) for t in batch_targets
+                        }
+                        judgments = [
+                            ViewJudgment(
+                                target_id=name_to_id[name],
+                                status="POSITIVE" if present else "NEGATIVE",
+                                reason=None,
+                            )
+                            for name, present in (parsed.classifications or {}).items()
+                        ]
+                        evaluated_dets = []
+                    else:
+                        evaluated_dets, judgments = evaluate_detection_batch(
+                            parsed.detections,
+                            batch_targets=batch_targets,
+                            tile=tile,
+                            sent_size=sent_size,
+                            frame_size=(frame.width, frame.height),
+                            config=guardrail_config,
+                            answered_targets=parsed.answered_targets,
+                        )
+                except Exception as exc:
+                    return _batch_error(
+                        err_code="INTERNAL_ERROR",
+                        err_msg=f"护栏评估异常: {exc}",
+                        finish_reason=call_result.finish_reason,
+                        latency_ms=call_result.latency_ms,
+                        prompt_tokens=call_result.prompt_tokens,
+                        completion_tokens=call_result.completion_tokens,
+                        raw_text=raw_text,
+                    )
+
+                return {
+                    "tile_index": tile.tile_index,
+                    "batch_index": batch_index,
+                    "ok": True,
+                    "finish_reason": call_result.finish_reason,
+                    "error_code": None,
+                    "error_message": None,
+                    "latency_ms": call_result.latency_ms,
+                    "prompt_tokens": call_result.prompt_tokens,
+                    "completion_tokens": call_result.completion_tokens,
+                    "raw_text": raw_text,
+                    "evaluated_detections": evaluated_dets,
+                    "judgments": judgments,
+                }
+            finally:
+                if not released:
+                    view_cache.release(view_key)
 
         batch_jobs = [
             _execute_tile_batch(tile, batch_idx, batch_targets)
             for tile in tiles
-            for batch_idx, batch_targets in enumerate(target_batches)
+            for batch_idx, batch_targets in target_batches
         ]
-        batch_outcomes = await _gather_structured(batch_jobs)
+        try:
+            batch_outcomes = await _gather_structured(batch_jobs)
+        finally:
+            await view_cache.aclose()
         batch_outcomes.sort(key=lambda item: (item["tile_index"], item["batch_index"]))
 
         all_detections: list[dict[str, Any]] = []
@@ -1611,6 +2029,12 @@ class PlaygroundService:
 
             resolved_targets: list[dict[str, Any]] = []
             if mode == "TARGET_SIMULATION":
+                if coord_space == "pixels" and any(
+                    str(ep.get("parser_profile", "")) == "wevisone_token" for ep in endpoints
+                ):
+                    raise PlaygroundValidationError(
+                        "wevisone_token 仅支持归一化坐标 (normalized)，不支持 pixels 坐标空间"
+                    )
                 if len(db_targets) != len(dedup_target_ids):
                     found_tids = {str(t["target_id"]) for t in db_targets}
                     missing_tids = [tid for tid in dedup_target_ids if tid not in found_tids]

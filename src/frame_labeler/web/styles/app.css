@@ -704,7 +704,8 @@ select:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 summary:focus-visible,
-[tabindex="0"]:focus-visible {
+[tabindex="0"]:focus-visible,
+[tabindex="-1"]:focus-visible {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-ring);
@@ -1294,6 +1295,7 @@ dialog p {
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
   overflow: hidden;
+  min-width: 0;
 }
 
 .fl-disclosure > summary {
@@ -1335,7 +1337,12 @@ dialog p {
   border-top: 1px solid var(--line);
   background: var(--paper);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+}
+
+.fl-disclosure-body > * {
+  min-width: 0;
 }
 
 /* --- Mainstream Bottom-Ruled Enterprise Tab Bar (AntD / Arco Pro) --- */
@@ -1344,6 +1351,7 @@ dialog p {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  padding-top: 2px;
   margin-bottom: 16px;
   border-bottom: 1px solid var(--line);
 }
@@ -1382,6 +1390,14 @@ dialog p {
   padding-top: 12px;
   margin-top: 12px;
   border-top: 1px solid var(--line-light);
+}
+
+.fl-ws-header-compact {
+  padding: 8px 14px;
+}
+
+.fl-ws-header-compact .workspace-toolbar {
+  gap: 8px 12px;
 }
 
 .fl-endpoint-monitor-grid {

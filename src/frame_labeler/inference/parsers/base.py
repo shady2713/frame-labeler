@@ -39,6 +39,7 @@ class ParsedBatchResult:
     detections: tuple[RawDetection, ...] = ()
     classifications: dict[str, bool] | None = None
     parser_version: str | None = None
+    answered_targets: frozenset[str] | None = None
 
 
 class ResponseParser(Protocol):

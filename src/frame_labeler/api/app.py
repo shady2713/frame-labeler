@@ -23,10 +23,15 @@ from frame_labeler.api.routes.exports import router as exports_router
 from frame_labeler.api.routes.playground import router as playground_router
 from frame_labeler.api.routes.review import router as review_router
 from frame_labeler.api.routes.settings import router as settings_router
-from frame_labeler.api.routes.system import is_disk_full, mark_enospc, router
+from frame_labeler.api.routes.system import (
+    hydrate_pending_frame_cleanups,
+    is_disk_full,
+    mark_enospc,
+    router,
+)
 from frame_labeler.api.routes.targets import router as targets_router
 from frame_labeler.api.routes.tasks import router as tasks_router
-from frame_labeler.config import Config
+from frame_labeler.config import Config, validate_data_dir
 from frame_labeler.db.connection import Database
 from frame_labeler.db.migrations import migrate
 from frame_labeler.inference.limiter import EndpointLimiterPool
@@ -81,42 +86,34 @@ class DataDirLock:
             os.environ.pop(LOCK_FD_ENV_VAR, None)
             return None
 
+        os.environ.pop(LOCK_FD_ENV_VAR, None)
+        try:
+            os.set_inheritable(inherited_fd, False)
+        except OSError:
+            pass
+
         try:
             path_stat = os.lstat(lock_path)
         except OSError:
-            os.environ.pop(LOCK_FD_ENV_VAR, None)
             return None
         if stat.S_ISLNK(path_stat.st_mode):
-            os.environ.pop(LOCK_FD_ENV_VAR, None)
             raise DataDirLockError(f"数据目录锁文件不能为符号链接: {lock_path}")
         if not stat.S_ISREG(path_stat.st_mode):
-            os.environ.pop(LOCK_FD_ENV_VAR, None)
             return None
 
         try:
             fd_stat = os.fstat(inherited_fd)
         except OSError:
-            os.environ.pop(LOCK_FD_ENV_VAR, None)
             return None
 
         if not stat.S_ISREG(fd_stat.st_mode) or (
             (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
         ):
-            os.environ.pop(LOCK_FD_ENV_VAR, None)
-            try:
-                os.set_inheritable(inherited_fd, False)
-            except OSError:
-                pass
             return None
 
-        os.environ.pop(LOCK_FD_ENV_VAR, None)
         try:
             fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            try:
-                os.set_inheritable(inherited_fd, False)
-            except OSError:
-                pass
             if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
                 raise DataDirLockError(
                     f"数据目录 {lock_path.parent} 已有运行中的 frame-labeler 服务实例"
@@ -124,15 +121,23 @@ class DataDirLock:
                 ) from exc
             raise
 
-        os.set_inheritable(inherited_fd, False)
         try:
-            os.fchmod(inherited_fd, 0o600)
-        except OSError:
-            pass
+            os.set_inheritable(inherited_fd, False)
+            try:
+                os.fchmod(inherited_fd, 0o600)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                fcntl.flock(inherited_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            raise
         return cls(lock_path, inherited_fd)
 
     @classmethod
     def acquire(cls, data_dir: Path) -> "DataDirLock":
+        validate_data_dir(data_dir)
         resolved_dir = Path(data_dir).expanduser().resolve()
         lock_path = resolved_dir / LOCK_FILE_NAME
 
@@ -234,7 +239,10 @@ def create_app(
         attached_filter_targets: list[logging.Filterer] = []
         try:
             config.prepare_directories()
-            db_existed_before_startup = config.database_path.exists()
+            try:
+                db_existed_before_startup = config.database_path.stat().st_size > 0
+            except OSError:
+                db_existed_before_startup = False
             database = Database(config.database_path)
             migrate(database)
             recover_startup(
@@ -242,6 +250,7 @@ def create_app(
                 database,
                 db_existed_before_startup=db_existed_before_startup,
             )
+            hydrate_pending_frame_cleanups(app.state, database)
 
             existing_store = getattr(app.state, "secret_store", None)
             secret_store = (

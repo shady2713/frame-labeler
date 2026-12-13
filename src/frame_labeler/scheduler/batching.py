@@ -106,10 +106,31 @@ def estimate_task_requests(
     }
 
 
+def validate_coord_space_compatibility(
+    endpoints: Sequence[Mapping[str, Any]],
+    coord_space: str,
+) -> None:
+    """Reject incompatible parser_profile + coord_space combinations."""
+    if coord_space not in ("normalized", "pixels"):
+        raise EndpointConfigError(f"不支持的坐标空间: {coord_space}")
+    if coord_space == "pixels":
+        incompatible = [
+            str(ep.get("name") or ep.get("endpoint_id") or "unknown")
+            for ep in endpoints
+            if str(ep.get("parser_profile", "")) == "wevisone_token"
+        ]
+        if incompatible:
+            raise EndpointConfigError(
+                "wevisone_token 解析器仅支持 normalized（0-1000 归一化）坐标空间，"
+                f"不支持 pixels 模式: {incompatible}"
+            )
+
+
 def validate_task_endpoints(
     endpoints: Sequence[Mapping[str, Any]],
     *,
     allow_mixed_endpoints: bool = False,
+    coord_space: str | None = None,
 ) -> tuple[str, list[str]]:
     """Enforce no DETECTION+CLASSIFICATION mixing and default same-spec compatibility."""
     if not endpoints:
@@ -134,6 +155,9 @@ def validate_task_endpoints(
             get_parser(str(ep["parser_profile"]), mode=str(ep["mode"]))
         except ParserError as exc:
             raise EndpointConfigError(f"节点 {ep.get('name')} 解析器配置无效: {exc}") from exc
+
+    if coord_space is not None:
+        validate_coord_space_compatibility(endpoints, coord_space)
 
     specs = {
         (str(ep["model"]), str(ep["parser_profile"]), int(ep.get("max_image_edge", 0)))
@@ -168,6 +192,7 @@ def build_task_snapshot(
     coord_space: str = "normalized",
 ) -> dict[str, Any]:
     """Construct the frozen v2 task snapshot stored in tasks.snapshot_json."""
+    validate_coord_space_compatibility(endpoints, coord_space)
     frozen_targets = [
         {
             "target_id": str(t["target_id"]),

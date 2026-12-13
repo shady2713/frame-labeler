@@ -11,7 +11,7 @@ from typing import Any
 import uvicorn
 
 from frame_labeler.api.app import DataDirLock, DataDirLockError, create_app
-from frame_labeler.config import Config
+from frame_labeler.config import Config, validate_data_dir
 
 LOG_MAX_BYTES = 10 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
@@ -34,6 +34,7 @@ def configure_server_logging(
     config: Config,
 ) -> tuple[logging.handlers.RotatingFileHandler, Callable[[], None]]:
     """Attach a size-rotating server.log handler across frame_labeler and uvicorn loggers."""
+    validate_data_dir(config.data_dir)
     logs_dir = config.data_dir / "logs"
     if logs_dir.is_symlink():
         raise ValueError(f"Application log directory cannot be a symbolic link: {logs_dir}")
@@ -110,8 +111,9 @@ def configure_server_logging(
 def main() -> int:
     config = Config.from_env()
     try:
+        validate_data_dir(config.data_dir)
         data_dir_lock = DataDirLock.acquire(config.data_dir)
-    except DataDirLockError as exc:
+    except (DataDirLockError, ValueError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 1
 

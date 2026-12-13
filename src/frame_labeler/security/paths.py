@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import stat
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -61,7 +63,15 @@ def validate_path_in_roots(path: str | Path, allowed_roots: Sequence[str | Path]
 def validate_video_file(path: str | Path, allowed_roots: Sequence[str | Path]) -> Path:
     """Validate that a video file resolves inside allowed roots and has a supported extension."""
     real_path = validate_path_in_roots(path, allowed_roots)
-    if not real_path.is_file():
+    try:
+        st = os.stat(real_path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise FileNotFoundError(f"视频文件不存在: {path}") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            raise FileNotFoundError(f"视频文件不存在: {path}") from exc
+        raise
+    if not stat.S_ISREG(st.st_mode):
         raise FileNotFoundError(f"视频文件不存在: {path}")
     if not is_supported_video(real_path):
         raise ValueError(f"不支持的视频格式: {real_path.name}")
@@ -108,10 +118,14 @@ def collect_video_paths(
             candidate_real = os.path.realpath(entry.path)
             if not _within_any(candidate_real):
                 continue
+            try:
+                cand_st = os.stat(candidate_real)
+            except OSError:
+                continue
             candidate_path = Path(candidate_real)
-            if candidate_path.is_dir():
+            if stat.S_ISDIR(cand_st.st_mode):
                 _scan_dir(candidate_path, visited_dirs)
-            elif candidate_path.is_file() and is_supported_video(candidate_path):
+            elif stat.S_ISREG(cand_st.st_mode) and is_supported_video(candidate_path):
                 if candidate_real not in seen_files:
                     seen_files.add(candidate_real)
                     collected.append(candidate_path)

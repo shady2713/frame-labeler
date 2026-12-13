@@ -1,6 +1,9 @@
 import { apiFetch as defaultApiFetch } from "../api.js";
 import {
+  formatFrameHitSummary,
+  formatInferenceStatusLabel,
   formatPtsMs,
+  formatTargetPrimaryLabel,
   renderBboxViewer,
 } from "../components/bbox_viewer.js";
 import { showToast as defaultShowToast } from "../components/toast.js";
@@ -499,17 +502,11 @@ const TERMINAL_BATCH_STATUSES = new Set(["SUCCEEDED", "FAILED"]);
 const REVIEW_NOT_READY_MESSAGE =
   "该帧仍有未完成批次，待全部计划批次进入终态后可确认复核";
 
-const INFERENCE_STATUS_LABELS = {
-  COMPLETE: ["推理完成", "ok"],
-  PARTIAL_FAILED: ["部分失败", "warn"],
-  RUNNING: ["推理中", "info"],
-  PENDING: ["待推理", "default"],
-};
-
-const TARGET_STATUS_PRIMARY = {
-  PRESENT: "命中",
-  ABSENT: "未命中",
-  UNJUDGED: "未判定",
+const INFERENCE_STATUS_TONES = {
+  COMPLETE: "ok",
+  PARTIAL_FAILED: "warn",
+  RUNNING: "info",
+  PENDING: "default",
 };
 
 const TARGET_STATUS_RAW = {
@@ -518,12 +515,51 @@ const TARGET_STATUS_RAW = {
   UNJUDGED: "空",
 };
 
-function formatTargetPrimary(status) {
-  return TARGET_STATUS_PRIMARY[status] || "未判定";
-}
-
 function formatTargetRaw(status) {
   return TARGET_STATUS_RAW[status] || "空";
+}
+
+function isNodeInside(ancestor, node) {
+  if (!ancestor || !node) {
+    return false;
+  }
+  if (ancestor === node) {
+    return true;
+  }
+  if (typeof ancestor.contains === "function") {
+    try {
+      return ancestor.contains(node);
+    } catch {
+      // fall back to parentNode walk
+    }
+  }
+  let cur = node;
+  while (cur) {
+    if (cur === ancestor) {
+      return true;
+    }
+    cur = cur.parentNode || null;
+  }
+  return false;
+}
+
+function computeMonitorSyncKey(monitor) {
+  if (!monitor || typeof monitor !== "object") {
+    return "";
+  }
+  const f = monitor.funnel || {};
+  return [
+    monitor.task_id ?? "",
+    monitor.status ?? "",
+    monitor.run_epoch ?? "",
+    monitor.plan_version ?? "",
+    f.frames_retained ?? "",
+    f.frames_complete ?? "",
+    f.batches_succeeded ?? "",
+    f.batches_failed ?? "",
+    f.batches_running ?? "",
+    f.batches_pending ?? "",
+  ].join(":");
 }
 
 function isDetailReviewReady(detail) {
@@ -612,12 +648,18 @@ export function mount(container, ctx = {}) {
   let pageSize = 50;
   let totalFrames = 0;
   let totalPages = 0;
+  let nextCursor = null;
+  let prevCursor = null;
+  let hasNext = false;
+  let hasPrev = false;
   let framesList = [];
   let filterOptions = { targets: [], videos: [], endpoints: [] };
 
   let currentFrameId = null;
   let lastGridAnchorFrameId = null;
   let currentDetail = null;
+  let detailLoadError = null;
+  let refreshFailedNotice = null;
   let highlightTargetId = null;
   let hoverHighlightTargetId = null;
   let detailZoom = 1;
@@ -625,14 +667,16 @@ export function mount(container, ctx = {}) {
   let conflictNoticeText = "";
   let conflictNoticeFrameId = null;
   let isMutating = false;
+  let isLoadingList = false;
   let mutationSeq = 0;
   let loadSeq = 0;
   let detailSeq = 0;
+  let lastMonitorSyncKey = "";
 
   const selectedIds = new Set();
-  const undoStack = []; // Array<{ action: "delete" | "restore", frameIds: number[] }>
+  const undoStack = []; // Array<{ action: "delete" | "restore", frameIds: number[], frameTokens: Record<string, string> | null }>
 
-  const filters = {
+  const committedFilters = {
     target_id: "",
     video_id: "",
     endpoint_id: "",
@@ -641,6 +685,7 @@ export function mount(container, ctx = {}) {
     needs_re_review: false,
     review_ready_only: false,
   };
+  const filters = { ...committedFilters };
 
   container.replaceChildren();
   const root = document.createElement("div");
@@ -1146,6 +1191,54 @@ export function mount(container, ctx = {}) {
     });
   }
 
+  function syncFilterControlsFromState(src = committedFilters) {
+    filters.target_id = src.target_id;
+    filters.video_id = src.video_id;
+    filters.endpoint_id = src.endpoint_id;
+    filters.coverage = src.coverage;
+    filters.hit_status = src.hit_status;
+    filters.needs_re_review = Boolean(src.needs_re_review);
+    filters.review_ready_only = Boolean(src.review_ready_only);
+    targetSelect.value = filters.target_id;
+    videoSelect.value = filters.video_id;
+    endpointSelect.value = filters.endpoint_id;
+    coverageSelect.value = filters.coverage;
+    hitSelect.value = filters.hit_status;
+    reReviewCheck.checked = filters.needs_re_review;
+    readyCheck.checked = filters.review_ready_only;
+  }
+
+  function commitFilterState(src) {
+    committedFilters.target_id = src.target_id;
+    committedFilters.video_id = src.video_id;
+    committedFilters.endpoint_id = src.endpoint_id;
+    committedFilters.coverage = src.coverage;
+    committedFilters.hit_status = src.hit_status;
+    committedFilters.needs_re_review = Boolean(src.needs_re_review);
+    committedFilters.review_ready_only = Boolean(src.review_ready_only);
+    syncFilterControlsFromState(committedFilters);
+  }
+
+  function captureDetailFocus() {
+    const activeEl = document.activeElement;
+    if (!activeEl || !isNodeInside(detailPane, activeEl)) {
+      return null;
+    }
+    const targetToggleId = activeEl.dataset?.targetToggleId
+      ? String(activeEl.dataset.targetToggleId)
+      : null;
+    let navControl = null;
+    if (activeEl === prevFrameBtn) navControl = "prev";
+    else if (activeEl === nextFrameBtn) navControl = "next";
+    else if (activeEl === backToGridBtn) navControl = "back";
+    else if (activeEl === markReviewedBtn) navControl = "markReviewed";
+    else if (activeEl === toggleDeleteBtn) navControl = "toggleDelete";
+    else if (activeEl === detailUndoBtn) navControl = "detailUndo";
+    else if (activeEl === clearHighlightBtn) navControl = "clearHighlight";
+    else if (activeEl === showFilteredCheckbox) navControl = "showFiltered";
+    return { targetToggleId, navControl };
+  }
+
   function countSecondaryFilters() {
     let count = 0;
     if (filters.endpoint_id) count += 1;
@@ -1161,15 +1254,17 @@ export function mount(container, ctx = {}) {
       selCount > 0
         ? `已选 ${selCount} 帧（本页共 ${framesList.length} 帧）`
         : "可撤销上次删帧/恢复操作";
-    batchDeleteBtn.disabled = isMutating || !currentTaskId || selCount === 0;
-    batchRestoreBtn.disabled = isMutating || !currentTaskId || selCount === 0;
+    const busy = isMutating || isLoadingList;
+    batchDeleteBtn.disabled = busy || !currentTaskId || selCount === 0;
+    batchRestoreBtn.disabled = busy || !currentTaskId || selCount === 0;
     batchDeleteBtn.textContent = selCount > 0 ? `批量删除 (${selCount})` : "批量删除";
     batchRestoreBtn.textContent = selCount > 0 ? `批量恢复 (${selCount})` : "批量恢复";
 
-    const canUndo = !isMutating && Boolean(currentTaskId) && undoStack.length > 0;
+    const hasUndo = Boolean(currentTaskId) && undoStack.length > 0;
+    const canUndo = !busy && hasUndo;
     undoBtn.disabled = !canUndo;
     detailUndoBtn.disabled = !canUndo;
-    detailUndoBtn.hidden = !canUndo;
+    detailUndoBtn.hidden = !hasUndo;
 
     const showBatchBar =
       viewMode === "grid" && Boolean(currentTaskId) && (selCount > 0 || undoStack.length > 0);
@@ -1183,8 +1278,10 @@ export function mount(container, ctx = {}) {
     gridModeBtn.setAttribute("aria-pressed", String(viewMode === "grid"));
     detailModeBtn.setAttribute("aria-pressed", String(viewMode === "detail"));
 
-    selectPageBtn.disabled = !framesList.length || viewMode !== "grid";
-    clearSelBtn.disabled = selCount === 0 || viewMode !== "grid";
+    selectPageBtn.disabled = busy || !framesList.length || viewMode !== "grid";
+    clearSelBtn.disabled = busy || selCount === 0 || viewMode !== "grid";
+    prevPageBtn.disabled = isLoadingList || !(hasPrev || page > 1);
+    nextPageBtn.disabled = isLoadingList || !(hasNext || (totalPages > 0 && page < totalPages));
   }
 
   function updateViewVisibility() {
@@ -1234,6 +1331,7 @@ export function mount(container, ctx = {}) {
       filters.target_id
     );
     filters.target_id = targetSelect.value;
+    committedFilters.target_id = filters.target_id;
 
     populateSelect(
       videoSelect,
@@ -1245,6 +1343,7 @@ export function mount(container, ctx = {}) {
       filters.video_id
     );
     filters.video_id = videoSelect.value;
+    committedFilters.video_id = filters.video_id;
 
     populateSelect(
       endpointSelect,
@@ -1258,31 +1357,50 @@ export function mount(container, ctx = {}) {
       filters.endpoint_id
     );
     filters.endpoint_id = endpointSelect.value;
+    committedFilters.endpoint_id = filters.endpoint_id;
   }
 
-  function buildFramesQueryUrl(targetPage = page, targetPageSize = pageSize) {
+  function buildFramesQueryUrl(
+    targetPage = page,
+    targetPageSize = pageSize,
+    activeFilters = filters,
+    cursorOpts = null
+  ) {
     const params = new URLSearchParams();
     params.set("page", String(targetPage));
     params.set("page_size", String(targetPageSize));
-    if (filters.target_id) {
-      params.set("target_id", filters.target_id);
+    if (
+      cursorOpts?.afterFrameId !== null &&
+      cursorOpts?.afterFrameId !== undefined &&
+      cursorOpts?.afterFrameId !== ""
+    ) {
+      params.set("after_frame_id", String(cursorOpts.afterFrameId));
+    } else if (
+      cursorOpts?.beforeFrameId !== null &&
+      cursorOpts?.beforeFrameId !== undefined &&
+      cursorOpts?.beforeFrameId !== ""
+    ) {
+      params.set("before_frame_id", String(cursorOpts.beforeFrameId));
     }
-    if (filters.video_id) {
-      params.set("video_id", filters.video_id);
+    if (activeFilters.target_id) {
+      params.set("target_id", activeFilters.target_id);
     }
-    if (filters.endpoint_id) {
-      params.set("endpoint_id", filters.endpoint_id);
+    if (activeFilters.video_id) {
+      params.set("video_id", activeFilters.video_id);
     }
-    if (filters.coverage) {
-      params.set("coverage", filters.coverage);
+    if (activeFilters.endpoint_id) {
+      params.set("endpoint_id", activeFilters.endpoint_id);
     }
-    if (filters.hit_status) {
-      params.set("hit_status", filters.hit_status);
+    if (activeFilters.coverage) {
+      params.set("coverage", activeFilters.coverage);
     }
-    if (filters.needs_re_review) {
+    if (activeFilters.hit_status) {
+      params.set("hit_status", activeFilters.hit_status);
+    }
+    if (activeFilters.needs_re_review) {
       params.set("needs_re_review", "true");
     }
-    if (filters.review_ready_only) {
+    if (activeFilters.review_ready_only) {
       params.set("review_ready_only", "true");
     }
     return `/api/tasks/${encodeURIComponent(currentTaskId)}/frames?${params.toString()}`;
@@ -1323,7 +1441,19 @@ export function mount(container, ctx = {}) {
     return svg;
   }
 
-  function renderGrid() {
+  function renderGrid({ preserveFocus = false } = {}) {
+    let savedGridFocus = null;
+    if (preserveFocus && document.activeElement && isNodeInside(gridContainer, document.activeElement)) {
+      const ae = document.activeElement;
+      if (ae.dataset?.inspectFrame) {
+        savedGridFocus = { kind: "inspect", frameId: String(ae.dataset.inspectFrame) };
+      } else if (ae.tagName === "INPUT" && ae.type === "checkbox") {
+        savedGridFocus = { kind: "checkbox", ariaLabel: ae.getAttribute?.("aria-label") || "" };
+      } else if (ae.tagName === "BUTTON") {
+        savedGridFocus = { kind: "button", ariaLabel: ae.getAttribute?.("aria-label") || "" };
+      }
+    }
+
     gridContainer.replaceChildren();
     summaryText.textContent =
       `共 ${totalFrames} 帧 · 第 ${totalPages > 0 ? page : 0} / ${totalPages} 页`;
@@ -1348,8 +1478,8 @@ export function mount(container, ctx = {}) {
     }
     pagerInfo.textContent =
       `当前第 ${totalPages > 0 ? page : 0} / ${totalPages} 页，共匹配 ${totalFrames} 帧`;
-    prevPageBtn.disabled = page <= 1;
-    nextPageBtn.disabled = totalPages === 0 || page >= totalPages;
+    prevPageBtn.disabled = isLoadingList || !(hasPrev || page > 1);
+    nextPageBtn.disabled = isLoadingList || !(hasNext || (totalPages > 0 && page < totalPages));
 
     for (const frame of framesList) {
       const fid = Number(frame.frame_id);
@@ -1384,10 +1514,8 @@ export function mount(container, ctx = {}) {
       checkLbl.appendChild(idSpan);
       topRow.appendChild(checkLbl);
 
-      const [infLabel, infBadgeTone] = INFERENCE_STATUS_LABELS[frame.inference_status] || [
-        frame.inference_status || "未知",
-        "info",
-      ];
+      const infLabel = formatInferenceStatusLabel(frame.inference_status);
+      const infBadgeTone = INFERENCE_STATUS_TONES[frame.inference_status] || "info";
       topRow.appendChild(makeBadge(infLabel, infBadgeTone));
       card.appendChild(topRow);
 
@@ -1446,14 +1574,10 @@ export function mount(container, ctx = {}) {
       metaBox.appendChild(nameLine);
 
       const statLine = document.createElement("div");
-      const validBoxCount = Array.isArray(frame.detections) ? frame.detections.length : 0;
       const filteredBoxCount = Array.isArray(frame.filtered_detections)
         ? frame.filtered_detections.length
         : 0;
-      const hitSummary =
-        Number(frame.hit_target_count || 0) > 0
-          ? `命中 ${frame.hit_target_count} 类 · 有效框 ${validBoxCount}`
-          : "模型未命中";
+      const hitSummary = formatFrameHitSummary(frame);
       statLine.textContent =
         hitSummary + (filteredBoxCount > 0 ? ` · 过滤框 ${filteredBoxCount}` : "");
       metaBox.appendChild(statLine);
@@ -1499,16 +1623,73 @@ export function mount(container, ctx = {}) {
 
       gridContainer.appendChild(card);
     }
+
+    if (savedGridFocus) {
+      let restoreEl = null;
+      if (savedGridFocus.kind === "inspect") {
+        restoreEl = [...gridContainer.querySelectorAll("button")].find(
+          (b) => String(b.dataset?.inspectFrame || "") === savedGridFocus.frameId
+        );
+      } else if (savedGridFocus.kind === "checkbox" && savedGridFocus.ariaLabel) {
+        restoreEl = [...gridContainer.querySelectorAll("input")].find(
+          (i) => i.getAttribute?.("aria-label") === savedGridFocus.ariaLabel
+        );
+      } else if (savedGridFocus.kind === "button" && savedGridFocus.ariaLabel) {
+        restoreEl = [...gridContainer.querySelectorAll("button")].find(
+          (b) => b.getAttribute?.("aria-label") === savedGridFocus.ariaLabel
+        );
+      }
+      restoreEl?.focus?.();
+    }
+  }
+
+  function appendDetailNotice(text, tone = null, actionLabel = null, onAction = null) {
+    const box = document.createElement("div");
+    box.className = actionLabel ? "notice fl-review-bar-row" : "notice";
+    if (tone) {
+      box.dataset.tone = tone;
+    }
+    if (actionLabel && typeof onAction === "function") {
+      const span = document.createElement("span");
+      span.textContent = text;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = actionLabel;
+      btn.addEventListener("click", onAction);
+      box.appendChild(span);
+      box.appendChild(btn);
+    } else {
+      box.textContent = text;
+    }
+    detailAlertsHost.appendChild(box);
   }
 
   function renderDetailView(options = {}) {
-    const activeEl = document.activeElement;
-    const focusedTargetId =
-      options.restoreTargetId ??
-      (activeEl && activeEl.dataset?.targetToggleId ? activeEl.dataset.targetToggleId : null);
+    const liveFocus = captureDetailFocus();
+    const focusSnap = options.focusSnapshot || liveFocus;
+    const focusedTargetId = options.restoreTargetId ?? focusSnap?.targetToggleId ?? null;
+    const focusedNavControl = options.restoreTargetId ? null : (focusSnap?.navControl ?? null);
 
     detailAlertsHost.replaceChildren();
     detailBadges.replaceChildren();
+
+    if (detailLoadError) {
+      appendDetailNotice(
+        `加载帧 #${detailLoadError.frameId} 复核详情失败：${detailLoadError.message}`,
+        "danger",
+        `重试加载帧 #${detailLoadError.frameId}`,
+        detailLoadError.retryFn
+      );
+    }
+
+    if (refreshFailedNotice) {
+      appendDetailNotice(
+        refreshFailedNotice.message,
+        "danger",
+        "重试刷新",
+        refreshFailedNotice.retryFn
+      );
+    }
 
     const detail = currentDetail;
     const idx = framesList.findIndex((f) => Number(f.frame_id) === Number(currentFrameId));
@@ -1518,12 +1699,14 @@ export function mount(container, ctx = {}) {
         ? `${displayPos}/${framesList.length}（第 ${page}/${totalPages} 页）`
         : `${displayPos} / ${framesList.length}`;
 
-    const hasPrev = idx > 0 || page > 1;
-    const hasNext = (idx >= 0 && idx < framesList.length - 1) || page < totalPages;
-    prevFrameBtn.disabled = !hasPrev;
-    nextFrameBtn.disabled = !hasNext;
+    const hasPrevFrame = idx > 0 || hasPrev || page > 1;
+    const hasNextFrame =
+      (idx >= 0 && idx < framesList.length - 1) || hasNext || page < totalPages;
+    prevFrameBtn.disabled = !hasPrevFrame;
+    nextFrameBtn.disabled = !hasNextFrame;
 
     if (!detail) {
+      detailAlertsHost.hidden = detailAlertsHost.children.length === 0;
       detailTitle.textContent = "未选择帧";
       detailMetaLine.textContent = "";
       metaSummaryPreview.textContent = "";
@@ -1535,6 +1718,7 @@ export function mount(container, ctx = {}) {
       targetListEl.replaceChildren();
       filteredSection.hidden = true;
       batchTbody.replaceChildren();
+      updateToolbarButtons();
       return;
     }
 
@@ -1542,36 +1726,25 @@ export function mount(container, ctx = {}) {
     const reviewReady = isDetailReviewReady(detail);
 
     if (conflictNoticeText) {
-      const box = document.createElement("div");
-      box.className = "notice";
-      box.dataset.tone = "danger";
-      box.textContent = conflictNoticeText;
-      detailAlertsHost.appendChild(box);
+      appendDetailNotice(conflictNoticeText, "danger");
     }
 
     if (!reviewReady) {
-      const box = document.createElement("div");
-      box.className = "notice";
-      box.textContent = REVIEW_NOT_READY_MESSAGE;
-      detailAlertsHost.appendChild(box);
+      appendDetailNotice(REVIEW_NOT_READY_MESSAGE);
     }
 
     if (detail.needs_re_review) {
-      const box = document.createElement("div");
-      box.className = "notice";
-      box.textContent =
+      appendDetailNotice(
         `结果已更新需重看：上次复核修订 v${detail.reviewed_revision}，` +
-        `当前最新修订 v${detail.result_revision}。`;
-      detailAlertsHost.appendChild(box);
+          `当前最新修订 v${detail.result_revision}。`
+      );
     }
 
     if (detail.deleted_by_user) {
-      const box = document.createElement("div");
-      box.className = "notice";
-      box.dataset.tone = "danger";
-      box.textContent =
-        "当前帧已人工排除，导出时自动跳过；物理原图仍保留，可随时恢复。";
-      detailAlertsHost.appendChild(box);
+      appendDetailNotice(
+        "当前帧已人工排除，导出时自动跳过；物理原图仍保留，可随时恢复。",
+        "danger"
+      );
     }
     detailAlertsHost.hidden = detailAlertsHost.children.length === 0;
 
@@ -1598,10 +1771,7 @@ export function mount(container, ctx = {}) {
       )
     );
 
-    const [infLabel] = INFERENCE_STATUS_LABELS[detail.inference_status] || [
-      detail.inference_status || "未知",
-      "default",
-    ];
+    const infLabel = formatInferenceStatusLabel(detail.inference_status);
     const revNote =
       detail.reviewed_revision !== null && detail.reviewed_revision !== undefined
         ? `已复核 v${detail.reviewed_revision}`
@@ -1626,7 +1796,7 @@ export function mount(container, ctx = {}) {
       `修订: v${detail.result_revision}（${revNote}） | ` +
       `源视频: ${detail.source_path}`;
 
-    toggleDeleteBtn.disabled = isMutating;
+    toggleDeleteBtn.disabled = isMutating || isLoadingList;
     if (detail.deleted_by_user) {
       toggleDeleteBtn.className = "";
       toggleDeleteBtn.textContent = "恢复当前帧";
@@ -1639,7 +1809,7 @@ export function mount(container, ctx = {}) {
       detail.reviewed_revision !== null &&
       detail.reviewed_revision !== undefined &&
       Number(detail.reviewed_revision) === Number(detail.result_revision);
-    markReviewedBtn.disabled = isMutating || !reviewReady;
+    markReviewedBtn.disabled = isMutating || isLoadingList || !reviewReady;
     markReviewedBtn.title = reviewReady ? "" : REVIEW_NOT_READY_MESSAGE;
     markReviewedBtn.textContent = !reviewReady
       ? "待批次完成后可确认复核"
@@ -1681,7 +1851,7 @@ export function mount(container, ctx = {}) {
       for (const t of targets) {
         const tid = String(t.target_id);
         const isHighlighted = highlightTargetId !== null && String(highlightTargetId) === tid;
-        const primaryText = formatTargetPrimary(t.status);
+        const primaryText = formatTargetPrimaryLabel(t.status);
         const rawText = formatTargetRaw(t.status);
         const judged = Number(t.positive_views) + Number(t.negative_views);
         const covText = `${judged}/${t.total_views} 视图${t.partial_coverage ? "（覆盖不足）" : ""}`;
@@ -1778,21 +1948,74 @@ export function mount(container, ctx = {}) {
     }
 
     // Restore keyboard focus cleanly after target list rebuild or nav button disablement
-    if (focusedTargetId) {
-      const targetBtn = [...targetListEl.querySelectorAll(".fl-target-toggle-btn")].find(
-        (btn) => String(btn.dataset?.targetToggleId) === String(focusedTargetId)
-      );
-      if (targetBtn && typeof targetBtn.focus === "function") {
-        targetBtn.focus();
-      } else if (options.focusFallback && typeof options.focusFallback.focus === "function") {
+    const curActive = document.activeElement;
+    const canRestoreFocus =
+      Boolean(options.restoreTargetId) ||
+      Boolean(options.focusFallback) ||
+      !curActive ||
+      curActive === document.body ||
+      curActive === document.documentElement ||
+      curActive.isConnected === false ||
+      isNodeInside(detailPane, curActive);
+    if (canRestoreFocus) {
+      const getFirstEnabledNav = () =>
+        [nextFrameBtn, prevFrameBtn, backToGridBtn].find((b) => b && !b.disabled && !b.hidden) ||
+        backToGridBtn;
+      const navControlMap = {
+        prev: prevFrameBtn,
+        next: nextFrameBtn,
+        back: backToGridBtn,
+        markReviewed: markReviewedBtn,
+        toggleDelete: toggleDeleteBtn,
+        detailUndo: detailUndoBtn,
+        clearHighlight: clearHighlightBtn,
+        showFiltered: showFilteredCheckbox,
+      };
+      if (focusedTargetId) {
+        const targetBtns = [...targetListEl.querySelectorAll(".fl-target-toggle-btn")];
+        const targetBtn =
+          targetBtns.find((btn) => String(btn.dataset?.targetToggleId) === String(focusedTargetId)) ||
+          targetBtns[0] ||
+          null;
+        if (targetBtn && typeof targetBtn.focus === "function") {
+          targetBtn.focus();
+        } else if (
+          options.focusFallback &&
+          !options.focusFallback.disabled &&
+          !options.focusFallback.hidden &&
+          typeof options.focusFallback.focus === "function"
+        ) {
+          options.focusFallback.focus();
+        } else {
+          getFirstEnabledNav()?.focus?.();
+        }
+      } else if (focusedNavControl) {
+        const ctrl = navControlMap[focusedNavControl] || null;
+        if (ctrl && !ctrl.disabled && !ctrl.hidden) {
+          ctrl.focus?.();
+        } else if (focusedNavControl === "prev") {
+          (nextFrameBtn.disabled ? backToGridBtn : nextFrameBtn).focus?.();
+        } else if (focusedNavControl === "next") {
+          (prevFrameBtn.disabled ? backToGridBtn : prevFrameBtn).focus?.();
+        } else {
+          getFirstEnabledNav()?.focus?.();
+        }
+      } else if (
+        options.focusFallback &&
+        !options.focusFallback.disabled &&
+        !options.focusFallback.hidden &&
+        typeof options.focusFallback.focus === "function"
+      ) {
         options.focusFallback.focus();
+      } else if (curActive === prevFrameBtn && prevFrameBtn.disabled) {
+        (nextFrameBtn.disabled ? backToGridBtn : nextFrameBtn).focus?.();
+      } else if (curActive === nextFrameBtn && nextFrameBtn.disabled) {
+        (prevFrameBtn.disabled ? backToGridBtn : prevFrameBtn).focus?.();
+      } else if (curActive === markReviewedBtn && markReviewedBtn.disabled) {
+        getFirstEnabledNav()?.focus?.();
+      } else if (curActive === detailUndoBtn && (detailUndoBtn.disabled || detailUndoBtn.hidden)) {
+        getFirstEnabledNav()?.focus?.();
       }
-    } else if (options.focusFallback && typeof options.focusFallback.focus === "function") {
-      options.focusFallback.focus();
-    } else if (activeEl === prevFrameBtn && prevFrameBtn.disabled) {
-      (nextFrameBtn.disabled ? backToGridBtn : nextFrameBtn).focus?.();
-    } else if (activeEl === nextFrameBtn && nextFrameBtn.disabled) {
-      (prevFrameBtn.disabled ? backToGridBtn : prevFrameBtn).focus?.();
     }
 
     // Render filtered detections table
@@ -1893,42 +2116,75 @@ export function mount(container, ctx = {}) {
     updateToolbarButtons();
   }
 
-  async function loadFrameDetail(frameId, { preserveConflictNotice = false } = {}) {
+  async function loadFrameDetail(
+    frameId,
+    {
+      preserveConflictNotice = false,
+      clearHighlightOnSuccess = false,
+      focusSnapshot = null,
+      silent = false,
+    } = {}
+  ) {
     if (!currentTaskId || frameId === null || frameId === undefined) {
       detailSeq += 1;
       currentFrameId = null;
       currentDetail = null;
+      detailLoadError = null;
+      refreshFailedNotice = null;
       conflictNoticeText = "";
       conflictNoticeFrameId = null;
       renderDetailView();
-      return;
+      return false;
     }
     const seq = ++detailSeq;
     const taskId = currentTaskId;
     const numericFrameId = Number(frameId);
-    const isFrameSwitch = Number(currentDetail?.frame_id) !== numericFrameId;
-    currentFrameId = numericFrameId;
-    if (!preserveConflictNotice || Number(conflictNoticeFrameId) !== numericFrameId) {
-      conflictNoticeText = "";
-      conflictNoticeFrameId = null;
-    }
-    if (isFrameSwitch) {
-      currentDetail = null;
-      renderDetailView();
-    }
+    const prevFrameId = currentFrameId;
+    const prevDetail = currentDetail;
+    const capturedFocus = focusSnapshot ?? captureDetailFocus();
     try {
       const detail = await apiFetch(
         `/api/tasks/${encodeURIComponent(taskId)}/frames/${encodeURIComponent(frameId)}`
       );
       if (destroyed || seq !== detailSeq || currentTaskId !== taskId) {
-        return;
+        return false;
       }
+      currentFrameId = numericFrameId;
       currentDetail = detail;
-      renderDetailView();
-    } catch (error) {
-      if (!destroyed && seq === detailSeq) {
-        showToast(error.message || "加载帧复核详情失败", "error");
+      detailLoadError = null;
+      refreshFailedNotice = null;
+      if (clearHighlightOnSuccess) {
+        highlightTargetId = null;
+        hoverHighlightTargetId = null;
       }
+      if (!preserveConflictNotice || Number(conflictNoticeFrameId) !== numericFrameId) {
+        conflictNoticeText = "";
+        conflictNoticeFrameId = null;
+      }
+      renderDetailView({ focusSnapshot: capturedFocus });
+      return true;
+    } catch (error) {
+      if (!destroyed && seq === detailSeq && currentTaskId === taskId) {
+        currentFrameId = prevFrameId;
+        currentDetail = prevDetail;
+        const msg = error?.message || "加载帧复核详情失败";
+        detailLoadError = {
+          frameId: numericFrameId,
+          message: msg,
+          retryFn: () => {
+            loadFrameDetail(numericFrameId, {
+              preserveConflictNotice,
+              clearHighlightOnSuccess,
+              focusSnapshot: captureDetailFocus(),
+            });
+          },
+        };
+        if (!silent) {
+          showToast(msg, "error");
+        }
+        renderDetailView({ focusSnapshot: capturedFocus });
+      }
+      return false;
     }
   }
 
@@ -1937,45 +2193,73 @@ export function mount(container, ctx = {}) {
     viewMode = "detail";
     highlightTargetId = null;
     hoverHighlightTargetId = null;
+    detailLoadError = null;
+    refreshFailedNotice = null;
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
     updateViewVisibility();
-    await loadFrameDetail(frameId);
+    const ok = await loadFrameDetail(frameId);
     if (!destroyed && viewMode === "detail") {
-      const targetFocus = !nextFrameBtn.disabled
-        ? nextFrameBtn
-        : !prevFrameBtn.disabled
-          ? prevFrameBtn
-          : backToGridBtn;
-      targetFocus?.focus?.();
+      if (ok) {
+        const targetFocus = !nextFrameBtn.disabled
+          ? nextFrameBtn
+          : !prevFrameBtn.disabled
+            ? prevFrameBtn
+            : backToGridBtn;
+        targetFocus?.focus?.();
+      } else {
+        const retryBtn = detailAlertsHost.querySelector("button");
+        (retryBtn || backToGridBtn)?.focus?.();
+      }
     }
   }
 
   async function loadFrames({
     targetPage = page,
     targetPageSize = pageSize,
+    cursorOpts = null,
+    nextFilters = null,
     preferredFrameId = null,
     selectLastOnPage = false,
     clearSelectionOnSuccess = false,
     clearHighlightOnSuccess = false,
+    focusSnapshot = null,
+    silent = false,
   } = {}) {
     if (!currentTaskId) {
       framesList = [];
       totalFrames = 0;
       totalPages = 0;
+      nextCursor = null;
+      prevCursor = null;
+      hasNext = false;
+      hasPrev = false;
       currentFrameId = null;
       currentDetail = null;
+      detailLoadError = null;
+      refreshFailedNotice = null;
       selectedIds.clear();
       updateViewVisibility();
       return true;
     }
 
+    const hasNextFilters = Boolean(nextFilters && typeof nextFilters === "object");
+    const effectiveFilters = hasNextFilters ? nextFilters : committedFilters;
     const requestedPage = Math.max(1, Number(targetPage) || 1);
     const requestedPageSize = Math.max(1, Number(targetPageSize) || pageSize);
     const seq = ++loadSeq;
     const taskId = currentTaskId;
+    const capturedFocus = focusSnapshot ?? (viewMode === "detail" ? captureDetailFocus() : null);
+
+    if (!silent) {
+      isLoadingList = true;
+      updateToolbarButtons();
+    }
+
     try {
-      const data = await apiFetch(buildFramesQueryUrl(requestedPage, requestedPageSize));
+      const data = await apiFetch(
+        buildFramesQueryUrl(requestedPage, requestedPageSize, effectiveFilters, cursorOpts)
+      );
       if (destroyed || seq !== loadSeq || currentTaskId !== taskId) {
         return false;
       }
@@ -1995,6 +2279,20 @@ export function mount(container, ctx = {}) {
       const serverPage = Number(data.page);
       const resolvedPage =
         Number.isInteger(serverPage) && serverPage >= 1 ? serverPage : requestedPage;
+      const rawNextCursor =
+        data.next_cursor !== undefined && data.next_cursor !== null && data.next_cursor !== ""
+          ? data.next_cursor
+          : null;
+      const rawPrevCursor =
+        data.prev_cursor !== undefined && data.prev_cursor !== null && data.prev_cursor !== ""
+          ? data.prev_cursor
+          : null;
+      const nextHasNext =
+        typeof data.has_next === "boolean"
+          ? data.has_next
+          : nextTotalPages > 0 && resolvedPage < nextTotalPages;
+      const nextHasPrev =
+        typeof data.has_prev === "boolean" ? data.has_prev : resolvedPage > 1;
 
       // If requested page became empty after deletion/filtering, fall back to last non-empty page.
       if (!nextFramesList.length && resolvedPage > 1 && nextTotalFrames > 0) {
@@ -2003,18 +2301,89 @@ export function mount(container, ctx = {}) {
           return loadFrames({
             targetPage: fallbackPage,
             targetPageSize: requestedPageSize,
+            nextFilters: hasNextFilters ? { ...nextFilters } : null,
             preferredFrameId,
             selectLastOnPage,
             clearSelectionOnSuccess,
             clearHighlightOnSuccess,
+            focusSnapshot: capturedFocus,
+            silent,
           });
         }
       }
 
+      // In detail view, fetch target frame detail BEFORE committing page/list/selection state
+      // so a failed cross-page or refresh detail request never advances page or skips frames.
+      let fetchedDetail = null;
+      let targetFid = null;
+      let shouldPreserveConflict = false;
+      if (viewMode === "detail" && nextFramesList.length > 0) {
+        targetFid = preferredFrameId ?? currentFrameId;
+        if (selectLastOnPage) {
+          targetFid = nextFramesList[nextFramesList.length - 1].frame_id;
+        } else if (
+          targetFid === null ||
+          !nextFramesList.some((f) => Number(f.frame_id) === Number(targetFid))
+        ) {
+          targetFid = nextFramesList[0].frame_id;
+        }
+        shouldPreserveConflict =
+          Boolean(conflictNoticeText) &&
+          conflictNoticeFrameId !== null &&
+          Number(targetFid) === Number(conflictNoticeFrameId);
+        const dSeq = ++detailSeq;
+        try {
+          fetchedDetail = await apiFetch(
+            `/api/tasks/${encodeURIComponent(taskId)}/frames/${encodeURIComponent(targetFid)}`
+          );
+        } catch (detailError) {
+          if (!destroyed && seq === loadSeq && currentTaskId === taskId) {
+            isLoadingList = false;
+            if (hasNextFilters) {
+              syncFilterControlsFromState(committedFilters);
+            }
+            pageSizeSelect.value = String(pageSize);
+            const msg = detailError?.message || `加载帧 #${targetFid} 复核详情失败`;
+            detailLoadError = {
+              frameId: Number(targetFid),
+              message: msg,
+              retryFn: () => {
+                loadFrames({
+                  targetPage: requestedPage,
+                  targetPageSize: requestedPageSize,
+                  cursorOpts,
+                  nextFilters: hasNextFilters ? { ...nextFilters } : null,
+                  preferredFrameId: Number(targetFid),
+                  selectLastOnPage,
+                  clearSelectionOnSuccess,
+                  clearHighlightOnSuccess,
+                  focusSnapshot: captureDetailFocus(),
+                });
+              },
+            };
+            if (!silent) {
+              showToast(msg, "error");
+            }
+            renderDetailView({ focusSnapshot: capturedFocus });
+          }
+          return false;
+        }
+        if (destroyed || seq !== loadSeq || dSeq !== detailSeq || currentTaskId !== taskId) {
+          return false;
+        }
+      }
+
+      if (hasNextFilters) {
+        commitFilterState(nextFilters);
+      }
       page = resolvedPage;
       pageSize = requestedPageSize;
       totalFrames = nextTotalFrames;
       totalPages = nextTotalPages;
+      nextCursor = rawNextCursor;
+      prevCursor = rawPrevCursor;
+      hasNext = nextHasNext;
+      hasPrev = nextHasPrev;
       filterOptions = nextFilterOptions;
       framesList = nextFramesList;
       if (clearSelectionOnSuccess) {
@@ -2033,51 +2402,73 @@ export function mount(container, ctx = {}) {
         }
       }
 
+      if (seq === loadSeq) {
+        isLoadingList = false;
+      }
+
       renderFilterOptions();
-      renderGrid();
+      renderGrid({ preserveFocus: silent });
       updateViewVisibility();
 
-      if (viewMode === "detail" && framesList.length > 0) {
-        let targetFid = preferredFrameId ?? currentFrameId;
-        if (selectLastOnPage) {
-          targetFid = framesList[framesList.length - 1].frame_id;
-        } else if (
-          targetFid === null ||
-          !framesList.some((f) => Number(f.frame_id) === Number(targetFid))
-        ) {
-          targetFid = framesList[0].frame_id;
-        }
-        const shouldPreserveConflict =
-          Boolean(conflictNoticeText) &&
-          conflictNoticeFrameId !== null &&
-          Number(targetFid) === Number(conflictNoticeFrameId);
+      if (viewMode === "detail" && framesList.length > 0 && fetchedDetail) {
         if (!shouldPreserveConflict) {
           conflictNoticeText = "";
           conflictNoticeFrameId = null;
         }
-        await loadFrameDetail(targetFid, {
-          preserveConflictNotice: shouldPreserveConflict,
-        });
+        currentFrameId = Number(targetFid);
+        currentDetail = fetchedDetail;
+        detailLoadError = null;
+        if (refreshFailedNotice && Number(refreshFailedNotice.frameId) === Number(targetFid)) {
+          refreshFailedNotice = null;
+        }
+        renderDetailView({ focusSnapshot: capturedFocus });
       } else if (!framesList.length) {
         detailSeq += 1;
         currentFrameId = null;
         currentDetail = null;
+        detailLoadError = null;
+        refreshFailedNotice = null;
         conflictNoticeText = "";
         conflictNoticeFrameId = null;
         renderDetailView();
       }
       return true;
     } catch (error) {
-      if (!destroyed && seq === loadSeq) {
-        pageSizeSelect.value = String(pageSize);
-        showToast(error.message || "加载复核帧列表失败", "error");
+      if (!destroyed && seq === loadSeq && currentTaskId === taskId) {
+        isLoadingList = false;
+        if (hasNextFilters) {
+          syncFilterControlsFromState(committedFilters);
+          if (!silent) {
+            showToast(
+              `筛选加载失败，已恢复上次筛选条件：${error?.message || "请求失败"}`,
+              "error"
+            );
+          }
+        } else {
+          pageSizeSelect.value = String(pageSize);
+          if (!silent) {
+            showToast(error?.message || "加载复核帧列表失败", "error");
+          }
+        }
+        updateToolbarButtons();
       }
       return false;
+    } finally {
+      if (seq === loadSeq) {
+        isLoadingList = false;
+        if (!destroyed) {
+          updateToolbarButtons();
+        }
+      }
     }
   }
 
-  async function mutateDeleteState(frameIds, deleted, { recordUndo = true } = {}) {
-    if (!currentTaskId || !frameIds.length || isMutating) {
+  async function mutateDeleteState(
+    frameIds,
+    deleted,
+    { recordUndo = true, expectedTokens = null, isUndo = false } = {}
+  ) {
+    if (!currentTaskId || !frameIds.length || isMutating || isLoadingList) {
       return false;
     }
     const taskId = currentTaskId;
@@ -2085,6 +2476,7 @@ export function mount(container, ctx = {}) {
     if (!cleanIds.length) {
       return false;
     }
+    const focusSnap = viewMode === "detail" ? captureDetailFocus() : null;
 
     // Determine next preferred frame if deleting current frame in detail mode.
     let nextPreferred = currentFrameId;
@@ -2103,6 +2495,14 @@ export function mount(container, ctx = {}) {
     isMutating = true;
     updateToolbarButtons();
     const endpoint = deleted ? "delete" : "restore";
+    const reqBody = { frame_ids: cleanIds };
+    if (
+      expectedTokens &&
+      typeof expectedTokens === "object" &&
+      Object.keys(expectedTokens).length > 0
+    ) {
+      reqBody.expected_tokens = expectedTokens;
+    }
     let succeeded = false;
     try {
       const res = await apiFetch(
@@ -2110,7 +2510,7 @@ export function mount(container, ctx = {}) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ frame_ids: cleanIds }),
+          body: JSON.stringify(reqBody),
         }
       );
       if (destroyed || mSeq !== mutationSeq || currentTaskId !== taskId) {
@@ -2126,13 +2526,64 @@ export function mount(container, ctx = {}) {
             ),
           ]
         : [];
+      const skippedConflictIds = Array.isArray(res?.skipped_conflict_ids)
+        ? [
+            ...new Set(
+              res.skipped_conflict_ids
+                .map((id) => Number(id))
+                .filter((id) => Number.isInteger(id) && id > 0)
+            ),
+          ]
+        : [];
+
       if (changedIds.length > 0) {
         if (recordUndo) {
-          undoStack.push({ action: endpoint, frameIds: [...changedIds] });
+          let storedTokens = null;
+          const rawTokens =
+            res?.frame_tokens && typeof res.frame_tokens === "object" ? res.frame_tokens : null;
+          if (rawTokens) {
+            const filteredTokens = {};
+            for (const cid of changedIds) {
+              const key = String(cid);
+              if (rawTokens[key] !== undefined && rawTokens[key] !== null) {
+                filteredTokens[key] = rawTokens[key];
+              } else if (rawTokens[cid] !== undefined && rawTokens[cid] !== null) {
+                filteredTokens[key] = rawTokens[cid];
+              }
+            }
+            if (Object.keys(filteredTokens).length > 0) {
+              storedTokens = filteredTokens;
+            }
+          }
+          undoStack.push({
+            action: endpoint,
+            frameIds: [...changedIds],
+            frameTokens: storedTokens,
+          });
         }
         for (const id of cleanIds) {
           selectedIds.delete(id);
         }
+      }
+
+      if (skippedConflictIds.length > 0) {
+        const conflictList = skippedConflictIds.map((id) => `#${id}`).join("、");
+        if (changedIds.length > 0) {
+          showToast(
+            `${isUndo ? "已撤销" : deleted ? "已删除" : "已恢复"} ${changedIds.length} 帧；` +
+              `另有 ${skippedConflictIds.length} 帧（${conflictList}）因存在新操作冲突已跳过，列表已刷新。`,
+            "warning",
+            { durationMs: 6000 }
+          );
+        } else {
+          showToast(
+            `${isUndo ? "撤销已跳过" : "操作已跳过"}：${skippedConflictIds.length} 帧（${conflictList}）` +
+              "已被其他操作修改，未覆盖最新状态。",
+            "warning",
+            { durationMs: 6000 }
+          );
+        }
+      } else if (changedIds.length > 0) {
         showToast(
           deleted
             ? `已标记删除 ${changedIds.length} 帧（物理原图保留，按 Z 可撤销）`
@@ -2142,6 +2593,7 @@ export function mount(container, ctx = {}) {
       } else {
         showToast("所选帧状态无变化", "info");
       }
+
       const currentChanged =
         currentFrameId !== null && changedIds.includes(Number(currentFrameId));
       await loadFrames({
@@ -2151,6 +2603,7 @@ export function mount(container, ctx = {}) {
           filters.hit_status === (deleted ? "DELETED" : "HIT")
             ? currentFrameId
             : nextPreferred,
+        focusSnapshot: focusSnap,
       });
     } catch (error) {
       if (!destroyed && mSeq === mutationSeq && currentTaskId === taskId) {
@@ -2163,7 +2616,7 @@ export function mount(container, ctx = {}) {
       if (!destroyed) {
         updateToolbarButtons();
         if (viewMode === "detail") {
-          renderDetailView();
+          renderDetailView({ focusSnapshot: focusSnap });
         }
       }
     }
@@ -2171,13 +2624,17 @@ export function mount(container, ctx = {}) {
   }
 
   async function undoLastMutation() {
-    if (!currentTaskId || !undoStack.length || isMutating) {
+    if (!currentTaskId || !undoStack.length || isMutating || isLoadingList) {
       return;
     }
     const taskId = currentTaskId;
     const last = undoStack.pop();
     const nextDeleted = last.action === "restore";
-    const ok = await mutateDeleteState(last.frameIds, nextDeleted, { recordUndo: false });
+    const ok = await mutateDeleteState(last.frameIds, nextDeleted, {
+      recordUndo: false,
+      expectedTokens: last.frameTokens || null,
+      isUndo: true,
+    });
     if (!ok && !destroyed && currentTaskId === taskId) {
       undoStack.push(last);
       updateToolbarButtons();
@@ -2185,7 +2642,7 @@ export function mount(container, ctx = {}) {
   }
 
   async function markCurrentReviewed() {
-    if (!currentTaskId || !currentDetail || isMutating) {
+    if (!currentTaskId || !currentDetail || isMutating || isLoadingList) {
       return;
     }
     if (!isDetailReviewReady(currentDetail)) {
@@ -2195,10 +2652,12 @@ export function mount(container, ctx = {}) {
     const taskId = currentTaskId;
     const frameId = Number(currentDetail.frame_id);
     const expectedRevision = Number(currentDetail.result_revision);
+    const focusSnap = captureDetailFocus();
     const mSeq = ++mutationSeq;
     isMutating = true;
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
+    refreshFailedNotice = null;
     updateToolbarButtons();
     markReviewedBtn.disabled = true;
 
@@ -2215,7 +2674,11 @@ export function mount(container, ctx = {}) {
         return;
       }
       showToast(`已确认复核帧 #${frameId}（修订 v${res.reviewed_revision}）`, "success");
-      await loadFrames({ preferredFrameId: frameId });
+      const stillOnFrame = viewMode === "detail" && Number(currentFrameId) === frameId;
+      await loadFrames({
+        preferredFrameId: stillOnFrame ? frameId : currentFrameId,
+        focusSnapshot: stillOnFrame ? focusSnap : captureDetailFocus(),
+      });
     } catch (error) {
       if (destroyed || mSeq !== mutationSeq || currentTaskId !== taskId) {
         return;
@@ -2225,10 +2688,46 @@ export function mount(container, ctx = {}) {
         const msg =
           error.message ||
           `该帧结果已更新至修订 v${curRev ?? "新版本"}，请查看最新结果后再标记已复核。`;
-        conflictNoticeText = `${msg} 系统已自动为您刷新当前帧最新结果。`;
+        const stillOnFrame = viewMode === "detail" && Number(currentFrameId) === frameId;
+        conflictNoticeText = `${msg} 正在刷新当前帧最新结果...`;
         conflictNoticeFrameId = frameId;
         showToast(msg, "warning", { durationMs: 6000 });
-        await loadFrames({ preferredFrameId: frameId });
+        if (stillOnFrame) {
+          renderDetailView({ focusSnapshot: focusSnap });
+        }
+        const ok = await loadFrames({
+          preferredFrameId: stillOnFrame ? frameId : currentFrameId,
+          focusSnapshot: stillOnFrame ? focusSnap : captureDetailFocus(),
+        });
+        if (destroyed || mSeq !== mutationSeq || currentTaskId !== taskId) {
+          return;
+        }
+        if (ok) {
+          if (Number(conflictNoticeFrameId) === frameId) {
+            conflictNoticeText = `${msg} 系统已自动为您刷新当前帧最新结果。`;
+            refreshFailedNotice = null;
+          }
+        } else {
+          conflictNoticeText = "";
+          conflictNoticeFrameId = null;
+          detailLoadError = null;
+          refreshFailedNotice = {
+            frameId,
+            message: `${msg} 自动刷新最新结果失败，请点击重试刷新后再确认复核。`,
+            retryFn: async () => {
+              const retryOk = await loadFrames({
+                preferredFrameId: frameId,
+                focusSnapshot: captureDetailFocus(),
+              });
+              if (retryOk && !destroyed && currentTaskId === taskId) {
+                refreshFailedNotice = null;
+                conflictNoticeText = `${msg} 系统已自动为您刷新当前帧最新结果。`;
+                conflictNoticeFrameId = frameId;
+                renderDetailView({ focusSnapshot: captureDetailFocus() });
+              }
+            },
+          };
+        }
       } else {
         showToast(error.message || "标记已复核失败", "error");
       }
@@ -2239,7 +2738,10 @@ export function mount(container, ctx = {}) {
       if (!destroyed) {
         updateToolbarButtons();
         if (viewMode === "detail") {
-          renderDetailView();
+          const stillSame = Number(currentFrameId) === frameId;
+          renderDetailView({
+            focusSnapshot: stillSame ? focusSnap : captureDetailFocus(),
+          });
         }
       }
     }
@@ -2254,26 +2756,32 @@ export function mount(container, ctx = {}) {
       await openDetailForFrame(target.frame_id);
       return;
     }
+    const focusSnap = captureDetailFocus();
     const idx = framesList.findIndex((f) => Number(f.frame_id) === Number(currentFrameId));
     const nextIdx = idx + delta;
     if (nextIdx >= 0 && nextIdx < framesList.length) {
-      highlightTargetId = null;
-      hoverHighlightTargetId = null;
-      await loadFrameDetail(framesList[nextIdx].frame_id);
+      await loadFrameDetail(framesList[nextIdx].frame_id, {
+        clearHighlightOnSuccess: true,
+        focusSnapshot: focusSnap,
+      });
       return;
     }
-    if (delta > 0 && page < totalPages) {
+    if (delta > 0 && (hasNext || page < totalPages)) {
       await loadFrames({
         targetPage: page + 1,
+        cursorOpts: nextCursor !== null ? { afterFrameId: nextCursor } : null,
         clearSelectionOnSuccess: true,
         clearHighlightOnSuccess: true,
+        focusSnapshot: focusSnap,
       });
-    } else if (delta < 0 && page > 1) {
+    } else if (delta < 0 && (hasPrev || page > 1)) {
       await loadFrames({
-        targetPage: page - 1,
+        targetPage: Math.max(1, page - 1),
+        cursorOpts: prevCursor !== null ? { beforeFrameId: prevCursor } : null,
         selectLastOnPage: true,
         clearSelectionOnSuccess: true,
         clearHighlightOnSuccess: true,
+        focusSnapshot: focusSnap,
       });
     }
   }
@@ -2301,10 +2809,50 @@ export function mount(container, ctx = {}) {
     return false;
   }
 
+  function isNeutralFocusTarget(node) {
+    return (
+      node === null ||
+      node === undefined ||
+      node === document.body ||
+      node === document.documentElement ||
+      node === window
+    );
+  }
+
+  function isShortcutAllowedNode(node) {
+    if (isNeutralFocusTarget(node)) {
+      return true;
+    }
+    if (!isNodeInside(container, node)) {
+      return false;
+    }
+    if (isNodeInside(toolbar, node)) {
+      return false;
+    }
+    let cur = node;
+    while (cur && cur !== container) {
+      const curTag = String(cur.tagName || "").toUpperCase();
+      if (curTag === "A" || curTag === "SUMMARY") {
+        return false;
+      }
+      cur = cur.parentNode || null;
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "INPUT") {
+      const inputType = String(node.type || node.getAttribute?.("type") || "").toLowerCase();
+      if (inputType === "radio") {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function returnToGrid() {
     const anchorId = currentFrameId ?? lastGridAnchorFrameId;
     detailSeq += 1;
     viewMode = "grid";
+    detailLoadError = null;
+    refreshFailedNotice = null;
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
     updateViewVisibility();
@@ -2331,6 +2879,9 @@ export function mount(container, ctx = {}) {
       return;
     }
     if (isTabControlFocused(event.target) || isTabControlFocused(document.activeElement)) {
+      return;
+    }
+    if (!isShortcutAllowedNode(event.target) || !isShortcutAllowedNode(document.activeElement)) {
       return;
     }
 
@@ -2383,15 +2934,20 @@ export function mount(container, ctx = {}) {
   function onFilterChanged() {
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
-    filters.target_id = targetSelect.value;
-    filters.video_id = videoSelect.value;
-    filters.endpoint_id = endpointSelect.value;
-    filters.coverage = coverageSelect.value;
-    filters.hit_status = hitSelect.value || "ALL";
-    filters.needs_re_review = reReviewCheck.checked;
-    filters.review_ready_only = readyCheck.checked;
-    updateToolbarButtons();
-    loadFrames({ targetPage: 1, clearSelectionOnSuccess: true });
+    const nextFilters = {
+      target_id: targetSelect.value,
+      video_id: videoSelect.value,
+      endpoint_id: endpointSelect.value,
+      coverage: coverageSelect.value,
+      hit_status: hitSelect.value || "ALL",
+      needs_re_review: reReviewCheck.checked,
+      review_ready_only: readyCheck.checked,
+    };
+    loadFrames({
+      targetPage: 1,
+      nextFilters,
+      clearSelectionOnSuccess: true,
+    });
   }
 
   targetSelect.addEventListener("change", onFilterChanged);
@@ -2405,13 +2961,15 @@ export function mount(container, ctx = {}) {
   resetFiltersBtn.addEventListener("click", () => {
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
-    filters.target_id = "";
-    filters.video_id = "";
-    filters.endpoint_id = "";
-    filters.coverage = "";
-    filters.hit_status = "ALL";
-    filters.needs_re_review = false;
-    filters.review_ready_only = false;
+    const nextFilters = {
+      target_id: "",
+      video_id: "",
+      endpoint_id: "",
+      coverage: "",
+      hit_status: "ALL",
+      needs_re_review: false,
+      review_ready_only: false,
+    };
     targetSelect.value = "";
     videoSelect.value = "";
     endpointSelect.value = "";
@@ -2419,8 +2977,11 @@ export function mount(container, ctx = {}) {
     hitSelect.value = "ALL";
     reReviewCheck.checked = false;
     readyCheck.checked = false;
-    updateToolbarButtons();
-    loadFrames({ targetPage: 1, clearSelectionOnSuccess: true });
+    loadFrames({
+      targetPage: 1,
+      nextFilters,
+      clearSelectionOnSuccess: true,
+    });
   });
 
   refreshBtn.addEventListener("click", () => {
@@ -2446,6 +3007,9 @@ export function mount(container, ctx = {}) {
   });
 
   selectPageBtn.addEventListener("click", () => {
+    if (isMutating || isLoadingList) {
+      return;
+    }
     for (const f of framesList) {
       selectedIds.add(Number(f.frame_id));
     }
@@ -2454,6 +3018,9 @@ export function mount(container, ctx = {}) {
   });
 
   clearSelBtn.addEventListener("click", () => {
+    if (isMutating || isLoadingList) {
+      return;
+    }
     selectedIds.clear();
     renderGrid();
     updateToolbarButtons();
@@ -2484,14 +3051,22 @@ export function mount(container, ctx = {}) {
   });
 
   prevPageBtn.addEventListener("click", () => {
-    if (page > 1) {
-      loadFrames({ targetPage: page - 1, clearSelectionOnSuccess: true });
+    if (hasPrev || page > 1) {
+      loadFrames({
+        targetPage: Math.max(1, page - 1),
+        cursorOpts: prevCursor !== null ? { beforeFrameId: prevCursor } : null,
+        clearSelectionOnSuccess: true,
+      });
     }
   });
 
   nextPageBtn.addEventListener("click", () => {
-    if (page < totalPages) {
-      loadFrames({ targetPage: page + 1, clearSelectionOnSuccess: true });
+    if (hasNext || (totalPages > 0 && page < totalPages)) {
+      loadFrames({
+        targetPage: page + 1,
+        cursorOpts: nextCursor !== null ? { afterFrameId: nextCursor } : null,
+        clearSelectionOnSuccess: true,
+      });
     }
   });
 
@@ -2525,7 +3100,7 @@ export function mount(container, ctx = {}) {
 
   markReviewedBtn.addEventListener("click", () => markCurrentReviewed());
 
-  function onActivate(taskId, _monitor = null, tabOptions = null) {
+  function onActivate(taskId, monitor = null, tabOptions = null) {
     const normalized = taskId || null;
     if (normalized !== currentTaskId) {
       currentTaskId = normalized;
@@ -2533,15 +3108,22 @@ export function mount(container, ctx = {}) {
       mutationSeq += 1;
       detailSeq += 1;
       isMutating = false;
+      isLoadingList = false;
       page = 1;
       totalFrames = 0;
       totalPages = 0;
+      nextCursor = null;
+      prevCursor = null;
+      hasNext = false;
+      hasPrev = false;
       framesList = [];
       filterOptions = { targets: [], videos: [], endpoints: [] };
       viewMode = "grid";
       currentFrameId = null;
       lastGridAnchorFrameId = null;
       currentDetail = null;
+      detailLoadError = null;
+      refreshFailedNotice = null;
       highlightTargetId = null;
       hoverHighlightTargetId = null;
       detailZoom = 1;
@@ -2549,30 +3131,29 @@ export function mount(container, ctx = {}) {
       moreFiltersOpen = false;
       conflictNoticeText = "";
       conflictNoticeFrameId = null;
+      lastMonitorSyncKey = computeMonitorSyncKey(monitor);
       selectedIds.clear();
       undoStack.length = 0;
-      filters.target_id = "";
-      filters.video_id = "";
-      filters.endpoint_id = "";
-      filters.coverage = "";
-      filters.hit_status = "ALL";
-      filters.needs_re_review = false;
-      filters.review_ready_only = false;
-      targetSelect.value = "";
-      videoSelect.value = "";
-      endpointSelect.value = "";
-      coverageSelect.value = "";
-      hitSelect.value = "ALL";
-      reReviewCheck.checked = false;
-      readyCheck.checked = false;
+      commitFilterState({
+        target_id: "",
+        video_id: "",
+        endpoint_id: "",
+        coverage: "",
+        hit_status: "ALL",
+        needs_re_review: false,
+        review_ready_only: false,
+      });
       renderFilterOptions();
       renderGrid();
       renderDetailView();
       updateViewVisibility();
+    } else if (monitor) {
+      lastMonitorSyncKey = computeMonitorSyncKey(monitor);
     }
     if (tabOptions && typeof tabOptions === "object") {
       if (typeof tabOptions.coverage === "string") {
         viewMode = "grid";
+        committedFilters.coverage = tabOptions.coverage;
         filters.coverage = tabOptions.coverage;
         coverageSelect.value = tabOptions.coverage;
         updateViewVisibility();
@@ -2581,10 +3162,33 @@ export function mount(container, ctx = {}) {
     loadFrames();
   }
 
+  function onMonitorUpdate(taskId, monitor = null) {
+    if (destroyed || !currentTaskId || String(taskId || "") !== String(currentTaskId)) {
+      return;
+    }
+    if (isMutating || isLoadingList) {
+      return;
+    }
+    if (monitor && typeof monitor === "object") {
+      const nextKey = computeMonitorSyncKey(monitor);
+      if (nextKey && nextKey === lastMonitorSyncKey) {
+        return;
+      }
+      lastMonitorSyncKey = nextKey;
+    }
+    const focusSnap = viewMode === "detail" ? captureDetailFocus() : null;
+    loadFrames({
+      preferredFrameId: viewMode === "detail" ? currentFrameId : null,
+      focusSnapshot: focusSnap,
+      silent: true,
+    });
+  }
+
   updateViewVisibility();
 
   return {
     onActivate,
+    onMonitorUpdate,
     refresh: onActivate,
     destroy() {
       destroyed = true;

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import json
+import logging
 import socket
 import sqlite3
 import time
@@ -27,7 +29,9 @@ from frame_labeler.security.secrets import (
 )
 
 router = APIRouter(prefix="/api", tags=["endpoints"])
+logger = logging.getLogger(__name__)
 _ENDPOINT_MUTATION_LOCK_INIT_GUARD = Lock()
+_EXPECTED_ENDPOINT_FIELD_KEYS: frozenset[str] = frozenset({"name", "enabled"})
 
 EndpointMode = Literal["DETECTION", "CLASSIFICATION"]
 
@@ -151,6 +155,7 @@ class EndpointUpdateRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=4096)
     clear_api_key: bool = False
     expected_config_version: int | None = Field(default=None, ge=1)
+    expected_fields: dict[str, Any] | None = None
 
     @field_validator("name", "model", "parser_profile", mode="before")
     @classmethod
@@ -196,6 +201,25 @@ class EndpointUpdateRequest(BaseModel):
         if not cleaned:
             return None
         return validate_api_key(cleaned)
+
+    @field_validator("expected_fields", mode="before")
+    @classmethod
+    def _check_expected_fields(cls, v: Any) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        if not isinstance(v, dict):
+            raise ValueError("expected_fields 必须为对象")
+        cleaned: dict[str, Any] = {}
+        for key, raw_val in v.items():
+            if not isinstance(key, str) or key not in _EXPECTED_ENDPOINT_FIELD_KEYS:
+                raise ValueError(f"expected_fields 不支持的字段: {key}")
+            if key == "name":
+                if not isinstance(raw_val, str):
+                    raise ValueError("expected_fields.name 必须为字符串")
+                cleaned["name"] = raw_val.strip()
+            elif key == "enabled":
+                cleaned["enabled"] = _strict_bool(raw_val)
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_combination(self) -> "EndpointUpdateRequest":
@@ -413,6 +437,58 @@ def create_endpoint(payload: EndpointCreateRequest, request: Request) -> dict[st
         return _serialize_endpoint(created_row, secret_store)
 
 
+def _sync_limiter_limit(
+    request: Request,
+    endpoint_id: str,
+    max_concurrency: int,
+    *,
+    version: int | None = None,
+) -> None:
+    limiter_pool = getattr(request.app.state, "limiter_pool", None)
+    set_limit = getattr(limiter_pool, "set_limit", None)
+    if not callable(set_limit):
+        return
+    if version is not None:
+        try:
+            params = inspect.signature(set_limit).parameters
+            accepts_version = "version" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_version = False
+        if accepts_version:
+            set_limit(endpoint_id, max_concurrency, version=version)
+            return
+    set_limit(endpoint_id, max_concurrency)
+
+
+def _check_expected_fields_match(
+    row: sqlite3.Row | dict[str, Any],
+    expected_fields: dict[str, Any] | None,
+) -> None:
+    if not expected_fields:
+        return
+    mismatched: list[str] = []
+    for key, expected_val in expected_fields.items():
+        if key == "name":
+            actual_val: Any = str(row["name"])
+        elif key == "enabled":
+            actual_val = bool(row["enabled"])
+        else:
+            continue
+        if actual_val != expected_val:
+            mismatched.append(key)
+    if mismatched:
+        fields_text = ", ".join(mismatched)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"模型节点字段（{fields_text}）已被其他操作修改，"
+                "请刷新核对后再保存以免覆盖他人修改"
+            ),
+        )
+
+
 def _compensate_deleted_secret(
     db: Any,
     secret_store: SecretStore,
@@ -475,6 +551,7 @@ def update_endpoint(
                         "请刷新后再保存以免覆盖他人修改或误清密钥"
                     ),
                 )
+            _check_expected_fields_match(existing, payload.expected_fields)
 
             new_name = payload.name if payload.name is not None else str(existing["name"])
             new_url = (
@@ -569,6 +646,28 @@ def update_endpoint(
             now = utc_now()
             try:
                 with db.write_tx() as conn:
+                    current_row = _fetch_endpoint_row(conn, endpoint_id)
+                    if current_row is None:
+                        raise HTTPException(
+                            status_code=404, detail=f"模型节点不存在: {endpoint_id}"
+                        )
+                    if int(current_row["config_version"]) != old_ver:
+                        raise HTTPException(
+                            status_code=409, detail="模型节点已被并发更新，请刷新后重试"
+                        )
+                    _check_expected_fields_match(current_row, payload.expected_fields)
+                    eff_name = (
+                        payload.name if payload.name is not None else str(current_row["name"])
+                    )
+                    eff_enabled = (
+                        payload.enabled
+                        if payload.enabled is not None
+                        else bool(current_row["enabled"])
+                    )
+                    if bool(current_row["archived"]) and eff_enabled:
+                        raise HTTPException(
+                            status_code=400, detail="已归档退役的模型节点不可重新启用"
+                        )
                     updated_count = conn.execute(
                         """
                         UPDATE endpoints
@@ -578,8 +677,8 @@ def update_endpoint(
                         WHERE endpoint_id = ? AND config_version = ?
                         """,
                         (
-                            new_name,
-                            1 if new_enabled else 0,
+                            eff_name,
+                            1 if eff_enabled else 0,
                             now,
                             endpoint_id,
                             old_ver,
@@ -629,6 +728,17 @@ def update_endpoint(
         now = utc_now()
         try:
             with db.write_tx() as conn:
+                if payload.expected_fields:
+                    current_row = _fetch_endpoint_row(conn, endpoint_id)
+                    if current_row is None:
+                        raise HTTPException(
+                            status_code=404, detail=f"模型节点不存在: {endpoint_id}"
+                        )
+                    if int(current_row["config_version"]) != old_ver:
+                        raise HTTPException(
+                            status_code=409, detail="模型节点已被并发更新，请刷新后重试"
+                        )
+                    _check_expected_fields_match(current_row, payload.expected_fields)
                 updated_count = conn.execute(
                     """
                     UPDATE endpoints
@@ -710,10 +820,53 @@ def update_endpoint(
 
         assert updated_row is not None
         new_ver = int(updated_row["config_version"])
+        _sync_limiter_limit(request, endpoint_id, new_conc, version=new_ver)
 
         # Step 3: Bind new secret or rebind preserved secret (only when base_url is unchanged).
         if payload.api_key is not None:
-            secret_store.set_api_key(endpoint_id, payload.api_key, new_url, new_ver)
+            try:
+                secret_store.set_api_key(endpoint_id, payload.api_key, new_url, new_ver)
+            except (OSError, SecretBindingError) as exc:
+                _sync_limiter_limit(request, endpoint_id, new_conc, version=new_ver)
+                if isinstance(exc, OSError) and is_disk_full(exc):
+                    mark_enospc(request.app.state, request.app.state.config.data_dir)
+                    return JSONResponse(
+                        {
+                            "error_code": "ENOSPC",
+                            "message": (
+                                f"磁盘已满，凭据写入失败；节点配置已保存为 v{new_ver}，"
+                                "请释放空间后重新配置 API Key"
+                            ),
+                            "detail": {
+                                "endpoint_id": endpoint_id,
+                                "config_version": new_ver,
+                                "config_saved": True,
+                                "secret_bound": False,
+                            },
+                        },
+                        status_code=507,
+                    )
+                logger.error(
+                    "Failed to write API key for endpoint %s at v%s",
+                    endpoint_id,
+                    new_ver,
+                    exc_info=exc,
+                )
+                return JSONResponse(
+                    {
+                        "error_code": "INTERNAL_SERVER_ERROR",
+                        "message": (
+                            f"凭据写入失败；节点配置已保存为 v{new_ver}，请重新配置 API Key"
+                        ),
+                        "detail": {
+                            "endpoint_id": endpoint_id,
+                            "config_version": new_ver,
+                            "config_saved": True,
+                            "secret_bound": False,
+                        },
+                    },
+                    status_code=500,
+                )
         elif not url_changed and not payload.clear_api_key and had_key:
             try:
                 secret_store.rebind_api_key_version(
@@ -723,13 +876,150 @@ def update_endpoint(
                     new_config_version=new_ver,
                 )
             except SecretBindingError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+                _sync_limiter_limit(request, endpoint_id, new_conc, version=new_ver)
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"节点配置已保存为 v{new_ver}，但凭据重绑定失败（{exc}），"
+                        "请重新配置 API Key"
+                    ),
+                ) from exc
+            except OSError as exc:
+                still_bound_to_old = False
+                try:
+                    still_bound_to_old = (
+                        secret_store.get_bound_api_key(endpoint_id, old_url, old_ver) is not None
+                    )
+                except (SecretBindingError, OSError):
+                    still_bound_to_old = False
+
+                rolled_back = False
+                if still_bound_to_old:
+                    try:
+                        with db.write_tx() as conn:
+                            rb_count = conn.execute(
+                                """
+                                UPDATE endpoints
+                                SET name = ?,
+                                    base_url = ?,
+                                    model = ?,
+                                    mode = ?,
+                                    parser_profile = ?,
+                                    max_concurrency = ?,
+                                    timeout_sec = ?,
+                                    max_image_edge = ?,
+                                    config_version = ?,
+                                    enabled = ?,
+                                    updated_at = ?
+                                WHERE endpoint_id = ? AND config_version = ?
+                                """,
+                                (
+                                    old_name,
+                                    str(existing["base_url"]),
+                                    old_model,
+                                    old_mode,
+                                    old_parser,
+                                    old_conc,
+                                    old_timeout,
+                                    old_edge,
+                                    old_ver,
+                                    1 if old_enabled else 0,
+                                    str(existing["updated_at"]),
+                                    endpoint_id,
+                                    new_ver,
+                                ),
+                            ).rowcount
+                            rolled_back = rb_count == 1
+                    except (sqlite3.Error, OSError):
+                        rolled_back = False
+
+                if rolled_back:
+                    _sync_limiter_limit(request, endpoint_id, old_conc)
+                    if is_disk_full(exc):
+                        mark_enospc(request.app.state, request.app.state.config.data_dir)
+                        return JSONResponse(
+                            {
+                                "error_code": "ENOSPC",
+                                "message": (
+                                    "磁盘已满，凭据重绑定失败；节点配置已回滚至 "
+                                    f"v{old_ver}，原凭据保持有效"
+                                ),
+                                "detail": {
+                                    "endpoint_id": endpoint_id,
+                                    "config_version": old_ver,
+                                    "rolled_back": True,
+                                },
+                            },
+                            status_code=507,
+                        )
+                    logger.error(
+                        "Failed to rebind API key for endpoint %s; rolled back DB to v%s",
+                        endpoint_id,
+                        old_ver,
+                        exc_info=exc,
+                    )
+                    return JSONResponse(
+                        {
+                            "error_code": "INTERNAL_SERVER_ERROR",
+                            "message": (
+                                "凭据重绑定写入失败；节点配置已回滚至 "
+                                f"v{old_ver}，原凭据保持有效"
+                            ),
+                            "detail": {
+                                "endpoint_id": endpoint_id,
+                                "config_version": old_ver,
+                                "rolled_back": True,
+                            },
+                        },
+                        status_code=500,
+                    )
+
+                _sync_limiter_limit(request, endpoint_id, new_conc, version=new_ver)
+                if is_disk_full(exc):
+                    mark_enospc(request.app.state, request.app.state.config.data_dir)
+                    return JSONResponse(
+                        {
+                            "error_code": "ENOSPC",
+                            "message": (
+                                "磁盘已满，凭据重绑定失败且未能回滚；节点配置已保存为 "
+                                f"v{new_ver}，请释放空间后重新配置 API Key"
+                            ),
+                            "detail": {
+                                "endpoint_id": endpoint_id,
+                                "config_version": new_ver,
+                                "config_saved": True,
+                                "secret_bound": False,
+                                "rolled_back": False,
+                            },
+                        },
+                        status_code=507,
+                    )
+                logger.error(
+                    "Failed to rebind API key for endpoint %s at v%s and rollback did not complete",
+                    endpoint_id,
+                    new_ver,
+                    exc_info=exc,
+                )
+                return JSONResponse(
+                    {
+                        "error_code": "INTERNAL_SERVER_ERROR",
+                        "message": (
+                            "凭据重绑定失败且未能回滚；节点配置已保存为 "
+                            f"v{new_ver}，请重新配置 API Key"
+                        ),
+                        "detail": {
+                            "endpoint_id": endpoint_id,
+                            "config_version": new_ver,
+                            "config_saved": True,
+                            "secret_bound": False,
+                            "rolled_back": False,
+                        },
+                    },
+                    status_code=500,
+                )
 
         updated = _serialize_endpoint(updated_row, secret_store)
-        limiter_pool = getattr(request.app.state, "limiter_pool", None)
-        set_limit = getattr(limiter_pool, "set_limit", None)
-        if callable(set_limit):
-            set_limit(endpoint_id, updated["max_concurrency"])
+        _sync_limiter_limit(request, endpoint_id, updated["max_concurrency"], version=new_ver)
         return updated
 
 
