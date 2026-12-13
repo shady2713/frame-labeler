@@ -8,21 +8,21 @@ const EXPORT_SCOPED_CSS = `
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem 0.75rem;
-  padding: 0.5rem 0.75rem;
+  gap: 0.42rem 0.75rem;
+  padding: 0.58rem 0.85rem;
   border: 1px solid var(--line);
-  border-radius: 0.48rem;
-  background: #f6faf7;
-  font-size: 0.86rem;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  font-size: 0.85rem;
 }
 
 .fl-export-status-strip {
   display: grid;
-  gap: 0.45rem;
-  padding: 0.7rem 0.85rem;
-  border: 1px solid #c2dad0;
-  border-radius: 0.55rem;
-  background: #f2f9f5;
+  gap: 0.5rem;
+  padding: 0.82rem 0.95rem;
+  border: 1px solid var(--ok-border);
+  border-radius: var(--radius-md);
+  background: var(--ok-bg);
 }
 
 .fl-export-primary-actions {
@@ -35,31 +35,38 @@ const EXPORT_SCOPED_CSS = `
 .fl-export-artifact-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
-  gap: 0.45rem 0.65rem;
+  gap: 0.55rem 0.7rem;
 }
 
 .fl-export-artifact-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.45rem 0.65rem;
+  gap: 0.55rem;
+  padding: 0.56rem 0.75rem;
   border: 1px solid var(--line);
-  border-radius: 0.45rem;
+  border-radius: var(--radius-sm);
   background: var(--paper);
   min-width: 0;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.fl-export-artifact-row:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-subtle);
 }
 
 .fl-export-artifact-info {
   display: grid;
-  gap: 0.1rem;
+  gap: 0.14rem;
   min-width: 0;
 }
 
 .fl-export-artifact-name {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.84rem;
-  font-weight: 650;
+  font-family: var(--font-mono);
+  font-size: 0.83rem;
+  font-weight: 640;
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -74,8 +81,9 @@ const EXPORT_SCOPED_CSS = `
 }
 
 .fl-export-artifact-row button {
-  padding: 0.25rem 0.52rem;
-  font-size: 0.78rem;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -100,7 +108,20 @@ function shortPathName(fullPath) {
   return parts[parts.length - 1] || cleaned;
 }
 
-async function copyPathText(fullPath, label, showToast) {
+function flashCopyButton(btn) {
+  if (!btn || btn.dataset.copyFlashing === "true") {
+    return;
+  }
+  const original = btn.textContent;
+  btn.dataset.copyFlashing = "true";
+  btn.textContent = "已复制";
+  window.setTimeout(() => {
+    btn.textContent = original;
+    delete btn.dataset.copyFlashing;
+  }, 1400);
+}
+
+async function copyPathText(fullPath, label, showToast, triggerBtn = null) {
   const value = String(fullPath || "");
   if (!value) {
     return false;
@@ -108,6 +129,7 @@ async function copyPathText(fullPath, label, showToast) {
   try {
     if (navigator?.clipboard && typeof navigator.clipboard.writeText === "function") {
       await navigator.clipboard.writeText(value);
+      flashCopyButton(triggerBtn);
       showToast(`已复制${label}完整路径`, "success");
       return true;
     }
@@ -129,6 +151,7 @@ async function copyPathText(fullPath, label, showToast) {
       ta.remove();
     }
     if (ok) {
+      flashCopyButton(triggerBtn);
       showToast(`已复制${label}完整路径`, "success");
       return true;
     }
@@ -737,7 +760,7 @@ export function mount(container, ctx = {}) {
       zipBtn.dataset.copyPath = String(art.cvat_yolo_ultralytics_zip);
       zipBtn.textContent = `复制 CVAT ZIP 路径（${shortPathName(art.cvat_yolo_ultralytics_zip)}）`;
       zipBtn.addEventListener("click", () =>
-        copyPathText(art.cvat_yolo_ultralytics_zip, "CVAT ZIP ", showToast)
+        copyPathText(art.cvat_yolo_ultralytics_zip, "CVAT ZIP ", showToast, zipBtn)
       );
       primaryActionsRow.appendChild(zipBtn);
     }
@@ -750,7 +773,7 @@ export function mount(container, ctx = {}) {
       dirBtn.dataset.copyPath = String(selectedExport.export_dir);
       dirBtn.textContent = "复制导出目录路径";
       dirBtn.addEventListener("click", () =>
-        copyPathText(selectedExport.export_dir, "导出目录", showToast)
+        copyPathText(selectedExport.export_dir, "导出目录", showToast, dirBtn)
       );
       primaryActionsRow.appendChild(dirBtn);
     }
@@ -845,7 +868,7 @@ export function mount(container, ctx = {}) {
       copyBtn.textContent = "复制路径";
       copyBtn.setAttribute("aria-label", `复制 ${shortPathName(pathValue)} 完整路径`);
       copyBtn.addEventListener("click", () =>
-        copyPathText(pathValue, `${shortPathName(pathValue)} `, showToast)
+        copyPathText(pathValue, ` ${shortPathName(pathValue)} `, showToast, copyBtn)
       );
       row.appendChild(info);
       row.appendChild(copyBtn);
@@ -934,7 +957,7 @@ export function mount(container, ctx = {}) {
         cpBtn.dataset.copyPath = String(item.export_dir);
         cpBtn.textContent = "复制路径";
         cpBtn.addEventListener("click", () =>
-          copyPathText(item.export_dir, "导出目录", showToast)
+          copyPathText(item.export_dir, "导出目录", showToast, cpBtn)
         );
         opGroup.appendChild(cpBtn);
       }

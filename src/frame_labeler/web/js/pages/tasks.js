@@ -16,29 +16,29 @@ const TASKS_STYLE_ID = "fl-tasks-styles";
 const TASKS_SCOPED_CSS = `
 .fl-tasks-workbench {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 21.5rem;
-  gap: 1rem;
+  grid-template-columns: minmax(0, 1fr) 22rem;
+  gap: 1.1rem;
   align-items: start;
 }
 
 .fl-tasks-main {
   min-width: 0;
   display: grid;
-  gap: 0.9rem;
+  gap: 1rem;
 }
 
 .fl-tasks-aside {
   position: sticky;
-  top: 0.75rem;
+  top: 72px;
   align-self: start;
   display: grid;
-  gap: 0.75rem;
+  gap: 12px;
   min-width: 0;
 }
 
 .fl-tasks-summary-list {
   display: grid;
-  gap: 0.32rem;
+  gap: 0.25rem;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -50,8 +50,8 @@ const TASKS_SCOPED_CSS = `
   align-items: baseline;
   justify-content: space-between;
   gap: 0.5rem;
-  padding: 0.28rem 0;
-  border-bottom: 1px dashed var(--line);
+  padding: 0.34rem 0;
+  border-bottom: 1px solid var(--line);
 }
 
 .fl-tasks-summary-row:last-child {
@@ -64,13 +64,15 @@ const TASKS_SCOPED_CSS = `
 }
 
 .fl-tasks-summary-val {
-  font-weight: 600;
+  font-weight: 620;
+  color: var(--ink);
   text-align: right;
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .fl-tasks-summary-val[data-missing="true"] {
-  color: #8c5211;
+  color: var(--warn-ink);
 }
 
 .fl-tasks-summary-val[data-error="true"] {
@@ -80,21 +82,21 @@ const TASKS_SCOPED_CSS = `
 .fl-tasks-est-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.5rem;
+  gap: 0.55rem;
 }
 
 .fl-tasks-est-grid .fl-stat-card {
-  padding: 0.52rem 0.65rem;
+  padding: 0.6rem 0.75rem;
 }
 
 .fl-tasks-est-grid .fl-stat-value {
-  font-size: 1.05rem;
+  font-size: 1.12rem;
 }
 
 .fl-tasks-aside-actions {
   display: grid;
-  gap: 0.5rem;
-  padding-top: 0.65rem;
+  gap: 0.55rem;
+  padding-top: 0.72rem;
   border-top: 1px solid var(--line);
 }
 
@@ -103,18 +105,51 @@ const TASKS_SCOPED_CSS = `
   flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
-  padding-top: 0.45rem;
-  border-top: 1px dashed var(--line);
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
 }
 
 .fl-tasks-sample-row button {
-  flex: 1 1 10rem;
+  flex: 1 1 100%;
+  white-space: nowrap;
+}
+
+.fl-task-name-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  height: auto;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fl-task-name-link:hover:enabled {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.fl-history-jump-btn {
+  border-color: var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.fl-history-jump-btn:hover:enabled {
+  border-color: #a1a1aa;
+  background: var(--surface-subtle);
+  color: var(--ink);
 }
 
 @media (max-width: 1220px) {
   .fl-tasks-workbench {
-    grid-template-columns: minmax(0, 1fr) 18.75rem;
-    gap: 0.85rem;
+    grid-template-columns: minmax(0, 1fr) 19rem;
+    gap: 0.9rem;
   }
 }
 
@@ -335,12 +370,18 @@ export function mount(container, ctx = {}) {
 
   const headActions = document.createElement("div");
   headActions.className = "fl-action-row";
+  const jumpHistoryBtn = document.createElement("button");
+  jumpHistoryBtn.type = "button";
+  jumpHistoryBtn.className = "fl-history-jump-btn";
+  jumpHistoryBtn.textContent = "历史任务 (0)";
+  jumpHistoryBtn.hidden = true;
   const reloadBtn = document.createElement("button");
   reloadBtn.type = "button";
   reloadBtn.textContent = "刷新目录/对象/节点";
   const resetDefaultsBtn = document.createElement("button");
   resetDefaultsBtn.type = "button";
   resetDefaultsBtn.textContent = "重置为全局默认";
+  headActions.appendChild(jumpHistoryBtn);
   headActions.appendChild(reloadBtn);
   headActions.appendChild(resetDefaultsBtn);
   createHead.appendChild(headActions);
@@ -751,6 +792,11 @@ export function mount(container, ctx = {}) {
   const historyCard = document.createElement("section");
   historyCard.className = "panel";
   root.appendChild(historyCard);
+  jumpHistoryBtn.addEventListener("click", () => {
+    if (typeof historyCard.scrollIntoView === "function") {
+      historyCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
 
   const historyHead = document.createElement("div");
   historyHead.className = "fl-section-head";
@@ -1645,6 +1691,8 @@ export function mount(container, ctx = {}) {
 
   function renderTaskHistory() {
     historyTbody.replaceChildren();
+    jumpHistoryBtn.hidden = tasksList.length === 0;
+    jumpHistoryBtn.textContent = `已有 ${tasksList.length} 个任务`;
     if (!tasksList.length) {
       const row = document.createElement("tr");
       const cell = document.createElement("td");
@@ -1660,12 +1708,20 @@ export function mount(container, ctx = {}) {
       const row = document.createElement("tr");
 
       const nameTd = document.createElement("td");
-      const nameStrong = document.createElement("strong");
-      nameStrong.textContent = task.name;
+      const nameLink = document.createElement("button");
+      nameLink.type = "button";
+      nameLink.className = "fl-task-name-link";
+      nameLink.textContent = task.name;
+      nameLink.title = "点击进入任务工作区";
+      nameLink.addEventListener("click", () => {
+        if (openWorkspace) {
+          openWorkspace(task.task_id);
+        }
+      });
       const idNote = document.createElement("div");
       idNote.className = "fl-ep-meta";
       idNote.textContent = task.task_id;
-      nameTd.appendChild(nameStrong);
+      nameTd.appendChild(nameLink);
       nameTd.appendChild(idNote);
       row.appendChild(nameTd);
 

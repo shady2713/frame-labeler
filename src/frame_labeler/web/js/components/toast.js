@@ -1,7 +1,43 @@
 const TOAST_STYLE_ID = "fl-toast-styles";
 const TOAST_REGION_ID = "fl-toast-region";
 const MAX_VISIBLE_TOASTS = 3;
+const SVG_NS = "http://www.w3.org/2000/svg";
 const activeToastDismissers = [];
+
+function createToastIcon(type) {
+  if (typeof document.createElementNS !== "function") {
+    return null;
+  }
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "fl-toast-icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const paths = {
+    success: ["M20 6 9 17l-5-5"],
+    error: ["M12 9v4", "M12 17h.01", "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"],
+    warning: ["M12 9v4", "M12 17h.01", "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"],
+    info: ["M12 16v-4", "M12 8h.01"],
+  };
+  if (type === "info") {
+    const circle = document.createElementNS(SVG_NS, "circle");
+    circle.setAttribute("cx", "12");
+    circle.setAttribute("cy", "12");
+    circle.setAttribute("r", "9");
+    svg.appendChild(circle);
+  }
+  for (const d of paths[type] || paths.info) {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
 
 function ensureToastStyles() {
   if (document.getElementById(TOAST_STYLE_ID)) {
@@ -24,29 +60,44 @@ function ensureToastStyles() {
     ".fl-toast {",
     "  pointer-events: auto;",
     "  display: flex;",
-    "  align-items: flex-start;",
+    "  align-items: center;",
     "  justify-content: space-between;",
-    "  gap: 0.75rem;",
-    "  padding: 0.75rem 0.95rem;",
-    "  border: 1px solid var(--line, #d7dfd7);",
-    "  border-left-width: 4px;",
-    "  border-radius: 0.5rem;",
-    "  background: var(--paper, #fff);",
-    "  color: #192a26;",
-    "  box-shadow: 0 8px 24px rgba(16, 35, 28, 0.14);",
-    "  font-size: 0.9rem;",
+    "  gap: 0.65rem;",
+    "  padding: 0.64rem 0.88rem;",
+    "  border: 1px solid var(--line, #e2e8f0);",
+    "  border-radius: var(--radius-md, 12px);",
+    "  background: rgba(255, 255, 255, 0.96);",
+    "  backdrop-filter: blur(8px);",
+    "  color: var(--ink, #0f172a);",
+    "  box-shadow: var(--shadow-md, 0 12px 28px -6px rgba(15, 23, 42, 0.14));",
+    "  font-size: 0.86rem;",
+    "  line-height: 1.4;",
     "  overflow-wrap: anywhere;",
+    "  animation: fl-toast-in 180ms cubic-bezier(0.22, 1, 0.36, 1);",
     "}",
-    ".fl-toast[data-type='info'] { border-left-color: #24654e; }",
-    ".fl-toast[data-type='success'] { border-left-color: #1e7e57; background: #f2fbf6; }",
-    ".fl-toast[data-type='warning'] { border-left-color: #b87314; background: #fff9eb; }",
-    ".fl-toast[data-type='error'] { border-left-color: #9c3027; background: #fdf2f0; color: #6e1f19; }",
-    ".fl-toast-text { flex: 1; }",
+    "@keyframes fl-toast-in {",
+    "  from { opacity: 0; transform: translateY(-6px) scale(0.985); }",
+    "  to { opacity: 1; transform: translateY(0) scale(1); }",
+    "}",
+    ".fl-toast-icon { width: 1rem; height: 1rem; flex-shrink: 0; }",
+    ".fl-toast[data-type='info'] { border-color: var(--line-strong, #d4d4d8); background: var(--paper, #ffffff); color: var(--ink, #18181b); }",
+    ".fl-toast[data-type='info'] .fl-toast-icon { color: var(--ink-secondary, #52525b); }",
+    ".fl-toast[data-type='success'] { border-color: var(--ok-border, #bbf7d0); background: var(--paper, #ffffff); color: var(--ink, #18181b); }",
+    ".fl-toast[data-type='success'] .fl-toast-icon { color: var(--ok, #16a34a); }",
+    ".fl-toast[data-type='warning'] { border-color: var(--warn-border, #fde68a); background: var(--paper, #ffffff); color: var(--ink, #18181b); }",
+    ".fl-toast[data-type='warning'] .fl-toast-icon { color: var(--warn, #d97706); }",
+    ".fl-toast[data-type='error'] { border-color: var(--danger-border, #fecaca); background: var(--paper, #ffffff); color: var(--danger-ink, #b91c1c); }",
+    ".fl-toast[data-type='error'] .fl-toast-icon { color: var(--danger, #dc2626); }",
+    ".fl-toast-text { flex: 1; font-weight: 520; }",
     ".fl-toast-close {",
-    "  padding: 0.15rem 0.45rem;",
-    "  font-size: 0.8rem;",
-    "  line-height: 1.3;",
+    "  height: 24px;",
+    "  padding: 0 8px;",
+    "  font-size: 12px;",
+    "  line-height: 1;",
     "  flex-shrink: 0;",
+    "  border-color: transparent;",
+    "  background: rgba(29, 33, 41, 0.06);",
+    "  color: inherit;",
     "}",
   ].join("\n");
   document.head.appendChild(style);
@@ -88,6 +139,10 @@ export function showToast(message, type = "info", options = {}) {
   item.dataset.type = normalizedType;
   item.setAttribute("role", normalizedType === "error" ? "alert" : "status");
 
+  const icon = createToastIcon(normalizedType);
+  if (icon) {
+    item.appendChild(icon);
+  }
   const text = document.createElement("span");
   text.className = "fl-toast-text";
   text.textContent = String(message ?? "");

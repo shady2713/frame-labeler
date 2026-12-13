@@ -10,29 +10,29 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const THUMB_SIZE = 320;
 
 const THUMB_PALETTE = [
-  "#1e7e57",
-  "#1b6ca8",
-  "#b85c1b",
-  "#7d3c98",
-  "#c0392b",
-  "#0e7c7b",
-  "#8e6c13",
-  "#34495e",
+  "#165dff",
+  "#00b42a",
+  "#ff7d00",
+  "#722ed1",
+  "#f53f3f",
+  "#0fc6c2",
+  "#f5319d",
+  "#9fdb1d",
 ];
 
 const SCOPED_CSS = `
 .fl-review-root {
   display: grid;
-  gap: 0.75rem;
+  gap: 0.85rem;
 }
 
 .fl-review-toolbar {
   display: grid;
   gap: 0.55rem;
-  padding: 0.65rem 0.8rem;
+  padding: 0.72rem 0.9rem;
   border: 1px solid var(--line);
-  border-radius: 0.55rem;
-  background: #f8fbf9;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
 }
 
 .fl-review-filter-primary {
@@ -43,14 +43,14 @@ const SCOPED_CSS = `
 }
 
 .fl-review-filter-primary select {
-  padding: 0.36rem 0.55rem;
-  font-size: 0.86rem;
+  padding: 0.36rem 0.6rem;
+  font-size: 0.84rem;
   max-width: 13rem;
 }
 
 .fl-review-filter-primary button {
-  padding: 0.36rem 0.62rem;
-  font-size: 0.85rem;
+  padding: 0.36rem 0.68rem;
+  font-size: 0.83rem;
 }
 
 .fl-review-filter-spacer {
@@ -64,8 +64,8 @@ const SCOPED_CSS = `
 .fl-review-more-filters {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
-  gap: 0.55rem 0.75rem;
-  padding-top: 0.55rem;
+  gap: 0.6rem 0.75rem;
+  padding-top: 0.6rem;
   border-top: 1px solid var(--line);
   align-items: end;
 }
@@ -79,55 +79,64 @@ const SCOPED_CSS = `
 }
 
 .fl-review-batch-strip {
-  padding: 0.5rem 0.75rem;
-  border: 1px solid #c2dad0;
-  border-radius: 0.5rem;
-  background: #eff7f3;
+  padding: 0.55rem 0.82rem;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius-md);
+  background: var(--paper);
 }
 
 .fl-review-btn-group {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.38rem;
 }
 
 .fl-review-mode-btn[aria-pressed="true"],
 .fl-review-zoom-btn[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: #eaf4ef;
-  color: var(--accent);
+  border-color: var(--ink);
+  background: var(--ink);
+  color: #ffffff;
+  font-weight: 500;
 }
 
 .fl-review-shortcut-hint {
-  font-size: 0.8rem;
+  font-size: 0.79rem;
   color: var(--muted);
 }
 
 .fl-review-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
-  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
+  gap: 0.85rem;
 }
 
 .fl-review-card {
   display: grid;
   grid-template-rows: auto auto 1fr auto;
-  gap: 0.45rem;
-  padding: 0.6rem;
+  gap: 0.5rem;
+  padding: 0.7rem;
   border: 1px solid var(--line);
-  border-radius: 0.55rem;
+  border-radius: var(--radius-md);
   background: var(--paper);
+  box-shadow: var(--shadow-xs);
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.fl-review-card:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-sm);
 }
 
 .fl-review-card[data-selected="true"] {
   border-color: var(--accent);
-  background: #f3f9f5;
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent-border);
 }
 
 .fl-review-card[data-deleted="true"] {
-  border-color: #dfb4af;
-  background: #fdf7f6;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
 }
 
 .fl-review-card-top {
@@ -142,16 +151,16 @@ const SCOPED_CSS = `
   width: 100%;
   max-height: 15rem;
   aspect-ratio: 16 / 9;
-  border: 1px solid var(--line);
-  border-radius: 0.42rem;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: var(--radius-sm);
   overflow: hidden;
-  background: #101916;
+  background: var(--canvas-bg);
   cursor: pointer;
 }
 
 .fl-review-card[data-deleted="true"] .fl-review-thumb-img {
-  opacity: 0.45;
-  filter: grayscale(0.5);
+  opacity: 0.42;
+  filter: grayscale(0.55);
 }
 
 .fl-review-thumb-img,
@@ -180,15 +189,16 @@ const SCOPED_CSS = `
 .fl-review-card-meta {
   display: grid;
   gap: 0.2rem;
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   color: var(--muted);
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .fl-review-card-title {
-  font-size: 0.85rem;
-  font-weight: 650;
-  color: #192a26;
+  font-size: 0.84rem;
+  font-weight: 640;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
@@ -198,13 +208,13 @@ const SCOPED_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 0.4rem;
-  padding-top: 0.35rem;
+  padding-top: 0.45rem;
   border-top: 1px solid var(--line);
 }
 
 .fl-review-card-actions button {
-  padding: 0.3rem 0.58rem;
-  font-size: 0.82rem;
+  padding: 0.3rem 0.62rem;
+  font-size: 0.8rem;
 }
 
 .fl-review-pager {
@@ -213,13 +223,13 @@ const SCOPED_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 0.55rem;
-  padding-top: 0.6rem;
+  padding-top: 0.65rem;
   border-top: 1px solid var(--line);
 }
 
 .fl-review-detail-shell {
   display: grid;
-  gap: 0.45rem;
+  gap: 0.55rem;
 }
 
 .fl-review-detail-bar {
@@ -227,16 +237,16 @@ const SCOPED_CSS = `
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.35rem 0.6rem;
-  padding: 0.38rem 0.65rem;
+  gap: 0.4rem 0.65rem;
+  padding: 0.48rem 0.75rem;
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  background: #f8fbf9;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
 }
 
 .fl-review-detail-bar button {
-  padding: 0.28rem 0.56rem;
-  font-size: 0.83rem;
+  padding: 0.32rem 0.64rem;
+  font-size: 0.82rem;
 }
 
 .fl-review-detail-meta-strip {
@@ -252,10 +262,12 @@ const SCOPED_CSS = `
   margin: 0;
   font-size: 0.86rem;
   font-weight: 650;
+  color: var(--ink);
   max-width: 24rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--font-mono);
 }
 
 .fl-review-risk-group {
@@ -269,13 +281,13 @@ const SCOPED_CSS = `
 .fl-review-detail-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 23rem;
-  gap: 0.85rem;
+  gap: 0.9rem;
   align-items: start;
 }
 
 .fl-review-canvas-col {
   display: grid;
-  gap: 0.5rem;
+  gap: 0.55rem;
   min-width: 0;
 }
 
@@ -288,23 +300,23 @@ const SCOPED_CSS = `
 }
 
 .fl-review-zoom-btn {
-  padding: 0.22rem 0.48rem;
+  padding: 0.24rem 0.56rem;
   font-size: 0.78rem;
 }
 
 .fl-review-targets-col {
   display: grid;
-  gap: 0.45rem;
+  gap: 0.5rem;
   min-width: 0;
-  padding: 0.65rem 0.75rem;
+  padding: 0.75rem 0.85rem;
   border: 1px solid var(--line);
-  border-radius: 0.55rem;
-  background: #fafcfa;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
 }
 
 .fl-review-target-list {
   display: grid;
-  gap: 0.38rem;
+  gap: 0.4rem;
   max-height: calc(100vh - 20rem);
   overflow-y: auto;
   padding-right: 0.15rem;
@@ -319,87 +331,115 @@ const SCOPED_CSS = `
 
 .fl-target-toggle-btn {
   width: 100%;
+  height: auto;
   display: grid;
-  gap: 0.15rem;
+  gap: 3px;
   text-align: left;
-  padding: 0.42rem 0.58rem;
+  justify-content: stretch;
+  padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 0.42rem;
+  border-radius: var(--radius-sm);
   background: var(--paper);
   font-weight: 500;
-  font-size: 0.85rem;
+  font-size: 13px;
+  line-height: 1.35;
 }
 
 .fl-target-toggle-btn:hover {
-  background: #f2f7f4;
+  border-color: var(--line-strong);
+  background: var(--surface-subtle);
 }
 
 .fl-target-toggle-btn[aria-pressed="true"] {
   border-color: var(--accent);
-  background: #e5f3ec;
+  background: var(--accent-soft);
 }
 
 .fl-target-toggle-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.4rem;
+  gap: 8px;
+}
+
+.fl-target-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fl-target-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  flex-shrink: 0;
 }
 
 .fl-target-toggle-name {
-  font-weight: 650;
-  color: #192a26;
+  font-weight: 600;
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .fl-target-toggle-meta {
-  font-size: 0.76rem;
+  font-size: 12px;
   color: var(--muted);
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .fl-target-gray-btn {
-  padding: 0.28rem 0.46rem;
-  font-size: 0.76rem;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
 .fl-review-sub-section {
   display: grid;
-  gap: 0.5rem;
+  gap: 8px;
 }
 
-@media (max-width: 1220px) {
+@media (max-width: 1260px) {
+  .fl-review-detail-workspace {
+    grid-template-columns: minmax(0, 1fr) 17.5rem;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 960px) {
   .fl-review-detail-workspace {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0.45rem;
+    gap: 10px;
   }
 
   .fl-review-detail-shell .bbox-stage {
-    max-height: min(41vh, 325px);
+    max-height: min(38vh, 290px);
   }
 
   .fl-review-detail-shell .bbox-viewport {
-    max-height: min(42vh, 335px);
+    max-height: min(39vh, 300px);
   }
 
   .fl-review-target-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     max-height: none;
     overflow: visible;
-    gap: 0.3rem 0.45rem;
+    gap: 6px 8px;
   }
 
   .fl-review-targets-col {
-    padding: 0.42rem 0.6rem;
-    gap: 0.32rem;
+    padding: 10px 12px;
+    gap: 6px;
   }
 
   .fl-target-toggle-btn {
-    padding: 0.28rem 0.48rem;
-    font-size: 0.81rem;
+    padding: 6px 8px;
+    font-size: 12px;
   }
 }
 
@@ -579,6 +619,7 @@ export function mount(container, ctx = {}) {
   let lastGridAnchorFrameId = null;
   let currentDetail = null;
   let highlightTargetId = null;
+  let hoverHighlightTargetId = null;
   let detailZoom = 1;
   let moreFiltersOpen = false;
   let conflictNoticeText = "";
@@ -652,6 +693,10 @@ export function mount(container, ctx = {}) {
   summaryText.className = "muted-note";
   summaryText.textContent = "暂无任务";
 
+  const reviewProgressBadge = document.createElement("span");
+  reviewProgressBadge.className = "fl-status-badge";
+  reviewProgressBadge.hidden = true;
+
   const moreFiltersBtn = document.createElement("button");
   moreFiltersBtn.type = "button";
   moreFiltersBtn.setAttribute("aria-expanded", "false");
@@ -686,6 +731,7 @@ export function mount(container, ctx = {}) {
   const primaryRight = document.createElement("div");
   primaryRight.className = "fl-review-filter-spacer";
   primaryRight.appendChild(summaryText);
+  primaryRight.appendChild(reviewProgressBadge);
   primaryRight.appendChild(moreFiltersBtn);
   primaryRight.appendChild(resetFiltersBtn);
   primaryRight.appendChild(refreshBtn);
@@ -770,7 +816,23 @@ export function mount(container, ctx = {}) {
 
   const shortcutHint = document.createElement("span");
   shortcutHint.className = "fl-review-shortcut-hint";
-  shortcutHint.textContent = "快捷键：Del / X 排除所选帧 · Z 撤销";
+  const kbdDel = document.createElement("kbd");
+  kbdDel.textContent = "Del";
+  const kbdX = document.createElement("kbd");
+  kbdX.textContent = "X";
+  const kbdZ = document.createElement("kbd");
+  kbdZ.textContent = "Z";
+  for (const part of [
+    document.createTextNode("快捷键："),
+    kbdDel,
+    document.createTextNode(" / "),
+    kbdX,
+    document.createTextNode(" 排除所选帧 · "),
+    kbdZ,
+    document.createTextNode(" 撤销"),
+  ]) {
+    shortcutHint.appendChild(part);
+  }
 
   actionStrip.appendChild(batchControls);
   actionStrip.appendChild(shortcutHint);
@@ -1074,9 +1136,11 @@ export function mount(container, ctx = {}) {
       renderBboxViewer(bboxHost, null);
       return;
     }
+    const effectiveHighlightId =
+      hoverHighlightTargetId !== null ? hoverHighlightTargetId : highlightTargetId;
     renderBboxViewer(bboxHost, currentDetail, {
       showFiltered: showFilteredCheckbox.checked,
-      highlightTargetId,
+      highlightTargetId: effectiveHighlightId,
       zoom: detailZoom,
       maxHeight: getCanvasMaxHeight(),
     });
@@ -1135,6 +1199,7 @@ export function mount(container, ctx = {}) {
 
     if (!hasTask) {
       summaryText.textContent = "暂无任务";
+      reviewProgressBadge.hidden = true;
       emptyHost.hidden = false;
       emptyHost.textContent = "请先在顶部选择一个任务，再进行复核。";
       gridPane.hidden = true;
@@ -1262,6 +1327,25 @@ export function mount(container, ctx = {}) {
     gridContainer.replaceChildren();
     summaryText.textContent =
       `共 ${totalFrames} 帧 · 第 ${totalPages > 0 ? page : 0} / ${totalPages} 页`;
+    if (framesList.length > 0) {
+      const reviewedInPage = framesList.filter(
+        (f) =>
+          !f.needs_re_review &&
+          f.reviewed_revision !== null &&
+          f.reviewed_revision !== undefined
+      ).length;
+      reviewProgressBadge.hidden = false;
+      reviewProgressBadge.textContent = `本页已复核 ${reviewedInPage}/${framesList.length}`;
+      if (reviewedInPage === framesList.length) {
+        reviewProgressBadge.dataset.tone = "ok";
+      } else if (reviewedInPage > 0) {
+        reviewProgressBadge.dataset.tone = "info";
+      } else {
+        delete reviewProgressBadge.dataset.tone;
+      }
+    } else {
+      reviewProgressBadge.hidden = true;
+    }
     pagerInfo.textContent =
       `当前第 ${totalPages > 0 ? page : 0} / ${totalPages} 页，共匹配 ${totalFrames} 帧`;
     prevPageBtn.disabled = page <= 1;
@@ -1626,16 +1710,24 @@ export function mount(container, ctx = {}) {
 
         const topRow = document.createElement("span");
         topRow.className = "fl-target-toggle-top";
+        const nameWrap = document.createElement("span");
+        nameWrap.className = "fl-target-name-wrap";
+        const swatch = document.createElement("span");
+        swatch.className = "fl-target-swatch";
+        swatch.style.background = colorForTarget(tid);
+        swatch.setAttribute("aria-hidden", "true");
         const nameSpan = document.createElement("span");
         nameSpan.className = "fl-target-toggle-name";
         nameSpan.textContent = t.name;
         nameSpan.title = t.group_name ? `${t.name}（${t.group_name}）` : t.name;
+        nameWrap.appendChild(swatch);
+        nameWrap.appendChild(nameSpan);
         const pill = document.createElement("span");
         pill.className = "label-pill";
         pill.dataset.state = t.status;
         pill.textContent = primaryText;
         pill.title = `原始判定值: ${rawText}`;
-        topRow.appendChild(nameSpan);
+        topRow.appendChild(nameWrap);
         topRow.appendChild(pill);
 
         const metaSpan = document.createElement("span");
@@ -1648,7 +1740,20 @@ export function mount(container, ctx = {}) {
 
         toggleBtn.appendChild(topRow);
         toggleBtn.appendChild(metaSpan);
+        toggleBtn.addEventListener("mouseenter", () => {
+          if (hoverHighlightTargetId !== t.target_id) {
+            hoverHighlightTargetId = t.target_id;
+            renderCanvasOnly();
+          }
+        });
+        toggleBtn.addEventListener("mouseleave", () => {
+          if (hoverHighlightTargetId !== null) {
+            hoverHighlightTargetId = null;
+            renderCanvasOnly();
+          }
+        });
         toggleBtn.addEventListener("click", () => {
+          hoverHighlightTargetId = null;
           highlightTargetId = isHighlighted ? null : t.target_id;
           renderDetailView({ restoreTargetId: tid });
         });
@@ -1831,6 +1936,7 @@ export function mount(container, ctx = {}) {
     lastGridAnchorFrameId = Number(frameId);
     viewMode = "detail";
     highlightTargetId = null;
+    hoverHighlightTargetId = null;
     conflictNoticeText = "";
     conflictNoticeFrameId = null;
     updateViewVisibility();
@@ -1916,6 +2022,7 @@ export function mount(container, ctx = {}) {
       }
       if (clearHighlightOnSuccess) {
         highlightTargetId = null;
+        hoverHighlightTargetId = null;
       }
 
       // Prune selection to frame IDs visible on current page.
@@ -2151,6 +2258,7 @@ export function mount(container, ctx = {}) {
     const nextIdx = idx + delta;
     if (nextIdx >= 0 && nextIdx < framesList.length) {
       highlightTargetId = null;
+      hoverHighlightTargetId = null;
       await loadFrameDetail(framesList[nextIdx].frame_id);
       return;
     }
@@ -2401,6 +2509,7 @@ export function mount(container, ctx = {}) {
   clearHighlightBtn.addEventListener("click", () => {
     const prevId = highlightTargetId;
     highlightTargetId = null;
+    hoverHighlightTargetId = null;
     renderDetailView({
       restoreTargetId: prevId !== null ? String(prevId) : null,
       focusFallback: targetListEl.querySelector(".fl-target-toggle-btn") || backToGridBtn,
@@ -2434,6 +2543,7 @@ export function mount(container, ctx = {}) {
       lastGridAnchorFrameId = null;
       currentDetail = null;
       highlightTargetId = null;
+      hoverHighlightTargetId = null;
       detailZoom = 1;
       syncZoomButtons();
       moreFiltersOpen = false;
