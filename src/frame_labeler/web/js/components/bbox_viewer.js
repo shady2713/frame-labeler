@@ -1,17 +1,17 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const TARGET_PALETTE = [
-  "#1e7e57",
-  "#1b6ca8",
-  "#b85c1b",
-  "#7d3c98",
-  "#c0392b",
-  "#0e7c7b",
-  "#8e6c13",
-  "#34495e",
+  "#165dff",
+  "#00b42a",
+  "#ff7d00",
+  "#722ed1",
+  "#f53f3f",
+  "#0fc6c2",
+  "#f5319d",
+  "#9fdb1d",
 ];
 
-function colorForTarget(targetId) {
+export function colorForTarget(targetId) {
   let hash = 0;
   const text = String(targetId ?? "");
   for (let i = 0; i < text.length; i += 1) {
@@ -46,6 +46,129 @@ function createSvgElement(tag, attrs = {}) {
   return el;
 }
 
+export function renderBboxOverlayIntoSvg(svg, width, height, detections = [], options = {}) {
+  if (!svg) {
+    return;
+  }
+  svg.replaceChildren();
+  const safeW = Number(width || 0);
+  const safeH = Number(height || 0);
+  if (safeW <= 0 || safeH <= 0) {
+    return;
+  }
+  svg.setAttribute("viewBox", `0 0 ${safeW} ${safeH}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+  svg.setAttribute("aria-label", `检测框叠加层 (${safeW}x${safeH})`);
+
+  const showFiltered = Boolean(options.showFiltered);
+  const highlightTargetId = options.highlightTargetId ?? null;
+  const onlyTargetId = options.onlyTargetId ?? null;
+  const strokeWidth = Math.max(1.5, Math.min(safeW, safeH) * 0.0035);
+  const fontSize = Math.max(12, Math.min(safeW, safeH) * 0.024);
+
+  const items = Array.isArray(detections) ? detections : [];
+  for (const det of items) {
+    const isFiltered = det.filtered_reason !== null && det.filtered_reason !== undefined;
+    const isSuppressed = det.suppressed_by !== null && det.suppressed_by !== undefined;
+    if (isSuppressed) {
+      continue;
+    }
+    if (isFiltered && !showFiltered) {
+      continue;
+    }
+    if (
+      onlyTargetId !== null &&
+      String(det.target_id) !== String(onlyTargetId) &&
+      String(det.target_name || "") !== String(onlyTargetId)
+    ) {
+      continue;
+    }
+    const w = Number(det.w || 0);
+    const h = Number(det.h || 0);
+    if (w <= 0 || h <= 0) {
+      continue;
+    }
+
+    const x = Number(det.x || 0);
+    const y = Number(det.y || 0);
+    const color = isFiltered ? "#94a3b8" : colorForTarget(det.target_id);
+    const isHighlighted =
+      highlightTargetId !== null &&
+      (String(det.target_id) === String(highlightTargetId) ||
+        String(det.target_name || "") === String(highlightTargetId));
+    const isDimmed = highlightTargetId !== null && !isHighlighted;
+
+    const group = createSvgElement("g", {
+      class: isFiltered ? "bbox-item bbox-filtered" : "bbox-item bbox-valid",
+      opacity: isDimmed ? "0.24" : "1",
+    });
+
+    const rectAttrs = {
+      x,
+      y,
+      width: w,
+      height: h,
+      rx: Math.max(1, strokeWidth * 0.6),
+      fill: isFiltered ? "rgba(148, 163, 184, 0.14)" : color,
+      "fill-opacity": isFiltered ? "1" : isHighlighted ? "0.14" : "0.05",
+      stroke: color,
+      "stroke-width": isHighlighted ? strokeWidth * 1.35 : strokeWidth,
+    };
+    if (isFiltered) {
+      rectAttrs["stroke-dasharray"] = `${strokeWidth * 3} ${strokeWidth * 2}`;
+    }
+    group.appendChild(createSvgElement("rect", rectAttrs));
+
+    const labelParts = [String(det.target_name || det.target_id)];
+    if (det.confidence !== null && det.confidence !== undefined) {
+      labelParts.push(Number(det.confidence).toFixed(2));
+    }
+    if (isFiltered) {
+      labelParts.push(`[${det.filtered_reason}]`);
+    }
+    const labelText = labelParts.join(" ");
+
+    const labelY =
+      y > fontSize * 1.4 ? y - fontSize * 0.35 : Math.min(safeH - 4, y + fontSize * 1.1);
+    const textBgHeight = fontSize * 1.25;
+    let estUnits = 0;
+    for (const ch of labelText) {
+      estUnits += ch.codePointAt(0) > 0x2e7f ? 1.05 : 0.62;
+    }
+    const textBgWidth = Math.min(
+      safeW,
+      Math.max(fontSize * 3, estUnits * fontSize + fontSize * 0.5)
+    );
+    const bgX = Math.max(0, Math.min(x, width - textBgWidth));
+    const bgY = labelY - fontSize * 0.95;
+
+    group.appendChild(
+      createSvgElement("rect", {
+        x: bgX,
+        y: Math.max(0, bgY),
+        width: textBgWidth,
+        height: textBgHeight,
+        rx: Math.max(2, fontSize * 0.2),
+        fill: color,
+        "fill-opacity": "0.92",
+      })
+    );
+
+    const label = createSvgElement("text", {
+      x: bgX + fontSize * 0.25,
+      y: Math.max(fontSize * 0.95, labelY),
+      fill: "#ffffff",
+      "font-size": fontSize,
+      "font-family": 'system-ui, "Noto Sans CJK SC", sans-serif',
+      "font-weight": "600",
+    });
+    label.textContent = labelText;
+    group.appendChild(label);
+
+    svg.appendChild(group);
+  }
+}
+
 export function renderBboxViewer(container, frameDetail, options = {}) {
   container.replaceChildren();
 
@@ -69,6 +192,7 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
 
   const showFiltered = Boolean(options.showFiltered);
   const highlightTargetId = options.highlightTargetId ?? null;
+  const onlyTargetId = options.onlyTargetId ?? null;
   const zoom =
     typeof options.zoom === "number" && Number.isFinite(options.zoom) && options.zoom > 0
       ? options.zoom
@@ -102,96 +226,11 @@ export function renderBboxViewer(container, frameDetail, options = {}) {
     "aria-label": `检测框叠加层 (${width}x${height})`,
   });
 
-  const strokeWidth = Math.max(1.5, Math.min(width, height) * 0.0035);
-  const fontSize = Math.max(12, Math.min(width, height) * 0.024);
-
-  const detections = Array.isArray(frameDetail.detections) ? frameDetail.detections : [];
-  for (const det of detections) {
-    const isFiltered = det.filtered_reason !== null && det.filtered_reason !== undefined;
-    const isSuppressed = det.suppressed_by !== null && det.suppressed_by !== undefined;
-    if (isSuppressed) {
-      continue;
-    }
-    if (isFiltered && !showFiltered) {
-      continue;
-    }
-    const w = Number(det.w || 0);
-    const h = Number(det.h || 0);
-    if (w <= 0 || h <= 0) {
-      continue;
-    }
-
-    const x = Number(det.x || 0);
-    const y = Number(det.y || 0);
-    const color = isFiltered ? "#6e7b75" : colorForTarget(det.target_id);
-    const isDimmed =
-      highlightTargetId !== null && String(det.target_id) !== String(highlightTargetId);
-
-    const group = createSvgElement("g", {
-      class: isFiltered ? "bbox-item bbox-filtered" : "bbox-item bbox-valid",
-      opacity: isDimmed ? "0.28" : "1",
-    });
-
-    const rectAttrs = {
-      x,
-      y,
-      width: w,
-      height: h,
-      fill: isFiltered ? "rgba(110, 123, 117, 0.10)" : "none",
-      stroke: color,
-      "stroke-width": strokeWidth,
-    };
-    if (isFiltered) {
-      rectAttrs["stroke-dasharray"] = `${strokeWidth * 3} ${strokeWidth * 2}`;
-    }
-    group.appendChild(createSvgElement("rect", rectAttrs));
-
-    const labelParts = [String(det.target_name || det.target_id)];
-    if (det.confidence !== null && det.confidence !== undefined) {
-      labelParts.push(Number(det.confidence).toFixed(2));
-    }
-    if (isFiltered) {
-      labelParts.push(`[${det.filtered_reason}]`);
-    }
-    const labelText = labelParts.join(" ");
-
-    const labelY = y > fontSize * 1.4 ? y - fontSize * 0.35 : Math.min(height - 4, y + fontSize * 1.1);
-    const textBgHeight = fontSize * 1.25;
-    let estUnits = 0;
-    for (const ch of labelText) {
-      estUnits += ch.codePointAt(0) > 0x2e7f ? 1.05 : 0.62;
-    }
-    const textBgWidth = Math.min(
-      width,
-      Math.max(fontSize * 3, estUnits * fontSize + fontSize * 0.5)
-    );
-    const bgX = Math.max(0, Math.min(x, width - textBgWidth));
-    const bgY = labelY - fontSize * 0.95;
-
-    group.appendChild(
-      createSvgElement("rect", {
-        x: bgX,
-        y: Math.max(0, bgY),
-        width: textBgWidth,
-        height: textBgHeight,
-        fill: color,
-        "fill-opacity": "0.86",
-      })
-    );
-
-    const label = createSvgElement("text", {
-      x: bgX + fontSize * 0.25,
-      y: Math.max(fontSize * 0.95, labelY),
-      fill: "#ffffff",
-      "font-size": fontSize,
-      "font-family": 'system-ui, "Noto Sans CJK SC", sans-serif',
-      "font-weight": "600",
-    });
-    label.textContent = labelText;
-    group.appendChild(label);
-
-    svg.appendChild(group);
-  }
+  renderBboxOverlayIntoSvg(svg, width, height, frameDetail.detections, {
+    showFiltered,
+    highlightTargetId,
+    onlyTargetId,
+  });
 
   stage.appendChild(img);
   stage.appendChild(svg);

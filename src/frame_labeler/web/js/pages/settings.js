@@ -114,55 +114,61 @@ function ensureSettingsStyles() {
   const style = document.createElement("style");
   style.id = SETTINGS_STYLE_ID;
   style.textContent = [
-    ".fl-settings-stack { display: grid; gap: 1rem; }",
-    ".fl-settings-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 0.9rem; margin-bottom: 0.7rem; }",
-    ".fl-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }",
-    ".fl-service-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.55rem 0.9rem; padding: 0.65rem 0.85rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.5rem; background: #f8fbf9; }",
-    ".fl-service-item { display: grid; gap: 0.14rem; min-width: 0; }",
-    ".fl-service-item dt { font-size: 0.78rem; color: var(--muted, #506158); }",
-    ".fl-service-item dd { margin: 0; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }",
-    ".fl-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr)); gap: 0.7rem 0.95rem; margin-top: 0.65rem; }",
-    ".fl-field { display: grid; gap: 0.26rem; align-content: start; }",
-    ".fl-field label { font-size: 0.84rem; color: var(--muted, #506158); font-weight: 600; }",
+    ".fl-settings-stack { display: grid; gap: 16px; }",
+    ".fl-settings-anchors { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--line, #e4e4e7); }",
+    ".fl-settings-anchor-label { display: none; }",
+    ".fl-settings-anchor-btn { height: 28px; padding: 0 10px; border-radius: var(--radius-sm, 5px); border: 1px solid transparent; background: transparent; color: var(--ink-secondary, #52525b); font-size: 13px; font-weight: 500; }",
+    ".fl-settings-anchor-btn:hover:enabled { border-color: transparent; background: var(--surface-muted, #f0f0f2); color: var(--ink, #18181b); }",
+    ".fl-settings-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--line-light, #f0f0f2); }",
+    ".fl-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }",
+    ".fl-service-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0; margin: 0; border: 1px solid var(--line, #e4e4e7); border-radius: var(--radius-md, 6px); overflow: hidden; background: var(--paper, #ffffff); }",
+    ".fl-service-item { display: block; min-width: 0; padding: 12px 16px; border-right: 1px solid var(--line-light, #f0f0f2); border-bottom: 1px solid var(--line-light, #f0f0f2); background: var(--paper, #ffffff); }",
+    ".fl-service-item-body { display: grid; gap: 4px; min-width: 0; }",
+    ".fl-service-item dt { font-size: 12px; font-weight: 500; color: var(--muted, #71717a); }",
+    ".fl-service-item dd { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink, #18181b); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }",
+    ".fl-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 14px 16px; margin-top: 10px; }",
+    ".fl-field { display: grid; gap: 6px; align-content: start; }",
+    ".fl-field label { font-size: 13px; color: var(--ink-secondary, #4e5969); font-weight: 500; }",
     ".fl-field input[type='text'], .fl-field input[type='url'], .fl-field input[type='password'], .fl-field input[type='number'], .fl-field select {",
-    "  width: 100%; padding: 0.44rem 0.62rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; background: var(--paper, #fff); color: inherit; font: inherit;",
+    "  width: 100%; height: 32px; padding: 0 11px; border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-sm, 6px); background: var(--paper, #fff); color: var(--ink, #1d2129); font: inherit; font-size: 13px;",
     "}",
-    ".fl-field input[aria-invalid='true'], .fl-field select[aria-invalid='true'] { border-color: var(--danger, #9c3027); background: #fff9f8; }",
-    ".fl-fieldset { border: 1px solid var(--line, #d7dfd7); border-radius: 0.58rem; padding: 0.8rem 0.95rem; margin-top: 0.85rem; }",
-    ".fl-fieldset legend { padding: 0 0.4rem; font-weight: 650; font-size: 0.92rem; }",
-    ".fl-threshold-subgroup { display: grid; gap: 0.4rem; padding-top: 0.55rem; border-top: 1px dashed var(--line, #d7dfd7); }",
+    ".fl-field input[aria-invalid='true'], .fl-field select[aria-invalid='true'] { border-color: var(--danger, #f53f3f); background: var(--danger-bg, #ffece8); }",
+    ".fl-fieldset { border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-md, 8px); padding: 14px 16px; margin-top: 14px; background: var(--surface-subtle, #f7f8fa); }",
+    ".fl-fieldset legend { padding: 0 6px; font-weight: 600; font-size: 13px; color: var(--ink, #1d2129); }",
+    ".fl-threshold-subgroup { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line, #e5e6eb); }",
     ".fl-threshold-subgroup:first-child { padding-top: 0; border-top: none; }",
-    ".fl-threshold-subgroup-title { font-size: 0.84rem; font-weight: 650; color: #1f352e; }",
-    ".fl-params-save-bar { position: sticky; bottom: 0.5rem; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem; margin-top: 0.9rem; padding: 0.6rem 0.85rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.55rem; background: rgba(250, 252, 250, 0.96); box-shadow: 0 4px 14px rgba(16, 35, 28, 0.08); }",
-    ".fl-params-save-bar[data-dirty='true'] { border-color: var(--accent, #24654e); background: rgba(240, 249, 244, 0.98); }",
-    ".fl-root-list { list-style: none; margin: 0.65rem 0; padding: 0; display: grid; gap: 0.4rem; }",
-    ".fl-root-item { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.45rem 0.7rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.45rem; background: #fafcfa; }",
+    ".fl-threshold-subgroup-title { font-size: 13px; font-weight: 600; color: var(--ink, #1d2129); }",
+    ".fl-params-save-bar { position: sticky; bottom: 12px; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; padding: 10px 16px; border: 1px solid var(--line, #e4e4e7); border-radius: var(--radius-md, 6px); background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(8px); box-shadow: var(--shadow-md); transition: border-color 140ms ease; }",
+    ".fl-params-save-bar[data-dirty='true'] { border-color: var(--ink, #18181b); background: var(--paper, #ffffff); }",
+    ".fl-root-list { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 8px; }",
+    ".fl-root-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-sm, 6px); background: var(--surface-subtle, #f7f8fa); }",
     ".fl-root-item > button { white-space: nowrap; flex-shrink: 0; }",
-    ".fl-root-path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; }",
-    ".fl-root-add { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.55rem; }",
-    ".fl-root-add input { flex: 1; min-width: 15rem; padding: 0.46rem 0.66rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; font: inherit; }",
-    ".fl-table-wrap { overflow-x: auto; }",
+    ".fl-root-path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12.5px; color: var(--ink-secondary, #4e5969); }",
+    ".fl-root-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }",
+    ".fl-root-add input { flex: 1; min-width: 240px; height: 32px; padding: 0 11px; border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-sm, 6px); background: var(--paper, #fff); font: inherit; font-size: 13px; }",
+    ".fl-table-wrap { overflow-x: auto; border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-md, 8px); margin-top: 10px; }",
+    ".fl-table-wrap .data-table { margin-top: 0; }",
     ".fl-table-wrap .data-table th { white-space: nowrap; }",
-    ".fl-ep-badges { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.25rem; }",
-    ".fl-badge { display: inline-block; padding: 0.1rem 0.44rem; border-radius: 0.3rem; font-size: 0.75rem; font-weight: 600; background: #eef3ef; color: #2b473c; }",
-    ".fl-badge[data-tone='ok'] { background: #dff3e8; color: #16593f; }",
-    ".fl-badge[data-tone='warn'] { background: #fff3d6; color: #7c4d0f; }",
-    ".fl-badge[data-tone='muted'] { background: #ecefed; color: #54635c; }",
-    ".fl-badge[data-tone='danger'] { background: #fbedea; color: #8c271f; }",
-    ".fl-ep-ops { display: flex; flex-wrap: wrap; align-items: center; gap: 0.36rem; }",
-    ".fl-ep-ops button { padding: 0.3rem 0.58rem; font-size: 0.82rem; }",
+    ".fl-table-wrap .fl-root-path { min-width: 14rem; word-break: normal; overflow-wrap: break-word; }",
+    ".fl-ep-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }",
+    ".fl-badge { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border: 1px solid var(--line, #e4e4e7); border-radius: var(--radius-xs, 3px); font-size: 11.5px; font-weight: 500; background: var(--surface-subtle, #f5f5f6); color: var(--ink-secondary, #52525b); }",
+    ".fl-badge[data-tone='ok'] { background: var(--ok-bg, #f0fdf4); border-color: var(--ok-border, #bbf7d0); color: var(--ok-ink, #15803d); }",
+    ".fl-badge[data-tone='warn'] { background: var(--warn-bg, #fffbeb); border-color: var(--warn-border, #fde68a); color: var(--warn-ink, #b45309); }",
+    ".fl-badge[data-tone='muted'] { background: var(--surface-subtle, #f5f5f6); border-color: var(--line, #e4e4e7); color: var(--muted, #71717a); }",
+    ".fl-badge[data-tone='danger'] { background: var(--danger-bg, #fef2f2); border-color: var(--danger-border, #fecaca); color: var(--danger-ink, #b91c1c); }",
+    ".fl-ep-ops { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }",
     ".fl-ep-more { position: relative; display: inline-block; }",
-    ".fl-ep-more > summary { list-style: none; cursor: pointer; padding: 0.3rem 0.56rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.42rem; background: var(--paper, #fff); font-size: 0.82rem; font-weight: 650; user-select: none; }",
+    ".fl-ep-more > summary { list-style: none; cursor: pointer; height: 26px; display: inline-flex; align-items: center; padding: 0 8px; border: 1px solid transparent; border-radius: var(--radius-sm, 6px); background: transparent; color: var(--ink-secondary, #4e5969); font-size: 13px; font-weight: 500; user-select: none; transition: background-color 140ms ease, color 140ms ease; }",
     ".fl-ep-more > summary::-webkit-details-marker { display: none; }",
-    ".fl-ep-more > summary:hover { background: #edf1ec; }",
-    ".fl-ep-more-menu { display: flex; flex-wrap: wrap; gap: 0.32rem; margin-top: 0.32rem; padding: 0.35rem; border: 1px solid var(--line, #d7dfd7); border-radius: 0.45rem; background: #fafcfa; }",
-    ".fl-probe-result { margin-top: 0.3rem; font-size: 0.79rem; overflow-wrap: anywhere; color: var(--muted, #506158); }",
-    ".fl-probe-result[data-ok='true'] { color: #16593f; font-weight: 600; }",
-    ".fl-probe-result[data-ok='false'] { color: #9c3027; font-weight: 600; }",
-    ".fl-ep-dialog { width: min(38rem, calc(100% - 2rem)); }",
-    ".fl-ep-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.75rem 0.9rem; margin: 0.9rem 0; }",
+    ".fl-ep-more > summary:hover { background: var(--surface-hover, #f2f3f5); color: var(--ink, #1d2129); }",
+    ".fl-ep-more-menu { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; padding: 6px; border: 1px solid var(--line, #e5e6eb); border-radius: var(--radius-sm, 6px); background: var(--paper, #fff); box-shadow: var(--shadow-md); }",
+    ".fl-probe-result { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; color: var(--muted, #86909c); font-variant-numeric: tabular-nums; }",
+    ".fl-probe-result[data-ok='true'] { color: var(--ok-ink, #009a29); font-weight: 500; }",
+    ".fl-probe-result[data-ok='false'] { color: var(--danger, #f53f3f); font-weight: 500; }",
+    ".fl-ep-dialog { width: min(560px, calc(100% - 32px)); }",
+    ".fl-ep-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 16px; margin: 16px 0; }",
     ".fl-ep-full { grid-column: 1 / -1; }",
-    ".fl-picker-wrap { margin-top: 0.85rem; }",
+    ".fl-picker-wrap { margin-top: 14px; }",
   ].join("\n");
   document.head.appendChild(style);
 }
@@ -277,6 +283,28 @@ export function mount(container, ctx = {}) {
   root.className = "fl-settings-stack";
   container.appendChild(root);
 
+  const anchorBar = document.createElement("nav");
+  anchorBar.className = "fl-settings-anchors";
+  anchorBar.setAttribute("aria-label", "设置分区快速跳转");
+  const anchorLabel = document.createElement("span");
+  anchorLabel.className = "fl-settings-anchor-label";
+  anchorLabel.textContent = "快速跳转：";
+  anchorBar.appendChild(anchorLabel);
+  root.appendChild(anchorBar);
+
+  function addSectionAnchor(label, targetEl) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fl-settings-anchor-btn";
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      if (typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+    anchorBar.appendChild(btn);
+  }
+
   // ---------------------------------------------------------------------------
   // Section 1: Compact Service Summary & Graceful Shutdown
   // ---------------------------------------------------------------------------
@@ -323,6 +351,8 @@ export function mount(container, ctx = {}) {
   ]) {
     const item = document.createElement("div");
     item.className = "fl-service-item";
+    const body = document.createElement("div");
+    body.className = "fl-service-item-body";
     const dt = document.createElement("dt");
     dt.textContent = title;
     const dd = document.createElement("dd");
@@ -330,7 +360,7 @@ export function mount(container, ctx = {}) {
       dd.style.display = "flex";
       dd.style.flexWrap = "wrap";
       dd.style.alignItems = "center";
-      dd.style.gap = "0.4rem";
+      dd.style.gap = "6px";
       const addrSpan = document.createElement("span");
       addrSpan.textContent = "—";
       statusValues[key] = addrSpan;
@@ -340,12 +370,14 @@ export function mount(container, ctx = {}) {
       dd.textContent = "—";
       statusValues[key] = dd;
     }
-    item.appendChild(dt);
-    item.appendChild(dd);
+    body.appendChild(dt);
+    body.appendChild(dd);
+    item.appendChild(body);
     serviceDetails.appendChild(item);
   }
   servicePanel.appendChild(serviceDetails);
   root.appendChild(servicePanel);
+  addSectionAnchor("服务概要", servicePanel);
 
   function clearStatusTimer() {
     if (statusTimer !== null) {
@@ -529,6 +561,7 @@ export function mount(container, ctx = {}) {
 
   const epAddBtn = document.createElement("button");
   epAddBtn.type = "button";
+  epAddBtn.className = "btn-primary";
   epAddBtn.textContent = "新增节点";
   epHeaderActions.appendChild(epAddBtn);
 
@@ -559,6 +592,7 @@ export function mount(container, ctx = {}) {
   epTableWrap.appendChild(epTable);
   endpointPanel.appendChild(epTableWrap);
   root.appendChild(endpointPanel);
+  addSectionAnchor("模型节点池", endpointPanel);
 
   function renderEndpointsTable() {
     epTbody.replaceChildren();
@@ -983,6 +1017,7 @@ export function mount(container, ctx = {}) {
     cancelBtn.addEventListener("click", () => dialog.close());
     const saveBtn = document.createElement("button");
     saveBtn.type = "submit";
+    saveBtn.className = "btn-primary";
     saveBtn.textContent = isEdit ? "保存修改" : "创建节点";
     actions.appendChild(cancelBtn);
     actions.appendChild(saveBtn);
@@ -1140,6 +1175,7 @@ export function mount(container, ctx = {}) {
   rootsHeader.appendChild(rootsTitle);
   const saveRootsBtn = document.createElement("button");
   saveRootsBtn.type = "button";
+  saveRootsBtn.className = "btn-primary";
   saveRootsBtn.textContent = "保存白名单";
   rootsHeader.appendChild(saveRootsBtn);
   rootsPanel.appendChild(rootsHeader);
@@ -1176,6 +1212,7 @@ export function mount(container, ctx = {}) {
   pickerWrap.appendChild(dirPicker.element);
   rootsPanel.appendChild(pickerWrap);
   root.appendChild(rootsPanel);
+  addSectionAnchor("视频目录白名单", rootsPanel);
 
   function renderRootsList() {
     rootsListEl.replaceChildren();
@@ -1268,6 +1305,7 @@ export function mount(container, ctx = {}) {
   // ---------------------------------------------------------------------------
   const paramsPanel = document.createElement("section");
   paramsPanel.className = "panel";
+  addSectionAnchor("全局默认参数", paramsPanel);
 
   const paramsForm = document.createElement("form");
   paramsForm.noValidate = true;

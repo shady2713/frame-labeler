@@ -10,7 +10,41 @@ const byId = (id) => document.getElementById(id);
 const navLinks = [...document.querySelectorAll("nav a")];
 const pageTitle = byId("page-title");
 const connection = byId("connection");
+const sidebarCollapseBtn = byId("sidebar-collapse-btn");
+const SIDEBAR_STORAGE_KEY = "fl.sidebar.collapsed";
 const diskFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+
+function applySidebarCollapsed(collapsed) {
+  const isCollapsed = Boolean(collapsed);
+  document.body.classList.toggle("sidebar-collapsed", isCollapsed);
+  if (sidebarCollapseBtn) {
+    sidebarCollapseBtn.setAttribute("aria-expanded", String(!isCollapsed));
+    const label = isCollapsed ? "展开侧边栏" : "收起侧边栏";
+    sidebarCollapseBtn.setAttribute("aria-label", label);
+    sidebarCollapseBtn.title = label;
+    const textEl = sidebarCollapseBtn.querySelector(".collapse-label");
+    if (textEl) {
+      textEl.textContent = label;
+    }
+  }
+}
+
+if (sidebarCollapseBtn) {
+  try {
+    applySidebarCollapsed(window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1");
+  } catch {
+    applySidebarCollapsed(false);
+  }
+  sidebarCollapseBtn.addEventListener("click", () => {
+    const next = !document.body.classList.contains("sidebar-collapsed");
+    applySidebarCollapsed(next);
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage errors in private mode
+    }
+  });
+}
 
 const settingsPanel = byId("settings-panel");
 const targetsPanel = byId("targets-panel");
@@ -66,7 +100,7 @@ function renderPage() {
       link.removeAttribute("aria-current");
     }
   }
-  const title = selectedLink.textContent;
+  const title = (selectedLink.querySelector(".nav-label")?.textContent ?? selectedLink.textContent).trim();
   pageTitle.textContent = title;
   document.title = `${title} · frame-labeler`;
 
@@ -186,5 +220,6 @@ async function pollStatus() {
 }
 
 window.addEventListener("hashchange", renderPage);
+window.addEventListener("popstate", renderPage);
 renderPage();
 pollStatus();

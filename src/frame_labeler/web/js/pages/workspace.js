@@ -65,6 +65,10 @@ function makeBadge(text, tone = "default") {
 function makeStatCard(labelText) {
   const card = document.createElement("div");
   card.className = "fl-stat-card";
+  const header = document.createElement("div");
+  header.className = "fl-stat-card-kpi";
+  const body = document.createElement("div");
+  body.className = "fl-kpi-body";
   const label = document.createElement("span");
   label.className = "fl-stat-label";
   label.textContent = labelText;
@@ -74,9 +78,11 @@ function makeStatCard(labelText) {
   const sub = document.createElement("span");
   sub.className = "fl-stat-sub";
   sub.textContent = "";
-  card.appendChild(label);
-  card.appendChild(value);
-  card.appendChild(sub);
+  body.appendChild(label);
+  body.appendChild(value);
+  body.appendChild(sub);
+  header.appendChild(body);
+  card.appendChild(header);
   return { card, value, sub };
 }
 
@@ -599,9 +605,10 @@ export function mount(container, ctx = {}) {
 
   function syncSteadyBarVisibility() {
     const inReviewDetail = activeTab === "review" && reviewDetailActive;
+    const hideSteady = inReviewDetail || activeTab === "review" || activeTab === "export";
     headerCard.hidden = inReviewDetail;
-    steadyBar.hidden = inReviewDetail;
-    if (inReviewDetail) {
+    steadyBar.hidden = hideSteady;
+    if (hideSteady) {
       appendDrawer.hidden = true;
     }
   }
