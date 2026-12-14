@@ -21,7 +21,7 @@ from frame_labeler.inference.prompts import build_chat_messages
 from frame_labeler.media.tiling import TileSpec, prepare_view_image
 
 MAX_EXCERPT_CHARS = 1000
-DEFAULT_MAX_TOKENS = 2048
+DEFAULT_MAX_TOKENS = 4096
 
 _JSON_AUTH_BEARER_PATTERN = re.compile(
     r'(?i)("authorization"\s*:\s*"bearer\s+)(?!\[REDACTED\]")([^"]+)(")'

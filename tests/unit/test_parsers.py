@@ -402,6 +402,56 @@ def test_wevisone_token_calibrated_ref_box_rejects_malformed(bad_ref_content: st
     assert exc_info.value.error_code == "PARSE_ERROR"
 
 
+def test_wevisone_token_strips_trailing_eos_tokens_cleanly() -> None:
+    """Gate 2 regression: valid outputs terminated with <|im_end|> or <|endoftext|> parse."""
+    parser = get_parser("wevisone_token", mode="DETECTION")
+
+    ref_im_end = parser.parse(
+        "<ref>car</ref><box><10><20><30><40></box><|im_end|>",
+        ["car"],
+    )
+    assert ref_im_end.mode == "DETECTION"
+    assert ref_im_end.detections == (
+        RawDetection(target_name="car", bbox=(10.0, 20.0, 30.0, 40.0), confidence=None),
+    )
+
+    ref_endoftext = parser.parse(
+        "<ref>truck</ref><box><100><200><300><400></box><|endoftext|>",
+        ["truck"],
+    )
+    assert ref_endoftext.detections == (
+        RawDetection(target_name="truck", bbox=(100.0, 200.0, 300.0, 400.0), confidence=None),
+    )
+
+    none_im_end = parser.parse("None<|im_end|>", ["car"])
+    assert none_im_end.mode == "DETECTION"
+    assert none_im_end.detections == ()
+
+    legacy_im_end = parser.parse(
+        "<|object_ref_start|>car<|object_ref_end|><|box_start|>(10,20),(30,40)<|box_end|><|im_end|>",
+        ["car"],
+    )
+    assert legacy_im_end.detections == (
+        RawDetection(target_name="car", bbox=(10.0, 20.0, 30.0, 40.0), confidence=None),
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_eos_content",
+    [
+        "<|im_end|>",
+        "<ref>A</ref><box><1><2><3><4></box><|im_end|> trailing",
+        "<ref>A</ref><box><1><2><3><4></box><|im_end|>, <ref>B</ref><box>none</box>",
+    ],
+)
+def test_wevisone_token_rejects_empty_trailing_and_midstring_eos(bad_eos_content: str) -> None:
+    """Gate 2 regression: lone EOS, trailing text after EOS, or mid-string EOS must fail."""
+    parser = get_parser("wevisone_token", mode="DETECTION")
+    with pytest.raises(ParserError) as exc_info:
+        parser.parse(bad_eos_content, ["A", "B"])
+    assert exc_info.value.error_code == "PARSE_ERROR"
+
+
 # ---------------------------------------------------------------------------
 # JsonClassificationParser tests (including C-09 strictness)
 # ---------------------------------------------------------------------------

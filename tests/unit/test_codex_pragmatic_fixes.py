@@ -35,7 +35,7 @@ CSRF_HEADERS = {
 }
 
 
-def test_config_and_launcher_reject_home_and_root_data_dir() -> None:
+def test_config_and_launcher_reject_home_and_root_data_dir(tmp_path: Path) -> None:
     """S01-002 / S10-001: DATA_DIR cannot be filesystem root or $HOME."""
     with pytest.raises(ValueError, match="DATA_DIR"):
         Config(data_dir=Path.home()).prepare_directories()
@@ -45,7 +45,14 @@ def test_config_and_launcher_reject_home_and_root_data_dir() -> None:
     launcher = REPO_ROOT / "scripts" / "launch_frame_labeler.sh"
     res = subprocess.run(
         ["bash", str(launcher)],
-        env={**os.environ, "DATA_DIR": "~", "DISPLAY": "", "WAYLAND_DISPLAY": ""},
+        env={
+            **os.environ,
+            "LAUNCHER_ENV_FILE": str(tmp_path / "missing.env"),
+            "FRAME_LABELER_NO_BROWSER": "1",
+            "DATA_DIR": "~",
+            "DISPLAY": "",
+            "WAYLAND_DISPLAY": "",
+        },
         capture_output=True,
         text=True,
         timeout=10,

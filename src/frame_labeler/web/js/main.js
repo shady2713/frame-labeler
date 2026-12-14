@@ -1,4 +1,4 @@
-import { apiFetch, subscribeEvents } from "./api.js";
+import { apiFetch, apiFetchStream, subscribeEvents } from "./api.js";
 import { confirmDialog, showToast } from "./components/toast.js";
 import { mount as mountPlayground } from "./pages/playground.js";
 import { mount as mountSettings } from "./pages/settings.js";
@@ -83,6 +83,7 @@ function openSettings() {
 
 const pageContext = {
   apiFetch,
+  apiFetchStream,
   subscribeEvents,
   showToast,
   confirmDialog,

@@ -164,10 +164,25 @@ export function renderBboxOverlayIntoSvg(svg, width, height, detections = [], op
       (String(det.target_id) === String(highlightTargetId) ||
         String(det.target_name || "") === String(highlightTargetId));
     const isDimmed = highlightTargetId !== null && !isHighlighted;
+    const rawOpacity =
+      det.opacity !== undefined &&
+      det.opacity !== null &&
+      typeof det.opacity !== "boolean" &&
+      String(det.opacity).trim() !== ""
+        ? Number(det.opacity)
+        : 1;
+    const baseOpacity = Number.isFinite(rawOpacity)
+      ? Math.max(0, Math.min(1, rawOpacity))
+      : 1;
+    const groupOpacity = isDimmed
+      ? Number((baseOpacity * 0.24).toFixed(3))
+      : baseOpacity === 1
+        ? "1"
+        : baseOpacity.toFixed(3);
 
     const group = createSvgElement("g", {
       class: isFiltered ? "bbox-item bbox-filtered" : "bbox-item bbox-valid",
-      opacity: isDimmed ? "0.24" : "1",
+      opacity: groupOpacity,
     });
 
     const rectAttrs = {

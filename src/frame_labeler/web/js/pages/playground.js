@@ -1,4 +1,15 @@
-import { apiFetch as defaultApiFetch } from "../api.js";
+import {
+  apiFetch as defaultApiFetch,
+  apiFetchStream as defaultApiFetchStream,
+} from "../api.js";
+import {
+  buildEndpointTrackModel,
+  evaluateTrackedBoxesAtTime,
+} from "../components/bbox_tracker.js";
+import {
+  VideoFrameGrabber,
+  VisualBoxTracker,
+} from "../components/visual_tracker.js";
 import {
   colorForTarget,
   formatPtsMs,
@@ -293,7 +304,7 @@ const SCOPED_CSS = `
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: calc(100% - 140px);
+  max-width: calc(100% - 240px);
   padding: 4px 9px;
   border-radius: var(--radius-sm);
   background: rgba(9, 9, 11, 0.78);
@@ -637,6 +648,34 @@ const SCOPED_CSS = `
   height: 36px;
   font-size: 13.5px;
   font-weight: 600;
+}
+
+.pg-run-actions {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+
+.pg-run-actions .pg-run-cta {
+  flex: 1 1 auto;
+}
+
+.pg-stop-cta {
+  height: 36px;
+  padding: 0 12px;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pg-stop-cta:hover:enabled {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #ffffff;
 }
 
 .pg-ghost-link {
@@ -1054,6 +1093,68 @@ const SCOPED_CSS = `
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.pg-model-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--danger-border);
+  border-left: 4px solid var(--danger);
+  border-radius: var(--radius-md);
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+}
+
+.pg-model-alert[data-tone="warning"] {
+  border-color: var(--warn-border);
+  border-left-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+}
+
+.pg-model-alert-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+
+.pg-model-alert-icon {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.pg-model-alert-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pg-model-alert-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.pg-model-alert-detail {
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.pg-model-alert-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 `;
 
 function ensureStyles() {
@@ -1352,9 +1453,231 @@ export function summarizeFrameOutcome(
   };
 }
 
+const UNAVAILABLE_ERROR_CODES = new Set([
+  "CONNECTION_ERROR",
+  "TIMEOUT",
+  "HTTP_5XX",
+  "HTTP_429",
+  "HTTP_404",
+  "HTTP_401",
+  "HTTP_403",
+  "CREDENTIAL_MISMATCH",
+  "REQUEST_ERROR",
+  "INVALID_RESPONSE",
+  "SERVICE_UNAVAILABLE",
+]);
+
+export function analyzeRunFailure(runResult, runError = null) {
+  if (runError) {
+    const rawStatus = Number(runError?.status ?? 0);
+    const status = Number.isFinite(rawStatus) ? rawStatus : 0;
+    const shortReason = String(runError?.message || "请求失败");
+    const modelUnavailable =
+      !status ||
+      status === 0 ||
+      status >= 500 ||
+      status === 429 ||
+      /连接|超时|timeout|connect|unavailable|502|503|504/i.test(String(runError?.message || ""));
+    return {
+      hasFailure: true,
+      allFailed: true,
+      partialFailed: false,
+      modelUnavailable,
+      tone: "danger",
+      title: modelUnavailable ? "当前模型不可用：测试运行失败" : "测试运行失败",
+      detail: modelUnavailable
+        ? `${shortReason}。请检查模型服务是否正常运行、SSH 隧道是否连通，或前往设置页检查节点连通性。`
+        : `${shortReason}。请检查当前参数配置或重新选择测试素材后重试。`,
+      shortReason,
+      failedEndpoints: [],
+    };
+  }
+
+  const emptyResult = {
+    hasFailure: false,
+    allFailed: false,
+    partialFailed: false,
+    modelUnavailable: false,
+    tone: null,
+    title: "",
+    detail: "",
+    shortReason: "",
+    failedEndpoints: [],
+  };
+
+  const results = Array.isArray(runResult?.results) ? runResult.results : [];
+  if (results.length === 0) {
+    return emptyResult;
+  }
+
+  const failedEndpoints = [];
+  let completelyFailedCount = 0;
+
+  for (const ep of results) {
+    const frames = Array.isArray(ep?.frames) ? ep.frames : [];
+    const anyFrameOk = frames.some((f) => Boolean(f?.ok));
+    const allFramesOk = frames.every((f) => Boolean(f?.ok));
+    const epCompletelyFailed = !anyFrameOk && (!Boolean(ep?.ok) || frames.length > 0);
+    const epHasAnyFailure = !Boolean(ep?.ok) || !allFramesOk;
+
+    if (epCompletelyFailed) {
+      completelyFailedCount += 1;
+    }
+
+    if (epHasAnyFailure) {
+      const endpointId = String(ep?.endpoint_id ?? "");
+      const endpointName = String(ep?.endpoint_name || ep?.endpoint_id || "未知节点");
+      const codeSet = new Set();
+      if (ep?.error_code !== null && ep?.error_code !== undefined && String(ep.error_code).trim() !== "") {
+        codeSet.add(String(ep.error_code).trim());
+      }
+      for (const f of frames) {
+        if (
+          !Boolean(f?.ok) &&
+          f?.error_code !== null &&
+          f?.error_code !== undefined &&
+          String(f.error_code).trim() !== ""
+        ) {
+          codeSet.add(String(f.error_code).trim());
+        }
+      }
+      const errorCodes = codeSet.size > 0 ? [...codeSet] : ["ERROR"];
+
+      const msgSet = new Set();
+      if (
+        ep?.error_message !== null &&
+        ep?.error_message !== undefined &&
+        String(ep.error_message).trim() !== ""
+      ) {
+        msgSet.add(String(ep.error_message).trim());
+      }
+      for (const f of frames) {
+        if (
+          !Boolean(f?.ok) &&
+          f?.error_message !== null &&
+          f?.error_message !== undefined &&
+          String(f.error_message).trim() !== ""
+        ) {
+          msgSet.add(String(f.error_message).trim());
+        }
+      }
+      const errorMessages = [...msgSet];
+
+      const failedFrameCount = frames.filter((f) => !Boolean(f?.ok)).length;
+      failedEndpoints.push({
+        endpointId,
+        endpointName,
+        errorCodes,
+        errorMessages,
+        failedFrameCount,
+        totalFrameCount: frames.length,
+      });
+    }
+  }
+
+  const allFailed = completelyFailedCount === results.length;
+  const anyFailed = failedEndpoints.length > 0;
+  const partialFailed = anyFailed && !allFailed;
+
+  if (!anyFailed) {
+    return emptyResult;
+  }
+
+  const allErrorCodes = failedEndpoints.flatMap((e) => e.errorCodes);
+  const hasUnavailableCode = allErrorCodes.some(
+    (code) => UNAVAILABLE_ERROR_CODES.has(code) || code.startsWith("HTTP_")
+  );
+  const hasTruncatedCode = allErrorCodes.includes("TRUNCATED");
+  const isSingleEndpoint = results.length === 1;
+  const shortReason = failedEndpoints
+    .map((e) => {
+      const base = `${e.endpointName} (${e.errorCodes.join("/")})`;
+      if (isSingleEndpoint && partialFailed && e.totalFrameCount > 0) {
+        return `${base} ${e.failedFrameCount}/${e.totalFrameCount} 帧`;
+      }
+      return base;
+    })
+    .join("、");
+  const firstMessage = failedEndpoints.flatMap((e) => e.errorMessages).find(Boolean) || "";
+  const reasonWithMsg = firstMessage ? `${shortReason}：${firstMessage}` : shortReason;
+
+  if (allFailed) {
+    if (hasUnavailableCode) {
+      return {
+        hasFailure: true,
+        allFailed: true,
+        partialFailed: false,
+        modelUnavailable: true,
+        tone: "danger",
+        title: "当前模型不可用：全部所选节点推理失败",
+        detail: `${reasonWithMsg}。请检查模型服务是否正常运行、SSH 隧道是否连通，或前往设置页测试节点连通性。`,
+        shortReason,
+        failedEndpoints,
+      };
+    }
+    return {
+      hasFailure: true,
+      allFailed: true,
+      partialFailed: false,
+      modelUnavailable: false,
+      tone: "danger",
+      title: hasTruncatedCode
+        ? "测试运行失败：模型输出达到长度上限"
+        : "测试运行失败：全部所选节点未返回有效结果",
+      detail: hasTruncatedCode
+        ? `${reasonWithMsg}。通常由高密度目标或重复生成导致，可减少单批目标词、改用切片模式或在服务端开启防重复采样后重试。`
+        : `${reasonWithMsg}。请检查模型解析协议与提示词配置，或展开下方卡片查看原始响应。`,
+      shortReason,
+      failedEndpoints,
+    };
+  }
+
+  if (isSingleEndpoint) {
+    const singleDetailSuffix = hasUnavailableCode
+      ? "其余采样帧已返回结果，可检查节点连接与服务状态或前往设置页测试节点连通性。"
+      : hasTruncatedCode
+        ? "其余采样帧已返回结果；输出达到长度上限通常由高密度目标或重复生成导致，可减少单批目标词、改用切片模式或在服务端开启防重复采样后重试。"
+        : "其余采样帧已返回结果，可在下方展开对应帧查看原始响应与错误详情。";
+    return {
+      hasFailure: true,
+      allFailed: false,
+      partialFailed: true,
+      modelUnavailable: hasUnavailableCode,
+      tone: "warning",
+      title: hasUnavailableCode ? "部分采样帧推理失败（节点当前不稳定）" : "部分采样帧推理失败",
+      detail: `${reasonWithMsg}。${singleDetailSuffix}`,
+      shortReason,
+      failedEndpoints,
+    };
+  }
+
+  const multiDetailSuffix = hasUnavailableCode
+    ? "其余节点已返回结果，可检查失败节点的连接与服务状态或前往设置页测试节点连通性。"
+    : hasTruncatedCode
+      ? "其余节点已返回结果；失败节点输出达到长度上限，可减少单批目标词、改用切片模式或在服务端开启防重复采样后重试。"
+      : "其余节点已返回结果，可在下方展开失败节点查看原始响应与错误详情。";
+
+  return {
+    hasFailure: true,
+    allFailed: false,
+    partialFailed: true,
+    modelUnavailable: hasUnavailableCode,
+    tone: "warning",
+    title: hasUnavailableCode ? "部分模型节点测试失败（部分节点当前不可用）" : "部分模型节点测试失败",
+    detail: `${reasonWithMsg}。${multiDetailSuffix}`,
+    shortReason,
+    failedEndpoints,
+  };
+}
+
 export function mount(container, ctx = {}) {
   ensureStyles();
   const apiFetch = ctx.apiFetch ?? defaultApiFetch;
+  const useStreamingRun =
+    typeof ctx.apiFetchStream === "function" ||
+    ((ctx.apiFetch === undefined || ctx.apiFetch === defaultApiFetch) &&
+      typeof defaultApiFetchStream === "function");
+  const apiFetchStream = ctx.apiFetchStream ?? defaultApiFetchStream;
   const showToast = ctx.showToast ?? ctx.toast?.showToast ?? defaultShowToast;
 
   const state = {
@@ -1364,6 +1687,7 @@ export function mount(container, ctx = {}) {
     localMediaKind: null, // "video" | "image" | null
     stageView: "video", // "video" | "frames"
     showVideoBoxes: true,
+    videoTrackMode: "visual", // "visual" | "sampled_only"
     videoPlaybackRate: 1,
     videoLoop: false,
     filterTargetKey: null,
@@ -1384,6 +1708,7 @@ export function mount(container, ctx = {}) {
     uploading: false,
     clearing: false,
     running: false,
+    streamProgress: null,
     savingTargets: false,
     pendingUnuploadedFile: false,
     invalidUploadFile: false,
@@ -1415,6 +1740,84 @@ export function mount(container, ctx = {}) {
     infoNotice.textContent = state.infoMessage;
     infoNotice.hidden = !state.infoMessage;
   }
+
+  const modelAlertIcon = createIconSvg([
+    "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z",
+    "M12 9v4",
+    "M12 17h.01",
+  ]);
+  if (modelAlertIcon) {
+    modelAlertIcon.setAttribute("class", "pg-model-alert-icon");
+    modelAlertIcon.setAttribute("width", "20");
+    modelAlertIcon.setAttribute("height", "20");
+  }
+  const modelAlertTitle = el("strong", { className: "pg-model-alert-title" });
+  const modelAlertDetail = el("p", { className: "pg-model-alert-detail" });
+  const modelAlertBody = el("div", { className: "pg-model-alert-body" }, [
+    modelAlertTitle,
+    modelAlertDetail,
+  ]);
+  const modelAlertMain = el(
+    "div",
+    { className: "pg-model-alert-main" },
+    modelAlertIcon ? [modelAlertIcon, modelAlertBody] : [modelAlertBody]
+  );
+  const modelAlertSettingsBtn = el("button", {
+    type: "button",
+    textContent: "前往设置检查节点",
+    hidden: true,
+  });
+  const modelAlertDismissBtn = el("button", {
+    type: "button",
+    textContent: "关闭提醒",
+  });
+  const modelAlertActions = el("div", { className: "pg-model-alert-actions" }, [
+    modelAlertSettingsBtn,
+    modelAlertDismissBtn,
+  ]);
+  const modelAlertBanner = el(
+    "div",
+    {
+      className: "pg-model-alert",
+      role: "alert",
+      "aria-live": "assertive",
+      hidden: true,
+    },
+    [modelAlertMain, modelAlertActions]
+  );
+
+  function clearModelAlert() {
+    modelAlertBanner.hidden = true;
+    delete modelAlertBanner.dataset.tone;
+    modelAlertTitle.textContent = "";
+    modelAlertDetail.textContent = "";
+    modelAlertSettingsBtn.hidden = true;
+  }
+
+  function showModelAlert(analysis) {
+    if (!analysis || !analysis.hasFailure) {
+      clearModelAlert();
+      return;
+    }
+    modelAlertBanner.dataset.tone = analysis.tone || "danger";
+    modelAlertTitle.textContent = analysis.title;
+    modelAlertDetail.textContent = analysis.detail;
+    modelAlertSettingsBtn.hidden = !analysis.modelUnavailable;
+    modelAlertBanner.hidden = false;
+  }
+
+  modelAlertSettingsBtn.addEventListener("click", () => {
+    if (typeof ctx.openSettings === "function") {
+      ctx.openSettings();
+    } else if (typeof window !== "undefined" && window.location) {
+      window.location.hash = "#settings";
+    }
+  });
+  modelAlertDismissBtn.addEventListener("click", () => {
+    clearModelAlert();
+  });
+
+  root.appendChild(modelAlertBanner);
 
   const studioGrid = el("div", { className: "pg-studio-grid" });
   const studioMain = el("div", { className: "pg-studio-main" });
@@ -1758,6 +2161,13 @@ export function mount(container, ctx = {}) {
     textContent: "开始测试",
     disabled: true,
   });
+  const stopRunBtn = el("button", {
+    type: "button",
+    className: "pg-stop-cta",
+    textContent: "停止分析",
+    hidden: true,
+  });
+  const runActionsRow = el("div", { className: "pg-run-actions" }, [runBtn, stopRunBtn]);
   const runHintNote = el("p", {
     className: "muted-note",
     style: "font-size: 11.5px; text-align: center",
@@ -1785,7 +2195,7 @@ export function mount(container, ctx = {}) {
     ])
   );
   studioInspector.appendChild(
-    el("div", { className: "pg-inspector-footer" }, [runBtn, runHintNote])
+    el("div", { className: "pg-inspector-footer" }, [runActionsRow, runHintNote])
   );
 
   // =========================================================================
@@ -1794,6 +2204,7 @@ export function mount(container, ctx = {}) {
   let videoStageRefs = null;
   let mountedVideoUrl = null;
   let videoRafId = null;
+  let videoVfcId = null;
   let isScrubbingVideo = false;
   let lastOverlayFrameName = null;
   let explicitSeekFrameName = null;
@@ -1806,8 +2217,85 @@ export function mount(container, ctx = {}) {
   let userTouchedTileOverlap = false;
   let lastIsNarrow =
     typeof window !== "undefined" ? Number(window.innerWidth || 1440) <= 1180 : false;
+  let trackModelCache = { runRef: null, endpointId: null, model: null };
+  let activeRunAbortController = null;
+  let activeRunAborted = false;
+  const frameGrabber = new VideoFrameGrabber(640);
+  const visualTracker = new VisualBoxTracker({ maxWorkWidth: 640, maxTrackedBoxes: 200 });
+
+  function abortActiveRun() {
+    if (activeRunAbortController) {
+      activeRunAborted = true;
+      try {
+        activeRunAbortController.abort();
+      } catch {
+        // ignore
+      }
+      activeRunAbortController = null;
+    }
+  }
+
+  function hasPartialStreamFrames() {
+    if (!state.running || !state.lastRun || !Array.isArray(state.lastRun.results)) {
+      return false;
+    }
+    return state.lastRun.results.some(
+      (ep) => Array.isArray(ep?.frames) && ep.frames.length > 0
+    );
+  }
+
+  function invalidateTrackModelCache({ preserveVisualTracker = false } = {}) {
+    trackModelCache = { runRef: null, endpointId: null, model: null };
+    if (!preserveVisualTracker) {
+      visualTracker.reset();
+    }
+  }
+
+  function getOrBuildTrackModel(epResult) {
+    if (!state.lastRun || !epResult) {
+      invalidateTrackModelCache();
+      return null;
+    }
+    const eid = String(epResult.endpoint_id ?? "");
+    if (
+      trackModelCache.runRef === state.lastRun &&
+      trackModelCache.endpointId === eid &&
+      trackModelCache.model
+    ) {
+      return trackModelCache.model;
+    }
+    const allSessionFrames = state.session?.frames || state.lastRun?.frames || [];
+    const returnedNames = new Set(
+      (epResult.frames || [])
+        .map((f) => (f?.file_name !== null && f?.file_name !== undefined ? String(f.file_name) : null))
+        .filter(Boolean)
+    );
+    const partialScope = Boolean(state.running || state.lastRun?._aborted);
+    const sessionFrames =
+      partialScope && returnedNames.size > 0
+        ? allSessionFrames.filter((sf) => returnedNames.has(String(sf?.file_name ?? "")))
+        : allSessionFrames;
+    const model = buildEndpointTrackModel(sessionFrames, epResult);
+    trackModelCache = {
+      runRef: state.lastRun,
+      endpointId: eid,
+      model,
+    };
+    if (!partialScope) {
+      visualTracker.reset();
+    }
+    return model;
+  }
 
   function stopVideoSyncLoop() {
+    if (videoVfcId !== null && videoStageRefs?.video && typeof videoStageRefs.video.cancelVideoFrameCallback === "function") {
+      try {
+        videoStageRefs.video.cancelVideoFrameCallback(videoVfcId);
+      } catch {
+        // ignore
+      }
+    }
+    videoVfcId = null;
     if (videoRafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(videoRafId);
     }
@@ -1815,6 +2303,31 @@ export function mount(container, ctx = {}) {
   }
 
   function startVideoSyncLoop() {
+    const vid = videoStageRefs?.video;
+    if (!vid) {
+      return;
+    }
+    if (typeof vid.requestVideoFrameCallback === "function") {
+      if (videoVfcId !== null) {
+        return;
+      }
+      const onVideoFrame = (_now, metadata) => {
+        videoVfcId = null;
+        if (destroyed || !videoStageRefs || videoStageRefs.video !== vid) {
+          return;
+        }
+        const mediaTimeMs =
+          metadata && Number.isFinite(Number(metadata.mediaTime))
+            ? Number(metadata.mediaTime) * 1000
+            : null;
+        syncVideoOverlay({ fromPlaybackTick: true, mediaTimeMs });
+        if (!vid.paused && !vid.ended) {
+          videoVfcId = vid.requestVideoFrameCallback(onVideoFrame);
+        }
+      };
+      videoVfcId = vid.requestVideoFrameCallback(onVideoFrame);
+      return;
+    }
     if (videoRafId !== null || typeof requestAnimationFrame !== "function") {
       return;
     }
@@ -1823,9 +2336,9 @@ export function mount(container, ctx = {}) {
       if (destroyed || !videoStageRefs) {
         return;
       }
-      const vid = videoStageRefs.video;
+      const activeVid = videoStageRefs.video;
       syncVideoOverlay({ fromPlaybackTick: true });
-      if (vid && !vid.paused && !vid.ended) {
+      if (activeVid && !activeVid.paused && !activeVid.ended) {
         videoRafId = requestAnimationFrame(tick);
       }
     };
@@ -1906,7 +2419,7 @@ export function mount(container, ctx = {}) {
         ? (epResult.frames || []).find((f) => f.file_name === frame.file_name) ?? null
         : null;
       let tone = "pending";
-      let tipSuffix = "待推理";
+      let tipSuffix = state.running ? "分析中..." : "待推理";
       if (frameResult) {
         const outcome = summarizeFrameOutcome(
           state.lastRun?.mode,
@@ -2060,6 +2573,7 @@ export function mount(container, ctx = {}) {
         btn.addEventListener("click", () => {
           state.activeNarrowEndpointId = eid;
           state.filterTargetKey = null;
+          invalidateTrackModelCache();
           renderVideoTimelineMarkers();
           syncVideoOverlay();
           renderVideoMetaStrip();
@@ -2071,7 +2585,342 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  function syncVideoOverlay({ fromPlaybackTick = false, isExplicitSeek = false } = {}) {
+  function buildSampledTrackBoxes(trackFrame, includeFiltered) {
+    if (!trackFrame || !trackFrame.ok) {
+      return [];
+    }
+    const boxes = (trackFrame.validDetections || []).map((det) => ({
+      ...det,
+      opacity: 1,
+      interpolated: false,
+    }));
+    if (includeFiltered) {
+      for (const det of trackFrame.filteredDetections || []) {
+        boxes.push({ ...det, opacity: 1, interpolated: false });
+      }
+    }
+    return boxes;
+  }
+
+  function evaluateDetectionOverlayForVideo(
+    trackModel,
+    video,
+    effectiveMs,
+    { isExplicitSeek = false, fromPlaybackTick = false, effW = 0, effH = 0 } = {}
+  ) {
+    const tFrames = Array.isArray(trackModel?.frames) ? trackModel.frames : [];
+    const hasOkFrame = tFrames.some((f) => Boolean(f?.ok));
+    if (!tFrames.length || !hasOkFrame) {
+      return {
+        mode: "none",
+        boxes: [],
+        activeFrameIndex: null,
+        prevFrameIndex: null,
+        nextFrameIndex: null,
+        anchorFrameIndex: null,
+        failedSampledFrame: false,
+        bothBoundsFailed: tFrames.length > 0,
+      };
+    }
+
+    let nearestIdx = 0;
+    let nearestDelta = Infinity;
+    for (let i = 0; i < tFrames.length; i += 1) {
+      const delta = Math.abs(effectiveMs - tFrames[i].ptsMs);
+      if (delta < nearestDelta) {
+        nearestDelta = delta;
+        nearestIdx = i;
+      }
+    }
+
+    let prevIdx = 0;
+    for (let i = 0; i < tFrames.length; i += 1) {
+      if (tFrames[i].ptsMs <= effectiveMs) {
+        prevIdx = i;
+      } else {
+        break;
+      }
+    }
+    const nextIdx = Math.min(tFrames.length - 1, prevIdx + 1);
+
+    const explicitTf =
+      (isExplicitSeek || Boolean(video?.paused)) && explicitSeekFrameName !== null
+        ? tFrames.find((f) => f.fileName === explicitSeekFrameName) ?? null
+        : null;
+
+    // 1. Sampled-only mode: strictly show exact model boxes near sampled keyframes
+    if (state.videoTrackMode === "sampled_only") {
+      const targetTf = explicitTf ?? tFrames[nearestIdx];
+      const deltaMs = Math.abs(effectiveMs - targetTf.ptsMs);
+      const within = Boolean(explicitTf) || deltaMs <= 250;
+      if (!within) {
+        return {
+          mode: "outside",
+          sampledOnly: true,
+          boxes: [],
+          activeFrameIndex: nearestIdx,
+          prevFrameIndex: prevIdx,
+          nextFrameIndex: nextIdx,
+          anchorFrameIndex: null,
+          failedSampledFrame: false,
+          bothBoundsFailed: false,
+        };
+      }
+      if (!targetTf.ok) {
+        return {
+          mode: "sampled",
+          boxes: [],
+          activeFrameIndex: targetTf.frameIdx,
+          prevFrameIndex: targetTf.frameIdx,
+          nextFrameIndex: targetTf.frameIdx,
+          anchorFrameIndex: null,
+          failedSampledFrame: true,
+          bothBoundsFailed: true,
+        };
+      }
+      return {
+        mode: "sampled",
+        boxes: buildSampledTrackBoxes(targetTf, state.showFiltered),
+        activeFrameIndex: targetTf.frameIdx,
+        prevFrameIndex: targetTf.frameIdx,
+        nextFrameIndex: targetTf.frameIdx,
+        anchorFrameIndex: targetTf.frameIdx,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    // 2. Real-browser pixel-level visual tracking when <video> frames can be read
+    const canGrabPixels =
+      frameGrabber.isSupported() &&
+      Boolean(video) &&
+      Number(video.readyState || 0) >= 2 &&
+      Number(video.videoWidth || 0) > 0 &&
+      Number(video.videoHeight || 0) > 0;
+
+    if (!canGrabPixels) {
+      return evaluateTrackedBoxesAtTime(trackModel, effectiveMs, {
+        toleranceMs: 250,
+        isExplicitSeek,
+        explicitSeekFrameName,
+        isPaused: Boolean(video?.paused),
+        showFiltered: state.showFiltered,
+      });
+    }
+
+    const firstPts = tFrames[0].ptsMs;
+    const lastPts = tFrames[tFrames.length - 1].ptsMs;
+    const avgIntervalMs =
+      tFrames.length > 1 ? (lastPts - firstPts) / (tFrames.length - 1) : 2000;
+    const tailHorizonMs = Math.min(2500, Math.max(800, avgIntervalMs));
+
+    const tryAnchorOnFrame = (tf, captureMs) => {
+      if (!tf || !tf.ok || video.seeking) {
+        return false;
+      }
+      const cap = frameGrabber.captureFromVideo(video);
+      if (!cap) {
+        return false;
+      }
+      const w = effW > 0 ? effW : Number(tf.width || video.videoWidth || cap.workW);
+      const h = effH > 0 ? effH : Number(tf.height || video.videoHeight || cap.workH);
+      visualTracker.anchorFromGray(
+        cap.gray,
+        cap.workW,
+        cap.workH,
+        w,
+        h,
+        captureMs,
+        tf.validDetections || [],
+        { frameIndex: tf.frameIdx, anchorKey: tf.fileName }
+      );
+      return true;
+    };
+
+    // Explicit seek or paused right on a sampled keyframe
+    if (explicitTf || (Boolean(video.paused) && nearestDelta <= 250)) {
+      const targetTf = explicitTf ?? tFrames[nearestIdx];
+      if (!targetTf.ok) {
+        return {
+          mode: "sampled",
+          boxes: [],
+          activeFrameIndex: targetTf.frameIdx,
+          prevFrameIndex: targetTf.frameIdx,
+          nextFrameIndex: targetTf.frameIdx,
+          anchorFrameIndex: null,
+          failedSampledFrame: true,
+          bothBoundsFailed: true,
+        };
+      }
+      if (Math.abs(effectiveMs - targetTf.ptsMs) <= 250) {
+        tryAnchorOnFrame(targetTf, effectiveMs);
+      }
+      return {
+        mode: "sampled",
+        boxes: buildSampledTrackBoxes(targetTf, state.showFiltered),
+        activeFrameIndex: targetTf.frameIdx,
+        prevFrameIndex: targetTf.frameIdx,
+        nextFrameIndex: targetTf.frameIdx,
+        anchorFrameIndex: targetTf.frameIdx,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    // Outside tracked playback range (before first sample or past tail horizon after last sample)
+    if (effectiveMs < firstPts - 250 || effectiveMs > lastPts + tailHorizonMs) {
+      if (visualTracker.isAnchored()) {
+        visualTracker.prevGray = null;
+        visualTracker.tracks = [];
+      }
+      return {
+        mode: "outside",
+        boxes: [],
+        activeFrameIndex: effectiveMs < firstPts ? 0 : tFrames.length - 1,
+        prevFrameIndex: prevIdx,
+        nextFrameIndex: nextIdx,
+        anchorFrameIndex: null,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    // Paused in the middle of an interval: show cached visual track if we played through it
+    if (video.paused && !fromPlaybackTick) {
+      const cached = visualTracker.lookupHistory(effectiveMs, 180);
+      if (cached) {
+        return {
+          mode: cached.mode === "sampled" ? "sampled" : "visual",
+          boxes: cached.boxes,
+          activeFrameIndex: nearestIdx,
+          prevFrameIndex: prevIdx,
+          nextFrameIndex: nextIdx,
+          anchorFrameIndex: cached.anchorFrameIndex,
+          failedSampledFrame: false,
+          bothBoundsFailed: false,
+        };
+      }
+      return {
+        mode: "visual_unanchored",
+        boxes: [],
+        activeFrameIndex: nearestIdx,
+        prevFrameIndex: prevIdx,
+        nextFrameIndex: nextIdx,
+        anchorFrameIndex: null,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    // Continuous playback: check whether playback has arrived at a new healthy sampled keyframe
+    const nearestTf = tFrames[nearestIdx];
+    const prevTf = tFrames[prevIdx];
+    let anchorCandidate = null;
+    if (nearestTf.ok && nearestDelta <= 60) {
+      anchorCandidate = nearestTf;
+    } else if (
+      prevTf.ok &&
+      effectiveMs >= prevTf.ptsMs &&
+      effectiveMs <= prevTf.ptsMs + 320
+    ) {
+      anchorCandidate = prevTf;
+    }
+
+    const jumpedBackwardOrFar =
+      visualTracker.isAnchored() &&
+      (effectiveMs < visualTracker.lastPtsMs - 60 ||
+        effectiveMs - visualTracker.lastPtsMs > 600);
+
+    if (
+      anchorCandidate &&
+      (!visualTracker.isAnchored() ||
+        visualTracker.anchorFrameIndex !== anchorCandidate.frameIdx ||
+        jumpedBackwardOrFar)
+    ) {
+      tryAnchorOnFrame(anchorCandidate, effectiveMs);
+      return {
+        mode: "sampled",
+        boxes: buildSampledTrackBoxes(anchorCandidate, state.showFiltered),
+        activeFrameIndex: anchorCandidate.frameIdx,
+        prevFrameIndex: anchorCandidate.frameIdx,
+        nextFrameIndex: anchorCandidate.frameIdx,
+        anchorFrameIndex: anchorCandidate.frameIdx,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    if (jumpedBackwardOrFar) {
+      visualTracker.prevGray = null;
+      visualTracker.tracks = [];
+    }
+
+    // Advance active pixel tracker forward frame-by-frame (tolerate tiny timeupdate/vFC jitter)
+    if (visualTracker.isAnchored() && effectiveMs >= visualTracker.lastPtsMs - 60) {
+      let trackedBoxes = visualTracker.getCurrentBoxes(true);
+      if (!video.seeking && effectiveMs > visualTracker.lastPtsMs) {
+        const cap = frameGrabber.captureFromVideo(video);
+        if (cap) {
+          trackedBoxes = visualTracker.stepFromGray(cap.gray, cap.workW, cap.workH, effectiveMs);
+        }
+      }
+      return {
+        mode: "visual",
+        boxes: trackedBoxes,
+        activeFrameIndex: nearestIdx,
+        prevFrameIndex: prevIdx,
+        nextFrameIndex: nextIdx,
+        anchorFrameIndex: visualTracker.anchorFrameIndex,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    // Not yet anchored (e.g. started playing mid-interval or after a failed keyframe)
+    const cached = visualTracker.lookupHistory(effectiveMs, 180);
+    if (cached) {
+      return {
+        mode: cached.mode === "sampled" ? "sampled" : "visual",
+        boxes: cached.boxes,
+        activeFrameIndex: nearestIdx,
+        prevFrameIndex: prevIdx,
+        nextFrameIndex: nextIdx,
+        anchorFrameIndex: cached.anchorFrameIndex,
+        failedSampledFrame: false,
+        bothBoundsFailed: false,
+      };
+    }
+
+    if (nearestDelta <= 250 && !nearestTf.ok) {
+      return {
+        mode: "sampled",
+        boxes: [],
+        activeFrameIndex: nearestIdx,
+        prevFrameIndex: prevIdx,
+        nextFrameIndex: nextIdx,
+        anchorFrameIndex: null,
+        failedSampledFrame: true,
+        bothBoundsFailed: !tFrames[prevIdx].ok && !tFrames[nextIdx].ok,
+      };
+    }
+
+    return {
+      mode: "visual_unanchored",
+      boxes: [],
+      activeFrameIndex: nearestIdx,
+      prevFrameIndex: prevIdx,
+      nextFrameIndex: nextIdx,
+      anchorFrameIndex: null,
+      failedSampledFrame: false,
+      bothBoundsFailed: false,
+    };
+  }
+
+  function syncVideoOverlay({
+    fromPlaybackTick = false,
+    isExplicitSeek = false,
+    mediaTimeMs = null,
+  } = {}) {
     if (!videoStageRefs) {
       return;
     }
@@ -2081,17 +2930,32 @@ export function mount(container, ctx = {}) {
     const { video, svgOverlay, canvasBox, hudLeft, hudDot, hudText, timeReadout, scrubber, markersHost } =
       videoStageRefs;
     const durationSec = getEstimatedVideoDurationSec();
-    const currentSec = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const currentSec =
+      mediaTimeMs !== null && Number.isFinite(Number(mediaTimeMs))
+        ? Number(mediaTimeMs) / 1000
+        : video && Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : 0;
     timeReadout.textContent = `${formatVideoTime(currentSec)} / ${formatVideoTime(durationSec)}`;
     if (!isScrubbingVideo && durationSec > 0) {
       scrubber.value = String(Math.max(0, Math.min(1000, Math.round((currentSec / durationSec) * 1000))));
     }
 
-    const frames = state.session?.frames || [];
+    const frames = state.session?.frames || state.lastRun?.frames || [];
     const currentMs = currentSec * 1000;
-    const matched = findActiveVideoFrame(frames, currentMs);
+    let effectiveMs = currentMs;
+    if ((isExplicitSeek || Boolean(video?.paused)) && explicitSeekFrameName != null) {
+      const explicitIdx = frames.findIndex((f) => f.file_name === explicitSeekFrameName);
+      if (explicitIdx >= 0) {
+        const explicitPtsMs = getFramePtsMs(frames[explicitIdx], explicitIdx);
+        if (Number.isFinite(explicitPtsMs) && Math.abs(currentMs - explicitPtsMs) > 250) {
+          effectiveMs = explicitPtsMs;
+        }
+      }
+    }
+    const matched = findActiveVideoFrame(frames, effectiveMs);
     const activeFrame = matched?.frame ?? null;
-    const deltaMs = matched ? Math.abs(currentMs - matched.ptsMs) : Infinity;
+    const deltaMs = matched ? Math.abs(effectiveMs - matched.ptsMs) : Infinity;
     const isWithinTolerance =
       Boolean(matched) &&
       (deltaMs <= 250 ||
@@ -2113,71 +2977,246 @@ export function mount(container, ctx = {}) {
       canvasBox.style.aspectRatio = `${frameW} / ${frameH}`;
     }
 
-    if (svgOverlay) {
-      if (
-        state.showVideoBoxes &&
-        isWithinTolerance &&
-        !state.lastRunError &&
-        state.lastRun?.mode !== "FREE_PROMPT" &&
-        frameResult &&
-        frameResult.ok &&
-        frameW > 0 &&
-        frameH > 0
-      ) {
-        renderBboxOverlayIntoSvg(svgOverlay, frameW, frameH, frameResult.detections || [], {
-          showFiltered: state.showFiltered,
-          onlyTargetId: state.filterTargetKey,
-        });
-      } else {
-        svgOverlay.replaceChildren();
-      }
-    }
-
-    // Update top-left live HUD status pill
-    if (state.running) {
+    // 1. State-priority guards FIRST (preserved verbatim before R2/R3 evaluation)
+    const streamingWithPartial = hasPartialStreamFrames();
+    const streamBadgeSuffix =
+      streamingWithPartial && state.streamProgress
+        ? ` · 后台分析 ${state.streamProgress.readyFrames}/${state.streamProgress.totalFrames}`
+        : "";
+    if (state.running && !streamingWithPartial) {
+      svgOverlay?.replaceChildren();
       hudLeft.dataset.tone = "running";
-      hudText.textContent = `并发推理中 · 正在分析 ${frames.length || "视频"} 关键帧...`;
+      hudText.textContent = `并发推理中 · 优先分析首帧（共 ${frames.length || "视频"} 关键帧）...`;
     } else if (!state.session) {
+      svgOverlay?.replaceChildren();
       hudLeft.dataset.tone = "idle";
       hudText.textContent = "本地视频预览 · 点击右侧“开始测试”自动抽帧并叠框";
     } else if (state.lastRunError) {
+      svgOverlay?.replaceChildren();
       hudLeft.dataset.tone = "error";
       hudText.textContent = `本次试测失败：${state.lastRunError.message}`;
     } else if (!state.lastRun) {
+      svgOverlay?.replaceChildren();
       hudLeft.dataset.tone = "idle";
       hudText.textContent = matched
         ? `抽帧就绪 · 帧 #${matched.index + 1}/${frames.length} · ${(matched.ptsMs / 1000).toFixed(2)}s`
         : `已抽帧 ${frames.length} 帧 · 待运行测试`;
-    } else if (frameResult) {
-      if (!isWithinTolerance && matched) {
-        hudLeft.dataset.tone = "idle";
-        hudText.textContent =
-          `非采样时刻 · 最近采样帧 #${matched.index + 1} (${(matched.ptsMs / 1000).toFixed(2)}s)，已隐藏叠框`;
-      } else {
-        const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
-        const ptsSecText = matched ? `${(matched.ptsMs / 1000).toFixed(2)}s` : "—";
-        const outcome = summarizeFrameOutcome(
-          state.lastRun?.mode,
-          epResult?.mode,
-          frameResult,
-          epResult?.ok,
-          epResult?.error_code
-        );
-        hudLeft.dataset.tone = outcome.hudTone;
-        const hiddenSuffix =
-          outcome.ok &&
-          state.lastRun?.mode !== "FREE_PROMPT" &&
-          epResult?.mode !== "CLASSIFICATION" &&
-          !state.showVideoBoxes
-            ? "（叠框已隐藏）"
-            : "";
-        hudText.textContent =
-          `${epName} · 帧 #${(matched?.index ?? 0) + 1}/${frames.length} · ${ptsSecText} · ` +
-          `${outcome.hudOutcomeText}${hiddenSuffix}`;
-      }
     } else {
-      hudLeft.dataset.tone = "idle";
-      hudText.textContent = "等待当前关键帧结果";
+      // 2. Failure check (R2 model-unavailable HUD; skip premature allFailed while still streaming)
+      const runFailure = state.running
+        ? { hasFailure: false, allFailed: false, modelUnavailable: false, shortReason: "" }
+        : analyzeRunFailure(state.lastRun);
+      const epCompletelyFailed =
+        !state.running &&
+        Boolean(epResult) &&
+        !Boolean(epResult.ok) &&
+        !(epResult.frames || []).some((f) => Boolean(f?.ok));
+
+      if (runFailure.allFailed) {
+        svgOverlay?.replaceChildren();
+        hudLeft.dataset.tone = "error";
+        hudText.textContent = runFailure.modelUnavailable
+          ? `当前模型不可用 · ${runFailure.shortReason}`
+          : `推理失败 · ${runFailure.shortReason}`;
+      } else if (epCompletelyFailed) {
+        svgOverlay?.replaceChildren();
+        hudLeft.dataset.tone = "error";
+        const epErrCode = epResult.error_code || "ERROR";
+        const epUnavail =
+          UNAVAILABLE_ERROR_CODES.has(epErrCode) || String(epErrCode).startsWith("HTTP_");
+        hudText.textContent = epUnavail
+          ? `${epResult.endpoint_name || epResult.endpoint_id || "当前节点"} 不可用 · ${epErrCode}`
+          : `${epResult.endpoint_name || epResult.endpoint_id || "当前节点"} 推理失败 · ${epErrCode}`;
+      } else if (state.lastRun.mode === "FREE_PROMPT" || epResult?.mode === "CLASSIFICATION") {
+        // 3. Mode bypass for FREE_PROMPT & CLASSIFICATION
+        svgOverlay?.replaceChildren();
+        if (frameResult) {
+          if (!isWithinTolerance && matched) {
+            hudLeft.dataset.tone = "idle";
+            hudText.textContent =
+              `非采样时刻 · 最近采样帧 #${matched.index + 1} (${(matched.ptsMs / 1000).toFixed(2)}s)，已隐藏叠框`;
+          } else {
+            const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
+            const ptsSecText = matched ? `${(matched.ptsMs / 1000).toFixed(2)}s` : "—";
+            const outcome = summarizeFrameOutcome(
+              state.lastRun?.mode,
+              epResult?.mode,
+              frameResult,
+              epResult?.ok,
+              epResult?.error_code
+            );
+            hudLeft.dataset.tone = outcome.hudTone;
+            hudText.textContent =
+              `${epName} · 帧 #${(matched?.index ?? 0) + 1}/${frames.length} · ${ptsSecText} · ` +
+              `${outcome.hudOutcomeText}`;
+          }
+        } else {
+          hudLeft.dataset.tone = "idle";
+          hudText.textContent = "等待当前关键帧结果";
+        }
+      } else if (epResult) {
+        // 4. Detection Visual Tracking & Keyframe Anchoring (TARGET_SIMULATION + DETECTION)
+        const trackModel = getOrBuildTrackModel(epResult);
+        const evalRes = trackModel
+          ? evaluateDetectionOverlayForVideo(trackModel, video, effectiveMs, {
+              isExplicitSeek,
+              fromPlaybackTick,
+              effW: frameW,
+              effH: frameH,
+            })
+          : null;
+        const evalTrackFrame =
+          evalRes && evalRes.activeFrameIndex !== null
+            ? trackModel?.frames?.[evalRes.activeFrameIndex] ?? null
+            : null;
+        const effW = frameW > 0 ? frameW : Number(evalTrackFrame?.width || 0);
+        const effH = frameH > 0 ? frameH : Number(evalTrackFrame?.height || 0);
+        if (effW > 0 && effH > 0) {
+          canvasBox.style.aspectRatio = `${effW} / ${effH}`;
+        }
+
+        if (svgOverlay) {
+          if (
+            state.showVideoBoxes &&
+            evalRes &&
+            (evalRes.mode === "sampled" ||
+              evalRes.mode === "interpolated" ||
+              evalRes.mode === "visual") &&
+            !evalRes.failedSampledFrame &&
+            effW > 0 &&
+            effH > 0
+          ) {
+            renderBboxOverlayIntoSvg(svgOverlay, effW, effH, evalRes.boxes || [], {
+              showFiltered: state.showFiltered,
+              onlyTargetId: state.filterTargetKey,
+            });
+          } else {
+            svgOverlay.replaceChildren();
+          }
+        }
+
+        if (!evalRes || evalRes.mode === "none") {
+          if (evalRes?.bothBoundsFailed && (epResult.frames || []).length > 0) {
+            hudLeft.dataset.tone = "error";
+            hudText.textContent = "当前片段采样帧均推理失败";
+          } else {
+            hudLeft.dataset.tone = "idle";
+            hudText.textContent = "等待当前关键帧结果";
+          }
+        } else if (evalRes.mode === "outside") {
+          hudLeft.dataset.tone = "idle";
+          const prefix = evalRes.sampledOnly ? "仅采样帧模式" : "非采样时刻";
+          if (matched) {
+            hudText.textContent =
+              `${prefix} · 最近采样帧 #${matched.index + 1} (${(matched.ptsMs / 1000).toFixed(2)}s)，已隐藏叠框`;
+          } else {
+            hudText.textContent = `${prefix}，已隐藏叠框`;
+          }
+        } else if (evalRes.mode === "visual_unanchored") {
+          hudLeft.dataset.tone = "idle";
+          const anchorHintIdx = (evalRes.prevFrameIndex ?? 0) + 1;
+          hudText.textContent =
+            `非采样时刻 · 从关键帧 #${anchorHintIdx} 播放即可启用像素视觉跟踪，或点击圆点跳至采样帧`;
+        } else if (evalRes.failedSampledFrame || evalRes.bothBoundsFailed) {
+          hudLeft.dataset.tone = "error";
+          const sampledName = evalTrackFrame?.fileName ?? activeFrame?.file_name ?? null;
+          const sampledFrameRes =
+            sampledName && epResult
+              ? (epResult.frames || []).find((f) => f.file_name === sampledName) ?? frameResult
+              : frameResult;
+          if (evalRes.failedSampledFrame && sampledFrameRes) {
+            const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
+            const sampledPtsMs = evalTrackFrame?.ptsMs ?? matched?.ptsMs ?? 0;
+            const ptsSecText = `${(sampledPtsMs / 1000).toFixed(2)}s`;
+            const sampledIdx = sampledName
+              ? Math.max(0, frames.findIndex((f) => f.file_name === sampledName))
+              : matched?.index ?? 0;
+            const outcome = summarizeFrameOutcome(
+              state.lastRun?.mode,
+              epResult?.mode,
+              sampledFrameRes,
+              epResult?.ok,
+              epResult?.error_code
+            );
+            hudText.textContent =
+              `${epName} · 帧 #${sampledIdx + 1}/${frames.length} · ${ptsSecText} · ` +
+              `${outcome.hudOutcomeText}`;
+          } else {
+            hudText.textContent = "当前片段采样帧均推理失败";
+          }
+        } else if (evalRes.mode === "visual" || evalRes.mode === "interpolated") {
+          const visibleBoxes = (evalRes.boxes || []).filter((det) => {
+            const isSuppressed = det.suppressed_by !== null && det.suppressed_by !== undefined;
+            const isFiltered = det.filtered_reason !== null && det.filtered_reason !== undefined;
+            if (isSuppressed) {
+              return false;
+            }
+            if (isFiltered && !state.showFiltered) {
+              return false;
+            }
+            if (
+              state.filterTargetKey !== null &&
+              String(det.target_id) !== String(state.filterTargetKey) &&
+              String(det.target_name || "") !== String(state.filterTargetKey)
+            ) {
+              return false;
+            }
+            return true;
+          });
+          const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
+          hudLeft.dataset.tone = visibleBoxes.length > 0 ? "hit" : "idle";
+          if (evalRes.mode === "visual") {
+            const anchorLabel =
+              evalRes.anchorFrameIndex !== null && evalRes.anchorFrameIndex !== undefined
+                ? `锚点帧 #${evalRes.anchorFrameIndex + 1}`
+                : `帧 #${(evalRes.prevFrameIndex ?? 0) + 1}`;
+            hudText.textContent =
+              `${epName} · ${anchorLabel} · ` +
+              `${visibleBoxes.length > 0 ? `视觉跟踪 ${visibleBoxes.length} 框` : "视觉跟踪（无目标）"}` +
+              `${!state.showVideoBoxes ? "（叠框已隐藏）" : ""}${streamBadgeSuffix}`;
+          } else {
+            hudText.textContent =
+              `${epName} · 帧 #${evalRes.prevFrameIndex + 1}->#${evalRes.nextFrameIndex + 1} · ` +
+              `${visibleBoxes.length > 0 ? `平滑跟踪 ${visibleBoxes.length} 框` : "帧间插值（无目标）"}` +
+              `${!state.showVideoBoxes ? "（叠框已隐藏）" : ""}${streamBadgeSuffix}`;
+          }
+        } else {
+          const sampledName = evalTrackFrame?.fileName ?? activeFrame?.file_name ?? null;
+          const sampledFrameRes =
+            sampledName && epResult
+              ? (epResult.frames || []).find((f) => f.file_name === sampledName) ?? frameResult
+              : frameResult;
+          const sampledPtsMs = evalTrackFrame?.ptsMs ?? matched?.ptsMs ?? 0;
+          const sampledIdx = sampledName
+            ? Math.max(0, frames.findIndex((f) => f.file_name === sampledName))
+            : matched?.index ?? 0;
+          if (sampledFrameRes) {
+            const epName = epResult?.endpoint_name || epResult?.endpoint_id || "模型";
+            const ptsSecText = `${(sampledPtsMs / 1000).toFixed(2)}s`;
+            const outcome = summarizeFrameOutcome(
+              state.lastRun?.mode,
+              epResult?.mode,
+              sampledFrameRes,
+              epResult?.ok,
+              epResult?.error_code
+            );
+            hudLeft.dataset.tone = outcome.hudTone;
+            const hiddenSuffix = outcome.ok && !state.showVideoBoxes ? "（叠框已隐藏）" : "";
+            hudText.textContent =
+              `${epName} · 帧 #${sampledIdx + 1}/${frames.length} · ${ptsSecText} · ` +
+              `${outcome.hudOutcomeText}${hiddenSuffix}${streamBadgeSuffix}`;
+          } else {
+            hudLeft.dataset.tone = state.running ? "running" : "idle";
+            hudText.textContent = state.running
+              ? `后台分析中${streamBadgeSuffix}`
+              : "等待当前关键帧结果";
+          }
+        }
+      } else {
+        svgOverlay?.replaceChildren();
+        hudLeft.dataset.tone = "idle";
+        hudText.textContent = "等待当前关键帧结果";
+      }
     }
     void hudDot;
 
@@ -2256,6 +3295,22 @@ export function mount(container, ctx = {}) {
       hudText,
     ]);
 
+    const trackModeBtn = el("button", {
+      type: "button",
+      className: "pg-stage-hud-btn",
+      textContent: state.videoTrackMode === "visual" ? "跟踪: 视觉" : "跟踪: 仅采样帧",
+      title: "切换像素视觉跟踪与仅采样关键帧叠框",
+    });
+    trackModeBtn.setAttribute("aria-pressed", String(state.videoTrackMode === "visual"));
+    trackModeBtn.addEventListener("click", () => {
+      state.videoTrackMode = state.videoTrackMode === "visual" ? "sampled_only" : "visual";
+      trackModeBtn.setAttribute("aria-pressed", String(state.videoTrackMode === "visual"));
+      trackModeBtn.textContent = state.videoTrackMode === "visual" ? "跟踪: 视觉" : "跟踪: 仅采样帧";
+      visualTracker.prevGray = null;
+      visualTracker.tracks = [];
+      syncVideoOverlay();
+    });
+
     const toggleBoxesBtn = el("button", {
       type: "button",
       className: "pg-stage-hud-btn",
@@ -2272,7 +3327,7 @@ export function mount(container, ctx = {}) {
     const viewport = el("div", { className: "pg-video-viewport" }, [
       canvasBox,
       hudLeft,
-      el("div", { className: "pg-stage-hud-right" }, [toggleBoxesBtn]),
+      el("div", { className: "pg-stage-hud-right" }, [trackModeBtn, toggleBoxesBtn]),
     ]);
 
     const playBtn = el("button", { type: "button", className: "pg-vid-btn pg-vid-play-btn" });
@@ -2392,6 +3447,7 @@ export function mount(container, ctx = {}) {
     });
     video.addEventListener("play", () => {
       updateVideoPlayIcon();
+      syncVideoOverlay({ fromPlaybackTick: true });
       startVideoSyncLoop();
     });
     video.addEventListener("pause", () => {
@@ -2622,8 +3678,13 @@ export function mount(container, ctx = {}) {
     runBtn.textContent = state.uploading
       ? "上传抽帧中..."
       : state.running
-        ? "并发测试运行中..."
+        ? state.streamProgress
+          ? `分析中 (${state.streamProgress.readyFrames}/${state.streamProgress.totalFrames} 帧)...`
+          : "并发测试运行中..."
         : "开始测试";
+    stopRunBtn.hidden = !(state.running && activeRunAbortController !== null);
+    stopRunBtn.disabled = activeRunAborted;
+    stopRunBtn.textContent = activeRunAborted ? "正在停止..." : "停止分析";
     if (state.clearing) {
       runHintNote.textContent = "正在清理当前会话...";
     } else if (state.uploading) {
@@ -2632,7 +3693,10 @@ export function mount(container, ctx = {}) {
           ? "正在上传视频并抽取关键帧，请稍候..."
           : "正在上传并预处理素材，请稍候...";
     } else if (state.running) {
-      runHintNote.textContent = `并发测试运行中 · 正在等待 ${state.selectedEndpointIds.size} 个模型节点返回结果...`;
+      runHintNote.textContent =
+        state.streamProgress && state.streamProgress.readyFrames > 0
+          ? `已就绪 ${state.streamProgress.readyFrames}/${state.streamProgress.totalFrames} 帧 · 可立即带框播放，其余帧持续回填中`
+          : `并发测试运行中 · 优先分析首帧，完成后立即出框...`;
     } else if (state.invalidUploadFile) {
       runHintNote.textContent = "当前所选素材无效或解码失败，请重新选择完好的图片或短视频";
     } else if (!hasMedia) {
@@ -3003,14 +4067,14 @@ export function mount(container, ctx = {}) {
       state.selectedFrameName ??
       (state.lastRun?.frames?.[0]?.file_name || activeSessionFrame?.file_name || null);
 
-    if (state.running) {
+    if (state.running && !hasPartialStreamFrames()) {
       compareSummaryBar.hidden = true;
       const nodeCount = state.selectedEndpointIds.size;
       resultsSummary.textContent = `运行中：正在并发试测 ${nodeCount} 个节点（${activeFrameName || "当前素材"}）...`;
       compareGrid.appendChild(
         el("div", { className: "notice", dataset: { tone: "info" }, role: "status" }, [
           el("span", {
-            textContent: `正在向 ${nodeCount} 个模型节点并发发送请求，结果返回后将按同帧对齐展示...`,
+            textContent: `正在向 ${nodeCount} 个模型节点并发发送请求，优先返回首帧结果...`,
           }),
         ])
       );
@@ -3152,6 +4216,17 @@ export function mount(container, ctx = {}) {
       );
     }
 
+    if (state.running && state.streamProgress) {
+      compareSummaryBar.appendChild(
+        el("div", { className: "notice", dataset: { tone: "info" }, role: "status" }, [
+          el("span", {
+            textContent:
+              `后台流式分析中：已就绪 ${state.streamProgress.readyFrames}/${state.streamProgress.totalFrames} 帧，已返回帧可立即查看或带框播放。`,
+          }),
+        ])
+      );
+    }
+
     const barTop = el("div", { className: "pg-compare-bar-top" });
     const prevNodesSummary = run._runMeta?.endpointNames?.length
       ? ` · 节点：${run._runMeta.endpointNames.join("、")}`
@@ -3224,6 +4299,7 @@ export function mount(container, ctx = {}) {
       chip.setAttribute("aria-pressed", String(isSelectedNarrow));
       chip.addEventListener("click", () => {
         state.activeNarrowEndpointId = epId;
+        invalidateTrackModelCache();
         renderVideoTimelineMarkers();
         syncVideoOverlay();
         renderVideoMetaStrip();
@@ -3672,6 +4748,7 @@ export function mount(container, ctx = {}) {
     setError("");
     setUploadError("");
     setInfo("");
+    clearModelAlert();
     state.invalidUploadFile = false;
     state.uploading = true;
     state.pendingUnuploadedFile = false;
@@ -3703,6 +4780,8 @@ export function mount(container, ctx = {}) {
       state.selectedFrameName = uploaded.frames?.[0]?.file_name ?? null;
       state.lastRun = null;
       state.lastRunError = null;
+      invalidateTrackModelCache();
+      clearModelAlert();
       state.filterTargetKey = null;
       state.invalidUploadFile = false;
       state.pendingUnuploadedFile = false;
@@ -3737,6 +4816,7 @@ export function mount(container, ctx = {}) {
   }
 
   function clearLocalSessionState(infoText, toastType = "info") {
+    abortActiveRun();
     mediaSeq += 1;
     runSeq += 1;
     setLocalPreviewFile(null);
@@ -3744,6 +4824,8 @@ export function mount(container, ctx = {}) {
     state.selectedFrameName = null;
     state.lastRun = null;
     state.lastRunError = null;
+    state.streamProgress = null;
+    invalidateTrackModelCache();
     state.activeNarrowEndpointId = null;
     state.pendingUnuploadedFile = false;
     state.invalidUploadFile = false;
@@ -3764,6 +4846,7 @@ export function mount(container, ctx = {}) {
     setError("");
     setUploadError("");
     setParamError("");
+    clearModelAlert();
     setInfo(infoText);
     showToast(infoText, toastType);
     renderSessionFrames();
@@ -3897,29 +4980,241 @@ export function mount(container, ctx = {}) {
     setError("");
     setParamError("");
     setInfo("");
+    clearModelAlert();
     state.lastRunError = null;
     state.running = true;
+    activeRunAborted = false;
+    const totalSessionFrames = (state.session?.frames || []).length || 1;
+    state.streamProgress = useStreamingRun
+      ? {
+          doneJobs: 0,
+          totalJobs: totalSessionFrames * frozenEndpointIds.length,
+          readyFrames: 0,
+          totalFrames: totalSessionFrames,
+        }
+      : null;
     updateControlsState();
     syncVideoOverlay();
     renderResults();
     try {
-      const runResult = await apiFetch("/api/playground/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      let runResult = null;
+      if (useStreamingRun) {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        activeRunAbortController = controller;
+        updateControlsState();
+        let autoPositionedFirstFrame = false;
+        const readyFrameNames = new Set();
+
+        const handleStreamEvent = (event) => {
+          if (
+            destroyed ||
+            myMediaSeq !== mediaSeq ||
+            myRunSeq !== runSeq ||
+            state.session?.session_id !== payload.session_id
+          ) {
+            return;
+          }
+          if (!event || typeof event !== "object") {
+            return;
+          }
+          if (event.type === "init") {
+            const initFrames = Array.isArray(event.frames) ? event.frames : [];
+            const initEndpoints = Array.isArray(event.endpoints) ? event.endpoints : [];
+            state.lastRun = {
+              session_id: event.session_id || payload.session_id,
+              mode: event.mode || frozenMode,
+              tile_mode: event.tile_mode || frozenModeFields.tile_mode || "FULL",
+              tile_overlap: event.tile_overlap ?? 0,
+              frames: initFrames,
+              targets: Array.isArray(event.targets) ? event.targets : [],
+              results: initEndpoints.map((ep) => ({
+                ...ep,
+                ok: true,
+                error_code: null,
+                error_message: null,
+                latency_ms: 0,
+                prompt_tokens: null,
+                completion_tokens: null,
+                frames: [],
+              })),
+              _runMeta: runMeta,
+              _streaming: true,
+            };
+            state.filterTargetKey = null;
+            invalidateTrackModelCache();
+            state.streamProgress = {
+              doneJobs: 0,
+              totalJobs: Math.max(1, initFrames.length * Math.max(1, initEndpoints.length)),
+              readyFrames: 0,
+              totalFrames: Math.max(1, initFrames.length),
+            };
+            updateControlsState();
+            renderVideoTimelineMarkers();
+            syncVideoOverlay();
+            return;
+          }
+          if (event.type === "frame" && state.lastRun && event.frame) {
+            const epEntry = (state.lastRun.results || []).find(
+              (r) => String(r.endpoint_id) === String(event.endpoint_id)
+            );
+            if (epEntry) {
+              const incoming = event.frame;
+              const existingIdx = epEntry.frames.findIndex(
+                (f) => f.file_name === incoming.file_name
+              );
+              if (existingIdx >= 0) {
+                epEntry.frames[existingIdx] = incoming;
+              } else {
+                epEntry.frames.push(incoming);
+                epEntry.frames.sort(
+                  (a, b) => Number(a.frame_index ?? 0) - Number(b.frame_index ?? 0)
+                );
+              }
+              const firstErr = epEntry.frames.find((f) => !f.ok) || null;
+              epEntry.ok = epEntry.frames.every((f) => Boolean(f.ok));
+              epEntry.error_code = firstErr ? firstErr.error_code : null;
+              epEntry.error_message = firstErr ? firstErr.error_message : null;
+              epEntry.latency_ms = epEntry.frames.reduce(
+                (acc, f) => acc + Number(f.latency_ms || 0),
+                0
+              );
+            }
+            if (state.streamProgress) {
+              state.streamProgress.doneJobs += 1;
+              if (event.frame.file_name) {
+                readyFrameNames.add(String(event.frame.file_name));
+              }
+              state.streamProgress.readyFrames = readyFrameNames.size;
+            }
+            // Rebuild trackModel incrementally without wiping active visual tracking
+            invalidateTrackModelCache({ preserveVisualTracker: true });
+
+            // Auto-position paused video at t=0 onto first ready frame so user sees boxes immediately
+            if (
+              !autoPositionedFirstFrame &&
+              event.frame.ok &&
+              state.localMediaKind === "video" &&
+              state.stageView === "video" &&
+              videoStageRefs?.video
+            ) {
+              autoPositionedFirstFrame = true;
+              const vid = videoStageRefs.video;
+              const framePtsMs = getFramePtsMs(event.frame, Number(event.frame.frame_index ?? 0));
+              if (
+                vid.paused &&
+                !isScrubbingVideo &&
+                Number(vid.currentTime || 0) * 1000 < framePtsMs - 250
+              ) {
+                state.selectedFrameName = event.frame.file_name;
+                lastOverlayFrameName = event.frame.file_name;
+                explicitSeekFrameName = event.frame.file_name;
+                try {
+                  vid.currentTime = framePtsMs / 1000;
+                } catch {
+                  // ignore
+                }
+                syncThumbSelectionInPlace();
+              }
+            }
+
+            updateControlsState();
+            renderVideoTimelineMarkers();
+            syncVideoOverlay();
+            renderVideoMetaStrip();
+            renderResults();
+            return;
+          }
+          if (event.type === "endpoint_done" && state.lastRun && event.result) {
+            const idx = (state.lastRun.results || []).findIndex(
+              (r) => String(r.endpoint_id) === String(event.endpoint_id)
+            );
+            if (idx >= 0) {
+              state.lastRun.results[idx] = event.result;
+            } else {
+              state.lastRun.results.push(event.result);
+            }
+            invalidateTrackModelCache({ preserveVisualTracker: true });
+            renderVideoTimelineMarkers();
+            syncVideoOverlay();
+            renderVideoMetaStrip();
+            renderResults();
+            return;
+          }
+          if (event.type === "done" && event.payload) {
+            runResult = event.payload;
+          }
+        };
+
+        const streamFinal = await apiFetchStream(
+          "/api/playground/run/stream",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: controller ? controller.signal : undefined,
+          },
+          handleStreamEvent
+        );
+        if (streamFinal) {
+          runResult = streamFinal;
+        }
+      } else {
+        runResult = await apiFetch("/api/playground/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
       if (destroyed || myMediaSeq !== mediaSeq || myRunSeq !== runSeq) {
         return;
       }
       if (state.session?.session_id !== payload.session_id) {
         return;
       }
-      state.lastRun = { ...runResult, _runMeta: runMeta };
-      state.lastRunError = null;
-      state.filterTargetKey = null;
+      if (runResult) {
+        const hadVisualDuringStream = Boolean(useStreamingRun && visualTracker.isAnchored());
+        state.lastRun = { ...runResult, _runMeta: runMeta };
+        state.lastRunError = null;
+        state.filterTargetKey = null;
+        invalidateTrackModelCache({ preserveVisualTracker: hadVisualDuringStream });
+      }
+      const failureAnalysis = analyzeRunFailure(state.lastRun);
+      if (failureAnalysis.hasFailure) {
+        showModelAlert(failureAnalysis);
+        showToast(
+          `${failureAnalysis.title}：${failureAnalysis.shortReason}`,
+          failureAnalysis.allFailed ? "error" : "warning",
+          { durationMs: 8000 }
+        );
+      } else {
+        clearModelAlert();
+      }
       renderSessionFrames();
     } catch (error) {
+      const isUserAbort =
+        activeRunAborted ||
+        error?.name === "AbortError" ||
+        String(error?.message || "").toLowerCase().includes("abort");
       if (
+        isUserAbort &&
+        !destroyed &&
+        myMediaSeq === mediaSeq &&
+        myRunSeq === runSeq &&
+        state.session?.session_id === payload.session_id
+      ) {
+        const readyCnt = state.streamProgress?.readyFrames ?? 0;
+        const totalCnt = state.streamProgress?.totalFrames ?? totalSessionFrames;
+        if (state.lastRun && readyCnt > 0) {
+          state.lastRun._aborted = true;
+          delete state.lastRun._streaming;
+          invalidateTrackModelCache({ preserveVisualTracker: visualTracker.isAnchored() });
+          showToast(`已停止分析，已保留完成的 ${readyCnt}/${totalCnt} 帧结果。`, "info");
+        } else {
+          state.lastRun = null;
+          invalidateTrackModelCache();
+          showToast("已停止当前分析。", "info");
+        }
+      } else if (
         !destroyed &&
         myMediaSeq === mediaSeq &&
         myRunSeq === runSeq &&
@@ -3932,9 +5227,15 @@ export function mount(container, ctx = {}) {
           status: error?.status ?? null,
           runMeta,
         };
+        const failureAnalysis = analyzeRunFailure(null, error);
+        showModelAlert(failureAnalysis);
+        showToast(`${failureAnalysis.title}：${failureAnalysis.shortReason}`, "error", {
+          durationMs: 8000,
+        });
         if (error && Number(error.status) === 404) {
           state.session = null;
           state.lastRun = null;
+          invalidateTrackModelCache();
           state.selectedFrameName = null;
           state.filterTargetKey = null;
           renderedThumbSessionId = null;
@@ -3944,7 +5245,10 @@ export function mount(container, ctx = {}) {
       }
     } finally {
       if (myMediaSeq === mediaSeq && myRunSeq === runSeq) {
+        activeRunAbortController = null;
+        activeRunAborted = false;
         state.running = false;
+        state.streamProgress = null;
       }
       if (!destroyed && myMediaSeq === mediaSeq && myRunSeq === runSeq) {
         updateControlsState();
@@ -3955,6 +5259,7 @@ export function mount(container, ctx = {}) {
   }
 
   function handlePickedFileChange(file) {
+    abortActiveRun();
     mediaSeq += 1;
     runSeq += 1;
     const prevSid = state.session?.session_id ?? null;
@@ -3964,6 +5269,8 @@ export function mount(container, ctx = {}) {
     state.session = null;
     state.lastRun = null;
     state.lastRunError = null;
+    state.streamProgress = null;
+    invalidateTrackModelCache();
     state.selectedFrameName = null;
     state.activeNarrowEndpointId = null;
     state.filterTargetKey = null;
@@ -3975,6 +5282,7 @@ export function mount(container, ctx = {}) {
     explicitSeekFrameName = null;
     setUploadError("");
     setError("");
+    clearModelAlert();
     setInfo("");
     if (file) {
       state.pendingUnuploadedFile = true;
@@ -4087,6 +5395,10 @@ export function mount(container, ctx = {}) {
   });
   refreshEndpointsBtn.addEventListener("click", loadMetadata);
   runBtn.addEventListener("click", handleRun);
+  stopRunBtn.addEventListener("click", () => {
+    abortActiveRun();
+    updateControlsState();
+  });
 
   modeTargetBtn.addEventListener("click", () => {
     state.mode = "TARGET_SIMULATION";
@@ -4141,6 +5453,7 @@ export function mount(container, ctx = {}) {
   loadMetadata();
 
   function cleanup() {
+    abortActiveRun();
     destroyed = true;
     metadataSeq += 1;
     mediaSeq += 1;
@@ -4154,6 +5467,7 @@ export function mount(container, ctx = {}) {
     state.selectedFrameName = null;
     state.lastRun = null;
     state.lastRunError = null;
+    invalidateTrackModelCache();
     renderedThumbSessionId = null;
     bestEffortDeleteSession(activeSid);
     container.replaceChildren();

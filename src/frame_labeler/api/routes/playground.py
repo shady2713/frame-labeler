@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from frame_labeler.api.routes.system import is_disk_full, mark_enospc
@@ -173,6 +176,63 @@ async def run_playground(
         )
     except Exception as exc:
         raise _translate_playground_error(exc) from exc
+
+
+@router.post("/playground/run/stream")
+async def run_playground_stream(
+    payload: PlaygroundRunRequest,
+    request: Request,
+) -> StreamingResponse:
+    service = _get_playground_service(request)
+    normalized_targets: list[str | dict[str, Any]] | None = None
+    if payload.targets is not None:
+        normalized_targets = [
+            item.model_dump() if isinstance(item, PlaygroundTargetInput) else item
+            for item in payload.targets
+        ]
+    try:
+        event_stream = await service.open_inference_stream(
+            session_id=payload.session_id,
+            endpoint_ids=payload.endpoint_ids,
+            mode=payload.mode,
+            prompt=payload.prompt,
+            system_prompt=payload.system_prompt,
+            targets=normalized_targets,
+            target_ids=payload.target_ids,
+            tile_mode=payload.tile_mode,
+            tile_overlap=payload.tile_overlap,
+            coord_space=payload.coord_space,
+            batch_size=payload.batch_size,
+            guardrails=(
+                payload.guardrails.model_dump(exclude_unset=True)
+                if payload.guardrails is not None
+                else None
+            ),
+            frame_names=payload.frame_names,
+        )
+    except Exception as exc:
+        raise _translate_playground_error(exc) from exc
+
+    async def _ndjson_body() -> AsyncIterator[bytes]:
+        try:
+            async for event in event_stream:
+                if await request.is_disconnected():
+                    break
+                line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+                yield line.encode("utf-8")
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        finally:
+            await event_stream.aclose()
+
+    return StreamingResponse(
+        _ndjson_body(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/playground/sessions/{session_id}/frames/{file_name:path}")

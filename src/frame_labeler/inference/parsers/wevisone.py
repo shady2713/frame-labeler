@@ -50,6 +50,7 @@ _LEGACY_RECORD_PATTERN = re.compile(
     r"[ \t]*,[ \t]*"
     r"\([ \t]*(?P<x2>[^,()<>\s]+)[ \t]*,[ \t]*(?P<y2>[^,()<>\s]+)[ \t]*\)[ \t]*<\|box_end\|>"
 )
+_TRAILING_EOS_TOKENS_PATTERN = re.compile(r"(?:\s*(?:<\|im_end\|>|<\|endoftext\|>))+\s*$")
 
 
 def _parse_finite_coord(raw: str) -> float:
@@ -191,9 +192,11 @@ class WeVisOneTokenParser:
         if not isinstance(content, str):
             raise ParserError("检测输出必须为字符串")
 
-        stripped = content.strip()
+        stripped = _TRAILING_EOS_TOKENS_PATTERN.sub("", content).strip()
         if not stripped:
             raise ParserError("wevisone_token 检测输出为空")
+        if "<|im_end|>" in stripped or "<|endoftext|>" in stripped:
+            raise ParserError("wevisone_token 输出包含无法识别或截断的语法")
         if stripped == EMPTY_SENTINEL:
             return ParsedBatchResult(
                 mode=self.mode,

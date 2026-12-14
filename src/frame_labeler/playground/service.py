@@ -594,6 +594,38 @@ def _sum_optional_ints(values: Sequence[int | None]) -> int | None:
     return sum(present) if present else None
 
 
+@dataclass(frozen=True)
+class _PreparedRunPlan:
+    session_id: str
+    session_dir: Path
+    selected_frames: list[FrameMeta]
+    endpoints: list[dict[str, Any]]
+    mode: str
+    prompt: str | None
+    system_prompt: str | None
+    targets: list[dict[str, Any]]
+    tile_mode: str
+    tile_overlap: float
+    guardrail_config: GuardrailConfig
+    nms_iou: float
+    batch_size: int
+
+
+async def _cancel_and_drain(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    pending = [task for task in tasks if not task.done()]
+    while pending:
+        try:
+            await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+        pending = [task for task in tasks if not task.done()]
+
+
 class PlaygroundService:
     """Isolated Model Playground manager; strictly read-only against SQLite."""
 
@@ -1870,10 +1902,12 @@ class PlaygroundService:
         guardrail_config: GuardrailConfig,
         nms_iou: float,
         batch_size: int,
+        on_frame_complete: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         ep_start = time.monotonic()
+        endpoint_id = str(endpoint["endpoint_id"])
         base_summary = {
-            "endpoint_id": str(endpoint["endpoint_id"]),
+            "endpoint_id": endpoint_id,
             "endpoint_name": str(endpoint["name"]),
             "model": str(endpoint["model"]),
             "mode": str(endpoint["mode"]),
@@ -1894,43 +1928,76 @@ class PlaygroundService:
                 "frames": [],
             }
 
-        if mode == "FREE_PROMPT":
-            assert prompt is not None
-            frame_results = await _gather_structured(
-                [
-                    self._run_free_prompt_frame(
-                        session_id=session_id,
-                        session_dir=session_dir,
-                        frame=frame,
-                        endpoint=endpoint,
-                        api_key=api_key,
-                        prompt=prompt,
-                        system_prompt=system_prompt,
-                    )
-                    for frame in frames
-                ]
-            )
-        else:
-            frame_results = await _gather_structured(
-                [
-                    self._run_target_simulation_frame(
-                        session_id=session_id,
-                        session_dir=session_dir,
-                        frame=frame,
-                        endpoint=endpoint,
-                        api_key=api_key,
-                        targets=targets,
-                        tile_mode=tile_mode,
-                        tile_overlap=tile_overlap,
-                        guardrail_config=guardrail_config,
-                        nms_iou=nms_iou,
-                        batch_size=batch_size,
-                    )
-                    for frame in frames
-                ]
+        async def _execute_one_frame(frame: FrameMeta) -> dict[str, Any]:
+            if mode == "FREE_PROMPT":
+                assert prompt is not None
+                return await self._run_free_prompt_frame(
+                    session_id=session_id,
+                    session_dir=session_dir,
+                    frame=frame,
+                    endpoint=endpoint,
+                    api_key=api_key,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                )
+            return await self._run_target_simulation_frame(
+                session_id=session_id,
+                session_dir=session_dir,
+                frame=frame,
+                endpoint=endpoint,
+                api_key=api_key,
+                targets=targets,
+                tile_mode=tile_mode,
+                tile_overlap=tile_overlap,
+                guardrail_config=guardrail_config,
+                nms_iou=nms_iou,
+                batch_size=batch_size,
             )
 
-        frame_list = list(frame_results)
+        tiles_per_frame = (
+            1
+            if mode == "FREE_PROMPT" or tile_mode == "FULL"
+            else (4 if tile_mode == "GRID_2X2" else 9)
+        )
+        max_concurrency = max(1, int(endpoint.get("max_concurrency", 4)))
+        max_frames_in_flight = max(1, max_concurrency // tiles_per_frame)
+
+        results_by_pos: list[dict[str, Any] | None] = [None] * len(frames)
+        in_flight: dict[asyncio.Task[dict[str, Any]], int] = {}
+        next_pos = 0
+
+        def _schedule_more() -> None:
+            nonlocal next_pos
+            while next_pos < len(frames) and len(in_flight) < max_frames_in_flight:
+                pos = next_pos
+                next_pos += 1
+                task = asyncio.create_task(_execute_one_frame(frames[pos]))
+                in_flight[task] = pos
+
+        try:
+            _schedule_more()
+            while in_flight:
+                done, _ = await asyncio.wait(
+                    in_flight.keys(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                completed_pairs: list[tuple[int, dict[str, Any]]] = []
+                for task in done:
+                    pos = in_flight.pop(task)
+                    frame_res = task.result()
+                    results_by_pos[pos] = frame_res
+                    completed_pairs.append((pos, frame_res))
+                # Start next frames immediately so GPU stays saturated while streaming
+                _schedule_more()
+                completed_pairs.sort(key=lambda item: item[0])
+                if on_frame_complete is not None:
+                    for _pos, frame_res in completed_pairs:
+                        await on_frame_complete(endpoint_id, frame_res)
+        except BaseException:
+            await _cancel_and_drain(list(in_flight.keys()))
+            raise
+
+        frame_list = [res for res in results_by_pos if res is not None]
         first_err = next((f for f in frame_list if not f["ok"]), None)
         return {
             **base_summary,
@@ -1943,24 +2010,17 @@ class PlaygroundService:
             "frames": frame_list,
         }
 
-    async def run_inference(
+    def _validate_run_inputs(
         self,
         *,
-        session_id: str,
         endpoint_ids: Sequence[str],
         mode: str,
-        prompt: str | None = None,
-        system_prompt: str | None = None,
-        targets: Sequence[str | Mapping[str, Any]] | None = None,
-        target_ids: Sequence[str] | None = None,
-        tile_mode: str | None = None,
-        tile_overlap: float | None = None,
-        coord_space: str = "normalized",
-        batch_size: int | None = None,
-        guardrails: Mapping[str, Any] | None = None,
-        frame_names: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
-        """Run FREE_PROMPT or TARGET_SIMULATION concurrently across 1..N endpoints."""
+        prompt: str | None,
+        tile_mode: str | None,
+        tile_overlap: float | None,
+        coord_space: str,
+        target_ids: Sequence[str] | None,
+    ) -> tuple[list[str], str | None, list[str]]:
         if mode not in ("FREE_PROMPT", "TARGET_SIMULATION"):
             raise PlaygroundValidationError(f"不支持的测试模式: {mode}")
 
@@ -1987,175 +2047,411 @@ class PlaygroundService:
                 raise PlaygroundValidationError(f"不支持的坐标空间: {coord_space}")
 
         dedup_target_ids = list(dict.fromkeys(str(tid) for tid in (target_ids or ()) if str(tid)))
+        return dedup_endpoint_ids, clean_prompt, dedup_target_ids
+
+    def _prepare_run_plan_for_session(
+        self,
+        *,
+        session: PlaygroundSession,
+        dedup_endpoint_ids: list[str],
+        mode: str,
+        clean_prompt: str | None,
+        system_prompt: str | None,
+        targets: Sequence[str | Mapping[str, Any]] | None,
+        dedup_target_ids: list[str],
+        tile_mode: str | None,
+        tile_overlap: float | None,
+        coord_space: str,
+        batch_size: int | None,
+        guardrails: Mapping[str, Any] | None,
+        frame_names: Sequence[str] | None,
+    ) -> _PreparedRunPlan:
+        if frame_names is not None:
+            selected_names = list(dict.fromkeys(str(name) for name in frame_names))
+            if not selected_names:
+                raise PlaygroundValidationError("frame_names 不能为空列表")
+            selected_frames: list[FrameMeta] = []
+            for fname in selected_names:
+                if not _is_safe_component(fname):
+                    raise PlaygroundForbiddenError(f"非法的帧文件名: {fname}")
+                meta = session.registered_frames.get(fname)
+                if meta is None:
+                    raise PlaygroundNotFoundError(f"帧文件未在该会话中登记: {fname}")
+                selected_frames.append(meta)
+        else:
+            selected_frames = list(session.registered_frames.values())
+
+        # STRICT ISOLATION: only read via read_snapshot() (?mode=ro).
+        with self.database.read_snapshot() as conn:
+            endpoints = get_endpoints_by_ids(conn, dedup_endpoint_ids)
+            db_targets = (
+                get_targets_by_ids(conn, dedup_target_ids)
+                if mode == "TARGET_SIMULATION" and dedup_target_ids
+                else []
+            )
+            inference_defaults = get_setting(conn, "inference_defaults", {}) or {}
+
+        if len(endpoints) != len(dedup_endpoint_ids):
+            found = {str(ep["endpoint_id"]) for ep in endpoints}
+            missing = [eid for eid in dedup_endpoint_ids if eid not in found]
+            raise PlaygroundValidationError(f"存在未找到的模型节点 ID: {missing}")
+
+        inactive = [
+            str(ep["name"])
+            for ep in endpoints
+            if int(ep.get("archived", 0)) == 1 or int(ep.get("enabled", 1)) != 1
+        ]
+        if inactive:
+            raise PlaygroundValidationError(f"以下模型节点未启用或已归档: {inactive}")
+
+        resolved_targets: list[dict[str, Any]] = []
+        if mode == "TARGET_SIMULATION":
+            if coord_space == "pixels" and any(
+                str(ep.get("parser_profile", "")) == "wevisone_token" for ep in endpoints
+            ):
+                raise PlaygroundValidationError(
+                    "wevisone_token 仅支持归一化坐标 (normalized)，不支持 pixels 坐标空间"
+                )
+            if len(db_targets) != len(dedup_target_ids):
+                found_tids = {str(t["target_id"]) for t in db_targets}
+                missing_tids = [tid for tid in dedup_target_ids if tid not in found_tids]
+                raise PlaygroundValidationError(f"存在未找到的目标 ID: {missing_tids}")
+            resolved_targets = self._resolve_targets_for_simulation(
+                db_targets=db_targets,
+                custom_targets=targets,
+            )
+
+        effective_tile_mode = (
+            tile_mode
+            if tile_mode is not None
+            else str(inference_defaults.get("tile_mode", "FULL"))
+        )
+        effective_tile_overlap_raw = (
+            tile_overlap
+            if tile_overlap is not None
+            else inference_defaults.get("tile_overlap", 0.15)
+        )
+        if effective_tile_mode not in ("FULL", "GRID_2X2", "GRID_3X3"):
+            raise PlaygroundValidationError(f"不支持的切片模式: {effective_tile_mode}")
+        try:
+            effective_tile_overlap = float(effective_tile_overlap_raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise PlaygroundValidationError("tile_overlap 必须是有限数值") from exc
+        if (
+            isinstance(effective_tile_overlap_raw, bool)
+            or not math.isfinite(effective_tile_overlap)
+            or not (0.0 <= effective_tile_overlap <= 0.4)
+        ):
+            raise PlaygroundValidationError("tile_overlap 必须在 [0.0, 0.4] 范围内")
+
+        def _parse_gr_float(
+            name: str,
+            raw_val: Any,
+            *,
+            low: float,
+            high: float,
+            inclusive_low: bool = True,
+        ) -> float:
+            if isinstance(raw_val, bool):
+                raise PlaygroundValidationError(f"{name} 必须是有效数值")
+            try:
+                parsed_val = float(raw_val)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise PlaygroundValidationError(f"{name} 必须是有限数值") from exc
+            low_ok = parsed_val >= low if inclusive_low else parsed_val > low
+            if not math.isfinite(parsed_val) or not (low_ok and parsed_val <= high):
+                bracket = "[" if inclusive_low else "("
+                raise PlaygroundValidationError(f"{name} 必须在 {bracket}{low}, {high}] 范围内")
+            return parsed_val
+
+        gr_src = guardrails or {}
+        min_box_px = _parse_gr_float(
+            "min_box_px",
+            gr_src.get("min_box_px", inference_defaults.get("min_box_px", 8.0)),
+            low=0.0,
+            high=10000.0,
+        )
+        max_box_coverage = _parse_gr_float(
+            "max_box_coverage",
+            gr_src.get("max_box_coverage", inference_defaults.get("max_box_coverage", 0.95)),
+            low=0.0,
+            high=1.0,
+            inclusive_low=False,
+        )
+        full_tile_coverage = _parse_gr_float(
+            "full_tile_coverage",
+            gr_src.get("full_tile_coverage", inference_defaults.get("full_tile_coverage", 0.95)),
+            low=0.0,
+            high=1.0,
+        )
+        nms_iou = _parse_gr_float(
+            "nms_iou",
+            gr_src.get("nms_iou", inference_defaults.get("nms_iou", 0.50)),
+            low=0.0,
+            high=1.0,
+            inclusive_low=False,
+        )
+        guardrail_config = GuardrailConfig(
+            min_box_px=min_box_px,
+            max_box_coverage=max_box_coverage,
+            full_tile_coverage=full_tile_coverage,
+            coord_space=coord_space,
+        )
+        effective_batch_size = int(
+            batch_size if batch_size is not None else inference_defaults.get("batch_size", 8)
+        )
+        effective_batch_size = max(1, effective_batch_size)
+
+        return _PreparedRunPlan(
+            session_id=session.session_id,
+            session_dir=session.session_dir,
+            selected_frames=selected_frames,
+            endpoints=[dict(ep) for ep in endpoints],
+            mode=mode,
+            prompt=clean_prompt,
+            system_prompt=system_prompt,
+            targets=resolved_targets,
+            tile_mode=effective_tile_mode,
+            tile_overlap=effective_tile_overlap,
+            guardrail_config=guardrail_config,
+            nms_iou=nms_iou,
+            batch_size=effective_batch_size,
+        )
+
+    async def run_inference(
+        self,
+        *,
+        session_id: str,
+        endpoint_ids: Sequence[str],
+        mode: str,
+        prompt: str | None = None,
+        system_prompt: str | None = None,
+        targets: Sequence[str | Mapping[str, Any]] | None = None,
+        target_ids: Sequence[str] | None = None,
+        tile_mode: str | None = None,
+        tile_overlap: float | None = None,
+        coord_space: str = "normalized",
+        batch_size: int | None = None,
+        guardrails: Mapping[str, Any] | None = None,
+        frame_names: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Run FREE_PROMPT or TARGET_SIMULATION concurrently across 1..N endpoints."""
+        dedup_endpoint_ids, clean_prompt, dedup_target_ids = self._validate_run_inputs(
+            endpoint_ids=endpoint_ids,
+            mode=mode,
+            prompt=prompt,
+            tile_mode=tile_mode,
+            tile_overlap=tile_overlap,
+            coord_space=coord_space,
+            target_ids=target_ids,
+        )
 
         async with self._hold_session(session_id) as session:
-            if frame_names is not None:
-                selected_names = list(dict.fromkeys(str(name) for name in frame_names))
-                if not selected_names:
-                    raise PlaygroundValidationError("frame_names 不能为空列表")
-                selected_frames: list[FrameMeta] = []
-                for fname in selected_names:
-                    if not _is_safe_component(fname):
-                        raise PlaygroundForbiddenError(f"非法的帧文件名: {fname}")
-                    meta = session.registered_frames.get(fname)
-                    if meta is None:
-                        raise PlaygroundNotFoundError(f"帧文件未在该会话中登记: {fname}")
-                    selected_frames.append(meta)
-            else:
-                selected_frames = list(session.registered_frames.values())
-
-            # STRICT ISOLATION: only read via read_snapshot() (?mode=ro).
-            with self.database.read_snapshot() as conn:
-                endpoints = get_endpoints_by_ids(conn, dedup_endpoint_ids)
-                db_targets = (
-                    get_targets_by_ids(conn, dedup_target_ids)
-                    if mode == "TARGET_SIMULATION" and dedup_target_ids
-                    else []
-                )
-                inference_defaults = get_setting(conn, "inference_defaults", {}) or {}
-
-            if len(endpoints) != len(dedup_endpoint_ids):
-                found = {str(ep["endpoint_id"]) for ep in endpoints}
-                missing = [eid for eid in dedup_endpoint_ids if eid not in found]
-                raise PlaygroundValidationError(f"存在未找到的模型节点 ID: {missing}")
-
-            inactive = [
-                str(ep["name"])
-                for ep in endpoints
-                if int(ep.get("archived", 0)) == 1 or int(ep.get("enabled", 1)) != 1
-            ]
-            if inactive:
-                raise PlaygroundValidationError(f"以下模型节点未启用或已归档: {inactive}")
-
-            resolved_targets: list[dict[str, Any]] = []
-            if mode == "TARGET_SIMULATION":
-                if coord_space == "pixels" and any(
-                    str(ep.get("parser_profile", "")) == "wevisone_token" for ep in endpoints
-                ):
-                    raise PlaygroundValidationError(
-                        "wevisone_token 仅支持归一化坐标 (normalized)，不支持 pixels 坐标空间"
-                    )
-                if len(db_targets) != len(dedup_target_ids):
-                    found_tids = {str(t["target_id"]) for t in db_targets}
-                    missing_tids = [tid for tid in dedup_target_ids if tid not in found_tids]
-                    raise PlaygroundValidationError(f"存在未找到的目标 ID: {missing_tids}")
-                resolved_targets = self._resolve_targets_for_simulation(
-                    db_targets=db_targets,
-                    custom_targets=targets,
-                )
-
-            effective_tile_mode = (
-                tile_mode
-                if tile_mode is not None
-                else str(inference_defaults.get("tile_mode", "FULL"))
-            )
-            effective_tile_overlap_raw = (
-                tile_overlap
-                if tile_overlap is not None
-                else inference_defaults.get("tile_overlap", 0.15)
-            )
-            if effective_tile_mode not in ("FULL", "GRID_2X2", "GRID_3X3"):
-                raise PlaygroundValidationError(f"不支持的切片模式: {effective_tile_mode}")
-            try:
-                effective_tile_overlap = float(effective_tile_overlap_raw)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise PlaygroundValidationError("tile_overlap 必须是有限数值") from exc
-            if (
-                isinstance(effective_tile_overlap_raw, bool)
-                or not math.isfinite(effective_tile_overlap)
-                or not (0.0 <= effective_tile_overlap <= 0.4)
-            ):
-                raise PlaygroundValidationError("tile_overlap 必须在 [0.0, 0.4] 范围内")
-
-            def _parse_gr_float(
-                name: str,
-                raw_val: Any,
-                *,
-                low: float,
-                high: float,
-                inclusive_low: bool = True,
-            ) -> float:
-                if isinstance(raw_val, bool):
-                    raise PlaygroundValidationError(f"{name} 必须是有效数值")
-                try:
-                    parsed_val = float(raw_val)
-                except (TypeError, ValueError, OverflowError) as exc:
-                    raise PlaygroundValidationError(f"{name} 必须是有限数值") from exc
-                low_ok = parsed_val >= low if inclusive_low else parsed_val > low
-                if not math.isfinite(parsed_val) or not (low_ok and parsed_val <= high):
-                    bracket = "[" if inclusive_low else "("
-                    raise PlaygroundValidationError(f"{name} 必须在 {bracket}{low}, {high}] 范围内")
-                return parsed_val
-
-            gr_src = guardrails or {}
-            min_box_px = _parse_gr_float(
-                "min_box_px",
-                gr_src.get("min_box_px", inference_defaults.get("min_box_px", 8.0)),
-                low=0.0,
-                high=10000.0,
-            )
-            max_box_coverage = _parse_gr_float(
-                "max_box_coverage",
-                gr_src.get(
-                    "max_box_coverage", inference_defaults.get("max_box_coverage", 0.95)
-                ),
-                low=0.0,
-                high=1.0,
-                inclusive_low=False,
-            )
-            full_tile_coverage = _parse_gr_float(
-                "full_tile_coverage",
-                gr_src.get(
-                    "full_tile_coverage", inference_defaults.get("full_tile_coverage", 0.95)
-                ),
-                low=0.0,
-                high=1.0,
-            )
-            nms_iou = _parse_gr_float(
-                "nms_iou",
-                gr_src.get("nms_iou", inference_defaults.get("nms_iou", 0.50)),
-                low=0.0,
-                high=1.0,
-                inclusive_low=False,
-            )
-            guardrail_config = GuardrailConfig(
-                min_box_px=min_box_px,
-                max_box_coverage=max_box_coverage,
-                full_tile_coverage=full_tile_coverage,
+            plan = self._prepare_run_plan_for_session(
+                session=session,
+                dedup_endpoint_ids=dedup_endpoint_ids,
+                mode=mode,
+                clean_prompt=clean_prompt,
+                system_prompt=system_prompt,
+                targets=targets,
+                dedup_target_ids=dedup_target_ids,
+                tile_mode=tile_mode,
+                tile_overlap=tile_overlap,
                 coord_space=coord_space,
+                batch_size=batch_size,
+                guardrails=guardrails,
+                frame_names=frame_names,
             )
-            effective_batch_size = int(
-                batch_size if batch_size is not None else inference_defaults.get("batch_size", 8)
-            )
-            effective_batch_size = max(1, effective_batch_size)
 
             results = await _gather_structured(
                 [
                     self._run_single_endpoint(
-                        session_id=session_id,
-                        session_dir=session.session_dir,
-                        frames=selected_frames,
+                        session_id=plan.session_id,
+                        session_dir=plan.session_dir,
+                        frames=plan.selected_frames,
                         endpoint=endpoint,
-                        mode=mode,
-                        prompt=clean_prompt,
-                        system_prompt=system_prompt,
-                        targets=resolved_targets,
-                        tile_mode=effective_tile_mode,
-                        tile_overlap=effective_tile_overlap,
-                        guardrail_config=guardrail_config,
-                        nms_iou=nms_iou,
-                        batch_size=effective_batch_size,
+                        mode=plan.mode,
+                        prompt=plan.prompt,
+                        system_prompt=plan.system_prompt,
+                        targets=plan.targets,
+                        tile_mode=plan.tile_mode,
+                        tile_overlap=plan.tile_overlap,
+                        guardrail_config=plan.guardrail_config,
+                        nms_iou=plan.nms_iou,
+                        batch_size=plan.batch_size,
                     )
-                    for endpoint in endpoints
+                    for endpoint in plan.endpoints
                 ]
             )
 
             return {
-                "session_id": session_id,
-                "mode": mode,
-                "tile_mode": effective_tile_mode if mode == "TARGET_SIMULATION" else "FULL",
-                "tile_overlap": effective_tile_overlap if mode == "TARGET_SIMULATION" else 0.0,
-                "frames": [self._serialize_frame(session_id, f) for f in selected_frames],
-                "targets": resolved_targets,
+                "session_id": plan.session_id,
+                "mode": plan.mode,
+                "tile_mode": plan.tile_mode if plan.mode == "TARGET_SIMULATION" else "FULL",
+                "tile_overlap": plan.tile_overlap if plan.mode == "TARGET_SIMULATION" else 0.0,
+                "frames": [self._serialize_frame(plan.session_id, f) for f in plan.selected_frames],
+                "targets": plan.targets,
                 "results": list(results),
             }
+
+    async def open_inference_stream(
+        self,
+        *,
+        session_id: str,
+        endpoint_ids: Sequence[str],
+        mode: str,
+        prompt: str | None = None,
+        system_prompt: str | None = None,
+        targets: Sequence[str | Mapping[str, Any]] | None = None,
+        target_ids: Sequence[str] | None = None,
+        tile_mode: str | None = None,
+        tile_overlap: float | None = None,
+        coord_space: str = "normalized",
+        batch_size: int | None = None,
+        guardrails: Mapping[str, Any] | None = None,
+        frame_names: Sequence[str] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Validate inputs before streaming, then yield progressive frame/endpoint events."""
+        dedup_endpoint_ids, clean_prompt, dedup_target_ids = self._validate_run_inputs(
+            endpoint_ids=endpoint_ids,
+            mode=mode,
+            prompt=prompt,
+            tile_mode=tile_mode,
+            tile_overlap=tile_overlap,
+            coord_space=coord_space,
+            target_ids=target_ids,
+        )
+
+        hold_cm = self._hold_session(session_id)
+        session = await hold_cm.__aenter__()
+        try:
+            plan = self._prepare_run_plan_for_session(
+                session=session,
+                dedup_endpoint_ids=dedup_endpoint_ids,
+                mode=mode,
+                clean_prompt=clean_prompt,
+                system_prompt=system_prompt,
+                targets=targets,
+                dedup_target_ids=dedup_target_ids,
+                tile_mode=tile_mode,
+                tile_overlap=tile_overlap,
+                coord_space=coord_space,
+                batch_size=batch_size,
+                guardrails=guardrails,
+                frame_names=frame_names,
+            )
+        except BaseException as exc:
+            await hold_cm.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+
+        async def _event_stream() -> AsyncIterator[dict[str, Any]]:
+            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            endpoint_tasks: list[asyncio.Task[dict[str, Any]]] = []
+            ep_results: list[dict[str, Any] | None] = [None] * len(plan.endpoints)
+            serialized_frames = [
+                self._serialize_frame(plan.session_id, f) for f in plan.selected_frames
+            ]
+            effective_tile_mode = plan.tile_mode if plan.mode == "TARGET_SIMULATION" else "FULL"
+            effective_tile_overlap = plan.tile_overlap if plan.mode == "TARGET_SIMULATION" else 0.0
+
+            async def _on_frame(ep_id: str, frame_res: dict[str, Any]) -> None:
+                await queue.put(
+                    (
+                        "event",
+                        {
+                            "type": "frame",
+                            "endpoint_id": ep_id,
+                            "frame_index": frame_res.get("frame_index"),
+                            "frame": frame_res,
+                        },
+                    )
+                )
+
+            async def _run_ep(idx: int, endpoint: Mapping[str, Any]) -> dict[str, Any]:
+                try:
+                    res = await self._run_single_endpoint(
+                        session_id=plan.session_id,
+                        session_dir=plan.session_dir,
+                        frames=plan.selected_frames,
+                        endpoint=endpoint,
+                        mode=plan.mode,
+                        prompt=plan.prompt,
+                        system_prompt=plan.system_prompt,
+                        targets=plan.targets,
+                        tile_mode=plan.tile_mode,
+                        tile_overlap=plan.tile_overlap,
+                        guardrail_config=plan.guardrail_config,
+                        nms_iou=plan.nms_iou,
+                        batch_size=plan.batch_size,
+                        on_frame_complete=_on_frame,
+                    )
+                    ep_results[idx] = res
+                    await queue.put(
+                        (
+                            "event",
+                            {
+                                "type": "endpoint_done",
+                                "endpoint_id": str(endpoint["endpoint_id"]),
+                                "result": res,
+                            },
+                        )
+                    )
+                    return res
+                except BaseException as exc:
+                    await queue.put(("error", exc))
+                    raise
+                finally:
+                    await queue.put(("ep_finished", idx))
+
+            try:
+                yield {
+                    "type": "init",
+                    "session_id": plan.session_id,
+                    "mode": plan.mode,
+                    "tile_mode": effective_tile_mode,
+                    "tile_overlap": effective_tile_overlap,
+                    "frames": serialized_frames,
+                    "targets": plan.targets,
+                    "endpoints": [
+                        {
+                            "endpoint_id": str(ep["endpoint_id"]),
+                            "endpoint_name": str(ep["name"]),
+                            "model": str(ep["model"]),
+                            "mode": str(ep["mode"]),
+                            "parser_profile": str(ep["parser_profile"]),
+                        }
+                        for ep in plan.endpoints
+                    ],
+                }
+
+                for idx, ep in enumerate(plan.endpoints):
+                    endpoint_tasks.append(asyncio.create_task(_run_ep(idx, ep)))
+
+                remaining = len(endpoint_tasks)
+                while remaining > 0:
+                    kind, item = await queue.get()
+                    if kind == "event":
+                        yield item
+                    elif kind == "error":
+                        raise item
+                    elif kind == "ep_finished":
+                        remaining -= 1
+
+                final_results = [r for r in ep_results if r is not None]
+                yield {
+                    "type": "done",
+                    "payload": {
+                        "session_id": plan.session_id,
+                        "mode": plan.mode,
+                        "tile_mode": effective_tile_mode,
+                        "tile_overlap": effective_tile_overlap,
+                        "frames": serialized_frames,
+                        "targets": plan.targets,
+                        "results": final_results,
+                    },
+                }
+            finally:
+                await _cancel_and_drain(endpoint_tasks)
+                await hold_cm.__aexit__(None, None, None)
+
+        return _event_stream()
